@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        YouTube Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.8.18
+// @version     0.8.19
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
-// @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、表情複製、重新載入、斷線自動恢復與自動跟隨。
+// @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、原生聊天室篩選目標底色高亮、表情複製、重新載入、斷線自動恢復與自動跟隨。
 // @author      Derek
 // @match       *://www.youtube.com/live_chat*
 // @match       *://www.youtube.com/live_chat_replay*
@@ -2275,6 +2275,9 @@
           applySupportAuthor(record)
           noteTargetRecord(record, history.settings, true)
           saveRecord(history, record)
+          if (resolved.channelId && mounted?.history === history && mounted?.scroller?.isConnected) {
+            syncNativeTargetHighlights(mounted.scroller, history)
+          }
           if (mounted?.history === history && history.supportOnly && history.supportSearch) scheduleMessageRender(mounted)
           return resolved
         } catch (_) { record.profileRetryAt = Date.now() + 30000; return null }
@@ -2607,6 +2610,39 @@
         includesAuthor(settings.users, message)
       )
 
+    const TARGET_HIGHLIGHT_CLASS = 'ytcf-target-line'
+
+    const applyNativeTargetHighlight = (line, candidate, settings) => {
+      if (!line?.classList) return false
+      const active = Boolean(candidate && settings && matchesFilter(candidate, settings))
+      if (line.classList.contains?.(TARGET_HIGHLIGHT_CLASS) !== active) {
+        line.classList.toggle(TARGET_HIGHLIGHT_CLASS, active)
+      }
+      return active
+    }
+
+    const syncNativeTargetHighlights = (root, history) => {
+      if (!root || !history?.settings) return
+      const lines = new Set()
+      collectMessageLines(root, lines)
+      for (const line of lines) {
+        let candidate = null
+        readMessage(line, info => {
+          candidate = info
+          return false
+        })
+        applyNativeTargetHighlight(line, candidate, history.settings)
+      }
+    }
+
+    const clearNativeTargetHighlights = root => {
+      if (!root) return
+      root.classList?.remove(TARGET_HIGHLIGHT_CLASS)
+      for (const line of $$(`.${TARGET_HIGHLIGHT_CLASS}`, root)) {
+        line.classList.remove(TARGET_HIGHLIGHT_CLASS)
+      }
+    }
+
     const clonePresentation = source => {
       const copy = source.cloneNode(true)
       for (const node of [copy, ...$$('*', copy)]) {
@@ -2718,14 +2754,17 @@
         if (author.getAttribute('tabindex') !== '0') author.setAttribute('tabindex', '0')
         if (author.getAttribute('aria-label') !== '查看用戶資訊') author.setAttribute('aria-label', '查看用戶資訊')
       }
-      const message = readMessage(line, candidate => {
-        if (candidate.id && history.ids.get(candidate.id)?.retained) return true
-        if (!candidate.id && history.nodes.get(line)?.retained) return true
+      let candidate = null
+      const message = readMessage(line, info => {
+        candidate = info
+        if (info.id && history.ids.get(info.id)?.retained) return true
+        if (!info.id && history.nodes.get(line)?.retained) return true
         return Boolean(
-          candidate.supportEvent || candidate.moderator || candidate.broadcaster || candidate.verified ||
-          includesAuthor(history.settings.users, candidate)
+          info.supportEvent || info.moderator || info.broadcaster || info.verified ||
+          includesAuthor(history.settings.users, info)
         )
       })
+      applyNativeTargetHighlight(line, candidate, history.settings)
       if (!message) return false
       const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)
       if (!previous?.retained && (!message.supportEvent && !message.moderator && !message.broadcaster && !message.verified && !includesAuthor(history.settings.users, message))) return false
@@ -3293,7 +3332,10 @@
           }
           if (resolved && (resolved.channelId || resolved.name || resolved.handle)) {
             targetResolveRetryAt.delete(target)
-            recordTargetProfile({ ...resolved, alias: target }, true)
+            const profileChanged = recordTargetProfile({ ...resolved, alias: target }, true)
+            if (profileChanged && mounted?.scroller?.isConnected) {
+              syncNativeTargetHighlights(mounted.scroller, mounted.history)
+            }
           } else {
             targetResolveRetryAt.set(target, Date.now() + TARGET_PROFILE_FAIL_TTL)
           }
@@ -3630,6 +3672,7 @@
       setNativeChatAccessible(mounted, false)
       mounted.host.classList.remove('ytcf-host', 'ytcf-active')
       mounted.scroller.classList.remove('ytcf-source')
+      clearNativeTargetHighlights(mounted.scroller)
       mounted = null
     }
 
@@ -3713,6 +3756,7 @@
       loadTargetProfiles()
       if (!mounted) return
       renderTargets(mounted)
+      if (mounted.scroller?.isConnected) syncNativeTargetHighlights(mounted.scroller, mounted.history)
       if (!$('.ytcf-targets', mounted.panel)?.hidden) resolveMissingTargets(mounted)
     }
 
@@ -3746,6 +3790,7 @@
 
     const style = document.createElement('style')
     style.textContent = `
+      :root { --ytcf-target-highlight-color: #f59e0b; }
       #yt-chat-tweaks-filter-button, #yt-chat-tweaks-sc-button { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; flex: 0 0 40px; width: 40px; height: 40px; min-width: 40px; min-height: 40px; margin: 0; padding: 8px; border: 0; border-radius: 50%; color: inherit; background: transparent; cursor: pointer; }
       #yt-chat-tweaks-filter-button[aria-pressed="true"], #yt-chat-tweaks-sc-button[aria-pressed="true"] { color: var(--yt-live-chat-link-text-color, #3ea6ff) !important; }
       /* The native popup caches small limits after header buttons are injected.
@@ -3789,10 +3834,44 @@
       .ytcf-empty { padding: 16px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); }
       .ytcf-history-status { margin: 0; padding: 8px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 12px; }
       .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: color-mix(in srgb, var(--yt-live-chat-primary-text-color, #0f0f0f) 42%, transparent); --ytcf-scrollbar-track: transparent; scrollbar-color: var(--ytcf-scrollbar-thumb) var(--ytcf-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
+      #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
+        --ytcf-target-highlight-accent: var(--ytcf-target-highlight-color, #f59e0b);
+        --ytcf-target-highlight-accent: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 70%, var(--yt-live-chat-primary-text-color, #0f0f0f));
+        --ytcf-target-highlight-bar: 3px;
+        background-color: rgba(245, 158, 11, 0.16);
+        background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 16%, transparent);
+        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent);
+      }
+      #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line + :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
+        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent), inset 0 1px 0 rgba(245, 158, 11, 0.22);
+        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent), inset 0 1px 0 color-mix(in oklab, var(--ytcf-target-highlight-accent) 26%, transparent);
+      }
+      #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line:hover {
+        background-color: rgba(245, 158, 11, 0.24);
+        background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 24%, transparent);
+      }
       @media (prefers-contrast: more) {
         .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: var(--yt-live-chat-primary-text-color, #0f0f0f); --ytcf-scrollbar-track: var(--yt-live-chat-background-color, #fff); }
         #yt-chat-tweaks-filter-button:focus-visible, #yt-chat-tweaks-sc-button:focus-visible, .ytcf-panel button:focus-visible, .ytcf-panel input:focus-visible { outline: 2px solid currentColor; }
         .ytcf-sc-swatch { border-color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
+        #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
+          --ytcf-target-highlight-bar: 4px;
+          background-color: rgba(245, 158, 11, 0.24);
+          background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 24%, transparent);
+          outline: 2px solid currentColor;
+          outline-offset: -2px;
+        }
+        #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line:hover {
+          background-color: rgba(245, 158, 11, 0.32);
+          background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 32%, transparent);
+        }
+      }
+      @media (forced-colors: active) {
+        #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
+          border-inline-start: 4px solid Highlight;
+          outline: 1px solid Highlight;
+          outline-offset: -1px;
+        }
       }
       .ytcf-list { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 6px 0; }
       .ytcf-message { padding: 5px 10px; overflow-wrap: anywhere; line-height: 1.6; content-visibility: auto; contain-intrinsic-size: auto none auto 36px; }

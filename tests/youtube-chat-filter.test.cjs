@@ -56,8 +56,12 @@ function boot({ saved, savedProfiles, storage: customStorage, blocked = false, t
         else classes.delete(name)
         this.className = [...classes].join(' ')
       }
-      return { add: (...names) => names.forEach(name => apply(name, true)),
-        remove: (...names) => names.forEach(name => apply(name, false)), toggle: apply }
+      return {
+        contains: name => (this.className || '').split(' ').filter(Boolean).includes(name),
+        add: (...names) => names.forEach(name => apply(name, true)),
+        remove: (...names) => names.forEach(name => apply(name, false)),
+        toggle: apply,
+      }
     }
     addEventListener(name, handler) {
       this.listeners ||= new Map()
@@ -193,6 +197,7 @@ function boot({ saved, savedProfiles, storage: customStorage, blocked = false, t
       readMessage, matchesFilter, captureLine, captureTree, captureMutations, renderMessages, changeTargetUsers,
       SC_COLOR_TIERS, SUPPORT_FILTER_KEY, loadSupportFilter, saveSupportFilter,
       classifySupportColors, getRecordColorTier, matchesSupportFilter, updateSupportFilterUI,
+      TARGET_HIGHLIGHT_CLASS, applyNativeTargetHighlight, syncNativeTargetHighlights, clearNativeTargetHighlights,
       scheduleMessageRender, releaseMessageViews, handleMessageVisibility,
       archiveTree, restoreTree, archiveRecord, restoreRecord, restoreHistory, flushHistory, pruneHistories, pruneArchive,
       applySupportAuthor, resolveSupportAuthor, locateSupportRecord,
@@ -2985,4 +2990,265 @@ test('YouTube live gifts: resolve handle to channel name and UCID in SC records 
   app.appendChild(plain.line)
   env.api.guardMessageMenu({ target: plain.author, preventDefault() {}, stopPropagation() {} })
   assert.equal(env.profileCalls.length, callsBeforePlain)
+})
+
+test('YouTube native target highlight: matches roles, handles, UCIDs, replay, support events, exclusions, and CSS rules', async () => {
+  const database = fakeIndexedDB()
+  const saved = JSON.stringify({
+    broadcaster: true,
+    moderators: true,
+    verified: true,
+    users: ['@alice', 'UCtargetById000000000001'],
+    excludedUsers: ['@blocked_mod', 'UCexcludedById0000000001'],
+  })
+  const env = boot({ database, saved, trustedTypes: true })
+
+  // Verify injected CSS tokens, oklab mixing, adjacent divider, high-contrast and forced-colors rules.
+  const stylesText = env.document.head.querySelectorAll('style').map(s => s.textContent).join('\n')
+  assert.match(stylesText, /:root\s*\{\s*--ytcf-target-highlight-color:\s*#f59e0b;\s*\}/)
+  assert.match(stylesText, /#item-scroller #items > :is\([^)]+\)\.ytcf-target-line\b[\s\S]*color-mix\(in oklab, var\(--ytcf-target-highlight-color, #f59e0b\)/)
+  assert.match(stylesText, /#item-scroller #items > :is\([^)]+\)\.ytcf-target-line \+ :is\([^)]+\)\.ytcf-target-line\b/)
+  assert.match(stylesText, /@media \(prefers-contrast:\s*more\)[\s\S]*\.ytcf-target-line/)
+  assert.match(stylesText, /@media \(forced-colors:\s*active\)[\s\S]*\.ytcf-target-line[\s\S]*Highlight/)
+
+  const mountNativeChat = (url) => {
+    env.location.href = url
+    const header = env.document.body.appendChild(new env.Element('yt-live-chat-header-renderer'))
+    header.appendChild(new env.Element('button')).id = 'live-chat-header-context-menu'
+    const scrollerWrap = env.document.body.appendChild(new env.Element('div'))
+    const scroller = scrollerWrap.appendChild(new env.Element('div'))
+    scroller.id = 'item-scroller'
+    const items = scroller.appendChild(new env.Element('div'))
+    items.id = 'items'
+    return { header, scroller, items }
+  }
+
+  for (const chatUrl of [
+    'https://www.youtube.com/live_chat?v=highlight_live',
+    'https://www.youtube.com/live_chat_replay?v=highlight_replay',
+  ]) {
+    env.document.body.replaceChildren()
+    const { items } = mountNativeChat(chatUrl)
+
+    const owner = env.message('@owner', 'hi stream', 'owner', `${chatUrl}-owner`)
+    const mod = env.message('@mod_user', 'welcome', 'moderator', `${chatUrl}-mod`)
+    const verified = env.message('@verified_user', 'check', 'verified', `${chatUrl}-verified`)
+    const alice = env.message('@Alice', 'from handle', '', `${chatUrl}-alice`)
+    const renamedById = env.message('@renamed_handle', 'matched by UCID', '', `${chatUrl}-ucid`)
+    renamedById.line.data = { authorExternalChannelId: 'UCtargetById000000000001' }
+    const targetSc = superChatMessage(env, '@alice', 'target SC', 'NT$150', `${chatUrl}-target-sc`)
+    const targetGift = liveGiftMessage(env, { id: `${chatUrl}-target-gift`, user: '@alice' })
+
+    const ordinary = env.message('@viewer', 'just chatting', '', `${chatUrl}-viewer`)
+    const member = env.message('@member_user', 'member chat', 'member', `${chatUrl}-member`)
+    const ordinarySc = superChatMessage(env, '@donor', 'ordinary SC', 'NT$75', `${chatUrl}-ordinary-sc`)
+    const ordinaryMemberEvent = membershipMessage(env, { id: `${chatUrl}-member-event`, subtext: 'Welcome!' })
+    const ordinaryGift = liveGiftMessage(env, { id: `${chatUrl}-ordinary-gift`, user: '@ordinary_donor' })
+    const excludedMod = env.message('@blocked_mod', 'excluded mod', 'moderator', `${chatUrl}-excluded-mod`)
+    const excludedById = env.message('@someone_included', 'excluded UCID', 'verified', `${chatUrl}-excluded-ucid`)
+    excludedById.line.data = { authorExternalChannelId: 'UCexcludedById0000000001' }
+
+    for (const item of [owner, mod, verified, alice, renamedById, targetSc, targetGift,
+      ordinary, member, ordinarySc, ordinaryMemberEvent, ordinaryGift, excludedMod, excludedById]) {
+      items.appendChild(item.line)
+    }
+
+    env.api.refresh()
+    const state = env.api.mounted
+    await state.history.restorePromise
+
+    assert.equal(owner.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(mod.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(verified.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(alice.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(renamedById.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(targetSc.line.classList.contains('ytcf-target-line'), true)
+    assert.equal(targetGift.line.classList.contains('ytcf-target-line'), true)
+
+    assert.equal(ordinary.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(member.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(ordinarySc.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(ordinaryMemberEvent.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(ordinaryGift.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(excludedMod.line.classList.contains('ytcf-target-line'), false)
+    assert.equal(excludedById.line.classList.contains('ytcf-target-line'), false)
+
+    // Filtered panel rows (.ytcf-message) must never receive ytcf-target-line.
+    env.api.setEnabled(state, true, false)
+    const panelRows = state.list.querySelectorAll('.ytcf-message')
+    assert.ok(panelRows.length > 0)
+    assert.equal(panelRows.every(row => !row.classList.contains('ytcf-target-line')), true)
+
+    env.api.unmount()
+  }
+})
+
+test('YouTube native target highlight: dynamic settings, mutations, recycling, cross-tab sync, late UCID resolution, and unmount cleanup', async () => {
+  const database = fakeIndexedDB()
+  const sharedStorage = new Map([
+    ['youtube-live-chat-tweaks-settings-v1', JSON.stringify({
+      broadcaster: true,
+      moderators: true,
+      verified: true,
+      users: ['UCgiftTarget000000000001'],
+      excludedUsers: [],
+    })],
+  ])
+  const fetchByEndpoint = (url, options) => {
+    const endpoint = String(url)
+    const body = JSON.parse(options.body)
+    if (endpoint.includes('browse') && body.browseId === 'UCgiftTarget000000000001') {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          metadata: {
+            channelMetadataRenderer: {
+              externalId: 'UCgiftTarget000000000001',
+              title: 'Gift Target Name',
+              vanityChannelUrl: 'https://www.youtube.com/@gift_target',
+            },
+          },
+        }),
+      })
+    }
+    return Promise.resolve({ ok: false })
+  }
+
+  const env = boot({ database, storage: sharedStorage, trustedTypes: true, fetchProfile: fetchByEndpoint })
+  env.location.href = 'https://www.youtube.com/live_chat?v=highlight_dynamic'
+  const header = env.document.body.appendChild(new env.Element('yt-live-chat-header-renderer'))
+  header.appendChild(new env.Element('button')).id = 'live-chat-header-context-menu'
+  const scrollerWrap = env.document.body.appendChild(new env.Element('div'))
+  const scroller = scrollerWrap.appendChild(new env.Element('div'))
+  scroller.id = 'item-scroller'
+  const items = scroller.appendChild(new env.Element('div'))
+  items.id = 'items'
+
+  const owner = env.message('@owner', 'owner msg', 'owner', 'dyn-owner')
+  const mod = env.message('@mod', 'mod msg', 'moderator', 'dyn-mod')
+  const verified = env.message('@verified', 'verified msg', 'verified', 'dyn-verified')
+  const viewer = env.message('@alice', 'alice msg', '', 'dyn-alice')
+  const gift = liveGiftMessage(env, { id: 'dyn-gift', user: '@gift_target' })
+  for (const item of [owner, mod, verified, viewer, gift]) items.appendChild(item.line)
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await state.history.restorePromise
+
+  assert.equal(owner.line.classList.contains('ytcf-target-line'), true)
+  assert.equal(mod.line.classList.contains('ytcf-target-line'), true)
+  assert.equal(verified.line.classList.contains('ytcf-target-line'), true)
+  assert.equal(viewer.line.classList.contains('ytcf-target-line'), false)
+  // Live gift initially lacks channelId, so UCID-only target does not match yet.
+  assert.equal(gift.line.classList.contains('ytcf-target-line'), false)
+
+  // Resolving the target UCID profile learns @gift_target -> UCgiftTarget000000000001 and highlights the gift line.
+  await env.api.resolveTargetIdentity('UCgiftTarget000000000001', state)
+  assert.equal(gift.line.classList.contains('ytcf-target-line'), true)
+
+  // Toggling role checkboxes updates existing native lines immediately (even with unchanged fingerprints).
+  const broadcasterBox = state.panel.querySelector('[name="broadcaster"]')
+  const modBox = state.panel.querySelector('[name="moderators"]')
+  const verifiedBox = state.panel.querySelector('[name="verified"]')
+  broadcasterBox.checked = false
+  broadcasterBox.listeners.get('change')()
+  assert.equal(owner.line.classList.contains('ytcf-target-line'), false)
+  modBox.checked = false
+  modBox.listeners.get('change')()
+  assert.equal(mod.line.classList.contains('ytcf-target-line'), false)
+  verifiedBox.checked = false
+  verifiedBox.listeners.get('change')()
+  assert.equal(verified.line.classList.contains('ytcf-target-line'), false)
+
+  broadcasterBox.checked = true
+  broadcasterBox.listeners.get('change')()
+  assert.equal(owner.line.classList.contains('ytcf-target-line'), true)
+
+  // Adding include and exclude accounts via panel form / updateSettings updates native highlights immediately.
+  const userInput = state.panel.querySelector('[name="users"]')
+  userInput.value = '@alice'
+  state.panel.querySelector('.ytcf-users').listeners.get('submit')({ preventDefault() {} })
+  assert.equal(viewer.line.classList.contains('ytcf-target-line'), true)
+
+  state.updateSettings({ ...state.history.settings, excludedUsers: ['@alice'] })
+  assert.equal(viewer.line.classList.contains('ytcf-target-line'), false)
+
+  // captureMutations: badge added/removed & Polymer DOM recycling from target to non-target or invalid node.
+  const late = env.message('@late_user', 'hi', '', 'dyn-late')
+  items.appendChild(late.line)
+  env.api.captureMutations([{ target: items, addedNodes: [late.line] }], state.history)
+  assert.equal(late.line.classList.contains('ytcf-target-line'), false)
+
+  verifiedBox.checked = true
+  verifiedBox.listeners.get('change')()
+  const badge = new env.Element('yt-live-chat-author-badge-renderer')
+  badge.setAttribute('type', 'verified')
+  late.chip.appendChild(badge)
+  env.api.captureMutations([{ target: late.chip, addedNodes: [badge] }], state.history)
+  assert.equal(late.line.classList.contains('ytcf-target-line'), true)
+
+  badge.remove()
+  env.api.captureMutations([{ target: late.chip, addedNodes: [] }], state.history)
+  assert.equal(late.line.classList.contains('ytcf-target-line'), false)
+
+  // Recycled target line -> ordinary viewer clears ytcf-target-line.
+  owner.line.setAttribute('author-type', '')
+  owner.author.textContent = '@ordinary_recycled'
+  env.api.captureMutations([{ target: owner.line, addedNodes: [] }], state.history)
+  assert.equal(owner.line.classList.contains('ytcf-target-line'), false)
+
+  // Recycled line with empty author clears ytcf-target-line.
+  modBox.checked = true
+  modBox.listeners.get('change')()
+  assert.equal(mod.line.classList.contains('ytcf-target-line'), true)
+  mod.author.textContent = ''
+  env.api.captureMutations([{ target: mod.line, addedNodes: [] }], state.history)
+  assert.equal(mod.line.classList.contains('ytcf-target-line'), false)
+
+  // Cross-tab storage sync updates native highlights in another tab (both settings and target profiles).
+  const tabB = boot({ database, storage: sharedStorage, trustedTypes: true })
+  tabB.location.href = 'https://www.youtube.com/live_chat?v=highlight_dynamic'
+  const headerB = tabB.document.body.appendChild(new tabB.Element('yt-live-chat-header-renderer'))
+  headerB.appendChild(new tabB.Element('button')).id = 'live-chat-header-context-menu'
+  const scrollerB = tabB.document.body.appendChild(new tabB.Element('div')).appendChild(new tabB.Element('div'))
+  scrollerB.id = 'item-scroller'
+  const itemsB = scrollerB.appendChild(new tabB.Element('div'))
+  itemsB.id = 'items'
+  const aliceB = tabB.message('@alice', 'tab b alice', '', 'tab-b-alice')
+  const modB = tabB.message('@mod_b', 'tab b mod', 'moderator', 'tab-b-mod')
+  const giftB = liveGiftMessage(tabB, { id: 'tab-b-gift', user: '@gift_target_b' })
+  itemsB.appendChild(aliceB.line)
+  itemsB.appendChild(modB.line)
+  itemsB.appendChild(giftB.line)
+  tabB.api.refresh()
+  await tabB.api.mounted.history.restorePromise
+  assert.equal(aliceB.line.classList.contains('ytcf-target-line'), false)
+  assert.equal(modB.line.classList.contains('ytcf-target-line'), true)
+  assert.equal(giftB.line.classList.contains('ytcf-target-line'), false)
+
+  sharedStorage.set('youtube-live-chat-tweaks-settings-v1', JSON.stringify({
+    broadcaster: true,
+    moderators: false,
+    verified: true,
+    users: ['UCgiftTargetB00000000001'],
+    excludedUsers: [],
+  }))
+  tabB.listeners.get('storage')({ key: 'youtube-live-chat-tweaks-settings-v1' })
+  assert.equal(modB.line.classList.contains('ytcf-target-line'), false)
+  assert.equal(giftB.line.classList.contains('ytcf-target-line'), false)
+
+  const profileB = { channelId: 'UCgiftTargetB00000000001', handle: '@gift_target_b', name: 'Gift B' }
+  sharedStorage.set(tabB.api.TARGET_PROFILES_KEY, JSON.stringify({
+    UCgiftTargetB00000000001: profileB,
+    '@gift_target_b': profileB,
+  }))
+  tabB.listeners.get('storage')({ key: tabB.api.TARGET_PROFILES_KEY })
+  assert.equal(giftB.line.classList.contains('ytcf-target-line'), true)
+
+  // Unmount removes ytcf-target-line from all native lines.
+  tabB.api.unmount()
+  assert.equal(giftB.line.classList.contains('ytcf-target-line'), false)
+  env.api.unmount()
+  assert.equal(verified.line.classList.contains('ytcf-target-line'), false)
+  assert.equal(gift.line.classList.contains('ytcf-target-line'), false)
 })
