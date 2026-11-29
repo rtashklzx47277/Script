@@ -1124,7 +1124,7 @@ test('Twitch toggle button & tooltip: circular style, native-style left tooltip 
   assert.equal(popoverCloses, 5)
 })
 
-test('Twitch message search: preserve both display name and login ID, match multi-word NFKC and emotes, and update live without locate', async () => {
+test('Twitch message search: preserve both display name and login ID, match multi-word NFKC, ignore emote and badge alt text, and update live without locate', async () => {
   const database = fakeIndexedDB()
   const seed = boot({ database })
   const seedHistory = seed.api.getHistory('sample_channel')
@@ -1174,12 +1174,17 @@ test('Twitch message search: preserve both display name and login ID, match mult
   targetBtn.listeners.get('click')()
   assert.equal(state.panel.querySelector('.ttc-message-search').hidden, false)
 
-  // Search by display name + login ID + full-width multi-word + emote alt (no locate button)
-  state.messageSearch.value = '偷米 tommy181933 hello kappa'
+  // Search by display name + login ID + full-width multi-word (no locate button), while ignoring emote and badge alt text
+  state.messageSearch.value = '偷米 tommy181933 hello world'
   state.messageSearch.listeners.get('input')()
   assert.equal(state.count.textContent, '1 則符合')
   assert.equal(state.list.children.length, 1)
   assert.equal(state.list.querySelector('.ttc-locate'), null)
+  for (const altQuery of ['kappa', 'moderator']) {
+    state.messageSearch.value = altQuery
+    state.messageSearch.listeners.get('input')()
+    assert.equal(state.count.textContent, '0 則符合', `unexpected alt match for ${altQuery}`)
+  }
 
   // Live edit clears cached search text and updates active search results
   const liveMsg = env.message('tommy181933', 'before edit', 'Moderator', 's-4')
@@ -3965,9 +3970,11 @@ test('Twitch message search: exclude reply quotes and @mentions while matching s
     },
   }
 
-  // 3. Another viewer replying to mea_07311 (contains @小碗泡咪 (mea_07311) quote)
+  // 3. Another viewer replying to mea_07311 (contains @小碗泡咪 (mea_07311) quote and meaaCheer emote)
   const viewerReply = env.message('erwin5989', '推推', '', 'search-reply-to-target')
   viewerReply.line.querySelector('[data-a-target="chat-message-username"]').textContent = '熊問安的電吉他'
+  const replyEmote = viewerReply.body.appendChild(new env.Element('img'))
+  replyEmote.setAttribute('alt', 'meaaCheer')
   viewerReply.line.__reactFiber$1 = {
     memoizedProps: {
       message: {
@@ -3994,18 +4001,20 @@ test('Twitch message search: exclude reply quotes and @mentions while matching s
   const afterMention = domMentionMsg.body.appendChild(new env.Element('span'))
   afterMention.textContent = ' 打招呼'
 
-  // 5. Another Moderator sending plain-text @小碗泡咪 mention
+  // 5. Another Moderator sending plain-text @小碗泡咪 mention and CJK-glued @mea_07311 mention
   const textMentionMsg = env.message('mod_b', '@小碗泡咪 晚安', 'Moderator', 'search-mention-text')
   textMentionMsg.line.querySelector('[data-a-target="chat-message-username"]').textContent = '管理員B'
+  const cjkMentionMsg = env.message('mod_b', '笑死@mea_07311 好扯', 'Moderator', 'search-mention-cjk')
+  cjkMentionMsg.line.querySelector('[data-a-target="chat-message-username"]').textContent = '管理員B'
 
-  for (const row of [targetMsg, targetReply, viewerReply, domMentionMsg, textMentionMsg]) {
+  for (const row of [targetMsg, targetReply, viewerReply, domMentionMsg, textMentionMsg, cjkMentionMsg]) {
     scroller.appendChild(row.line)
     assert.equal(env.api.captureLine(row.line, history), true)
   }
   env.api.setEnabled(state, true)
 
-  // Searching target login or display name matches ONLY messages sent by mea_07311 (including her own reply)
-  for (const query of ['mea_07311', '小碗泡咪']) {
+  // Searching partial prefix, target login, or display name matches ONLY messages sent by mea_07311 (ignoring emotes, badges, reply quotes, and @mentions)
+  for (const query of ['mea', 'mea_07311', '小碗泡咪']) {
     state.messageSearch.value = query
     state.messageSearch.listeners.get('input')()
     assert.equal(state.count.textContent, '2 則符合', `unexpected hits for ${query}`)
@@ -4015,6 +4024,13 @@ test('Twitch message search: exclude reply quotes and @mentions while matching s
     )
     assert.equal(state.list.children[0].querySelector('.ttc-reply'), null)
     assert.ok(state.list.children[1].querySelector('.ttc-reply'))
+  }
+
+  // Emote alt text and badge alt labels are not indexed
+  for (const query of ['meaacheer', 'vip', 'moderator']) {
+    state.messageSearch.value = query
+    state.messageSearch.listeners.get('input')()
+    assert.equal(state.count.textContent, '0 則符合', `unexpected alt hit for ${query}`)
   }
 
   // Searching text that only existed in the quoted parent message does NOT match the reply
@@ -4032,8 +4048,8 @@ test('Twitch message search: exclude reply quotes and @mentions while matching s
     assert.ok(state.list.children[0].querySelector('.ttc-reply'))
   }
 
-  // Searching non-mention body text on mention messages still works
-  for (const query of ['打招呼', '晚安']) {
+  // Searching non-mention body text on mention messages (including CJK-glued mention) still works
+  for (const query of ['打招呼', '晚安', '笑死', '好扯']) {
     state.messageSearch.value = query
     state.messageSearch.listeners.get('input')()
     assert.equal(state.count.textContent, '1 則符合')
