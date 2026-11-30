@@ -95,6 +95,7 @@ module.exports = ({ test, assert, boot, site }) => {
 
   test(`${site} updates: incremental updates keep counts correct and settings changes restore excluded history`, () => {
     const env = setup()
+    const windowSize = site === 'Twitch' ? 200 : null
     const initial = 2005
     for (let i = 0; i < initial; i++) env.api.captureLine(env.make(`old-${i}`).line, env.history)
     env.api.renderMessages(env.state)
@@ -102,9 +103,9 @@ module.exports = ({ test, assert, boot, site }) => {
     for (let i = 0; i < 3; i++) env.api.captureLine(env.make(`new-${i}`).line, env.history)
     const expected = initial + 3
     assert.equal(oldest.retained, true)
-    assert.equal(env.state.list.children.length, initial)
+    assert.equal(env.state.list.children.length, windowSize || initial)
     env.api.renderMessages(env.state)
-    assert.equal(env.state.list.children.length, expected)
+    assert.equal(env.state.list.children.length, windowSize ? windowSize + 3 : expected)
     assert.equal(env.state.count.textContent, `${expected} 則`)
     assert.equal(env.history.dirty.size, 0)
     assert.equal(env.history.removed.size, 0)
@@ -116,11 +117,12 @@ module.exports = ({ test, assert, boot, site }) => {
     env.history.settings.excludedUsers = []
     env.api.renderMessages(env.state)
     assert.equal(env.state.count.textContent, `${expected} 則`)
-    assert.equal(env.state.list.children.length, expected)
+    assert.equal(env.state.list.children.length, windowSize || expected)
   })
 
   test(`${site} updates: queues retain history while disabled or hidden`, () => {
     const env = setup()
+    const windowSize = site === 'Twitch' ? 200 : null
     const total = 2005
     env.history.enabled = false
     for (let i = 0; i < total; i++) {
@@ -134,7 +136,8 @@ module.exports = ({ test, assert, boot, site }) => {
     assert.equal(env.state.list.children.length, 0)
     env.history.enabled = true
     env.api.renderMessages(env.state, true)
-    assert.equal(env.state.list.firstChild.children.at(-1).textContent, '0')
+    assert.equal(env.state.list.children.length, windowSize || total)
+    assert.equal(env.state.list.firstChild.children.at(-1).textContent, windowSize ? String(total - windowSize) : '0')
     assert.equal(env.state.count.textContent, `${total} 則`)
     env.document.hidden = true
     const batch = 50
@@ -150,8 +153,8 @@ module.exports = ({ test, assert, boot, site }) => {
     env.flushFrames()
     assert.equal(env.history.removed.size, 0)
     const afterTotal = total + batch
-    assert.equal(env.state.list.children.length, afterTotal)
-    assert.equal(env.state.list.firstChild.children.at(-1).textContent, '0')
+    assert.equal(env.state.list.children.length, windowSize ? windowSize + batch : afterTotal)
+    assert.equal(env.state.list.firstChild.children.at(-1).textContent, windowSize ? String(total - windowSize) : '0')
     assert.equal(env.state.list.children.at(-1).children.at(-1).textContent, `background-${batch - 1}`)
     assert.equal(env.state.count.textContent, `${afterTotal} 則`)
   })

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.11.11
+// @version     0.11.12
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -21,6 +21,8 @@
   const STORAGE_KEY = 'twitch-live-chat-tweaks-settings-v1'
   const MAX_CHANNELS = 5
   const MAX_DISPLAY_NAMES = 500
+  const RENDER_BATCH_SIZE = 200
+  const LOAD_MORE_THRESHOLD = 160
   const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
   const GQL_URL = 'https://gql.twitch.tv/gql'
   const GQL_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
@@ -407,6 +409,35 @@
     }
     return node
   }
+  const attrInTree = (node, name) => {
+    const pair = Array.isArray(node?.attributes) ? node.attributes.find(attr => attr[0] === name) : null
+    return typeof pair?.[1] === 'string' ? pair[1] : ''
+  }
+  const hasClassInTree = (node, className) => attrInTree(node, 'class').split(/\s+/).includes(className)
+  const treeHasTime = tree => Array.isArray(tree?.children) && tree.children.some(child => String(child?.tag || '').toLowerCase() === 'time')
+  const treeText = (node, depth = 0) => {
+    if (!node || depth > 20) return ''
+    if (typeof node.text === 'string') return node.text
+    return (Array.isArray(node.children) ? node.children : []).map(child => treeText(child, depth + 1)).join('')
+  }
+  const treeAuthorMeta = tree => {
+    const strong = Array.isArray(tree?.children)
+      ? tree.children.find(child => String(child?.tag || '').toLowerCase() === 'strong')
+      : null
+    if (!strong) return { name: '', color: '' }
+    const colorPair = Array.isArray(strong.styles) ? strong.styles.find(entry => entry[0] === 'color') : null
+    return { name: treeText(strong), color: typeof colorPair?.[1] === 'string' ? colorPair[1] : '' }
+  }
+  const stripReplyFromTree = tree => {
+    if (!tree || typeof tree !== 'object') return tree
+    const attrs = (Array.isArray(tree.attributes) ? tree.attributes : []).filter(attr => attr[0] !== 'class')
+    attrs.push(['class', 'ttc-message'])
+    return {
+      ...tree,
+      attributes: attrs,
+      children: (Array.isArray(tree.children) ? tree.children : []).filter(child => !hasClassInTree(child, 'ttc-reply')),
+    }
+  }
   const viewTime = view => (view ? [...view.children].find(child => child.tagName?.toLowerCase() === 'time') || null : null)
   const sanitizeReply = reply => {
     if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return null
@@ -489,7 +520,7 @@
     broadcastAt: Number.isFinite(record.broadcastAt) ? record.broadcastAt : null,
     moderator: record.moderator, broadcaster: record.broadcaster, vip: record.vip,
     reply: sanitizeReply(record.reply),
-    fingerprint: record.fingerprint, tree: archiveTree(record.view),
+    fingerprint: record.fingerprint, tree: record._hasView === false && record._savedTree ? record._savedTree : archiveTree(record.view),
   })
   const validArchiveRecord = (saved, scope) => saved && saved.scope === scope &&
     typeof saved.storageId === 'string' && typeof saved.id === 'string' &&
@@ -660,7 +691,8 @@
     if (view) viewDates.set(view, dateKey)
   }
   const syncRecordTime = (record, history = null) => {
-    const time = viewTime(record?.view)
+    if (!record || record._hasView === false) return
+    const time = viewTime(record.view)
     if (!time) return
     if (hasVodOffset(record)) {
       if (history?.settings?.vodTimeMode === 'broadcast') {
@@ -731,7 +763,7 @@
     return quote
   }
   const syncReplyView = record => {
-    if (!record?.view || !record.reply) return
+    if (!record || record._hasView === false || !record.view || !record.reply) return
     const nextQuote = makeReplyView(record.reply)
     const oldQuote = $('.ttc-reply', record.view)
     if (oldQuote) oldQuote.replaceWith(nextQuote)
@@ -760,31 +792,49 @@
     return row
   }
   const restoreRecord = (saved, history = null) => {
-    if (saved.tree?.tag !== 'div') return null
-    const view = restoreTree(saved.tree)
-    const time = viewTime(view)
-    if (!view || !time) return null
+    if (saved.tree?.tag !== 'div' || !treeHasTime(saved.tree)) return null
     const stripReply = Boolean(history?.channel?.startsWith('vod:') || saved.reply?.inferred === true)
     const reply = stripReply ? null : sanitizeReply(saved.reply)
+    const savedTree = stripReply && saved.reply ? stripReplyFromTree(saved.tree) : saved.tree
     const vodOffset = hasVodOffset(saved) ? Math.floor(saved.vodOffset) : null
     const broadcastAt = Number.isFinite(saved.broadcastAt) ? saved.broadcastAt : null
-    view.className = reply ? 'ttc-message ttc-has-reply' : 'ttc-message'
-    if (reply && !$('.ttc-reply', view)) view.insertBefore(makeReplyView(reply), view.firstChild)
-    else if (!reply) $('.ttc-reply', view)?.remove()
-    const authorNode = [...view.children].find(child => child.tagName?.toLowerCase() === 'strong')
-    if (authorNode) authorNode.textContent = formatAuthorLabel(authorNode.textContent, saved.user)
-    if (reply) {
-      const replyLabel = formatAuthorLabel(reply.parentDisplayName, reply.parentUser)
-      const replyAuthor = $('.ttc-reply-author', view)
-      if (replyAuthor && replyLabel) replyAuthor.textContent = `@${replyLabel}`
-    }
+    const authorMeta = treeAuthorMeta(savedTree)
     const record = { id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
       vodOffset, broadcastAt,
       order: Number.isSafeInteger(saved.order) ? saved.order : 0,
       moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
       reply,
-      fingerprint: saved.fingerprint, view, retained: true }
-    syncRecordTime(record, history)
+      fingerprint: saved.fingerprint, retained: true,
+      _savedTree: savedTree, _hydratedView: null, _hasView: false,
+      _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history }
+    Object.defineProperty(record, 'view', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (this._hydratedView) return this._hydratedView
+        const view = restoreTree(this._savedTree) || document.createElement('div')
+        view.className = this.reply ? 'ttc-message ttc-has-reply' : 'ttc-message'
+        if (this.reply && !$('.ttc-reply', view)) view.insertBefore(makeReplyView(this.reply), view.firstChild || null)
+        else if (!this.reply) $('.ttc-reply', view)?.remove()
+        const authorNode = [...view.children].find(child => child.tagName?.toLowerCase() === 'strong')
+        if (authorNode) authorNode.textContent = formatAuthorLabel(authorNode.textContent, this.user)
+        if (this.reply) {
+          const replyLabel = formatAuthorLabel(this.reply.parentDisplayName, this.reply.parentUser)
+          const replyAuthor = $('.ttc-reply-author', view)
+          if (replyAuthor && replyLabel) replyAuthor.textContent = `@${replyLabel}`
+        }
+        this._hydratedView = view
+        this._hasView = true
+        this._savedTree = null
+        syncRecordTime(this, this._history)
+        return view
+      },
+      set(next) {
+        this._hydratedView = next
+        this._hasView = Boolean(next)
+        this._savedTree = null
+      },
+    })
     return record
   }
   const updateArchiveStatus = history => {
@@ -920,12 +970,21 @@
       history.messages.sort(compareRecords)
       const owner = isVod ? getVodOwner() : history.channel
       for (const record of history.messages) {
-        const authorNode = [...record.view.children].find(child => child.tagName?.toLowerCase() === 'strong')
-        rememberUser(history, record.user, authorNode?.textContent || '', {
+        let authorName = ''
+        let authorColor = ''
+        if (record._hasView === false) {
+          authorName = record._authorName || ''
+          authorColor = record._authorColor || ''
+        } else {
+          const authorNode = [...record.view.children].find(child => child.tagName?.toLowerCase() === 'strong')
+          authorName = authorNode?.textContent || ''
+          authorColor = authorNode?.style?.color || ''
+        }
+        rememberUser(history, record.user, authorName, {
           moderator: record.moderator,
           broadcaster: record.broadcaster,
           vip: record.vip,
-          color: authorNode?.style?.color || '',
+          color: authorColor,
         })
       }
       for (const record of history.messages) {
@@ -1558,11 +1617,22 @@
   }
 
   const normalizeSearch = value => String(value || '').normalize('NFKC').toLowerCase().trim()
+  const stripSearchMentions = value =>
+    String(value || '').replace(/(^|[^\p{L}\p{N}_./-]|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[@＠][^\s,，.。!！?？:：;；]+/gu, '$1 ')
+  const extractSavedTreeSearchText = (node, depth = 0) => {
+    if (!node || depth > 20) return ''
+    if (typeof node.text === 'string') return stripSearchMentions(node.text)
+    const tag = String(node.tag || '').toLowerCase()
+    if (tag === 'img') return ''
+    if (hasClassInTree(node, 'mention-fragment') || attrInTree(node, 'data-a-target') === 'chat-message-mention') return ''
+    return (Array.isArray(node.children) ? node.children : [])
+      .map(child => extractSavedTreeSearchText(child, depth + 1))
+      .filter(Boolean)
+      .join(' ')
+  }
   const extractSearchBodyText = node => {
     if (!node) return ''
-    if (node.nodeType === 3 || node.tagName === '#text') {
-      return String(node.textContent || '').replace(/(^|[^\p{L}\p{N}_./-]|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[@＠][^\s,，.。!！?？:：;；]+/gu, '$1 ')
-    }
+    if (node.nodeType === 3 || node.tagName === '#text') return stripSearchMentions(node.textContent)
     if (node.nodeType !== 1) return ''
     if (node.matches?.('.mention-fragment, [data-a-target="chat-message-mention"]')) return ''
     if ((node.localName || node.tagName || '').toLowerCase() === 'img') return ''
@@ -1571,17 +1641,37 @@
   const messageSearchText = record => {
     if (record._searchText) return record._searchText
     const parts = [record.user]
-    for (const node of [...(record.view?.childNodes || [])]) {
-      if (node.matches?.('.ttc-time, .ttc-reply')) continue
-      if (node.nodeType === 1 && (node.localName || node.tagName || '').toLowerCase() === 'strong') {
-        parts.push(node.textContent)
-      } else {
-        parts.push(extractSearchBodyText(node))
+    if (record._hasView === false && record._savedTree) {
+      for (const child of Array.isArray(record._savedTree.children) ? record._savedTree.children : []) {
+        if (hasClassInTree(child, 'ttc-time') || hasClassInTree(child, 'ttc-reply')) continue
+        if (String(child.tag || '').toLowerCase() === 'strong') {
+          parts.push(formatAuthorLabel(treeText(child), record.user))
+        } else {
+          parts.push(extractSavedTreeSearchText(child))
+        }
+      }
+    } else {
+      for (const node of [...(record.view?.childNodes || [])]) {
+        if (node.matches?.('.ttc-time, .ttc-reply')) continue
+        if (node.nodeType === 1 && (node.localName || node.tagName || '').toLowerCase() === 'strong') {
+          parts.push(node.textContent)
+        } else {
+          parts.push(extractSearchBodyText(node))
+        }
       }
     }
     const text = normalizeSearch(parts.filter(Boolean).join(' '))
     record._searchText = text
     return text
+  }
+  const syncCountDisplay = (state, countText) => {
+    if (!state?.count) return
+    if (state.count.textContent !== countText) state.count.textContent = countText
+    if (state.hasOlderMessages) {
+      state.count.setAttribute?.('title', `已載入最近 ${state.renderedCount} / ${state.totalVisibleCount} 則，往上捲動自動載入更早訊息`)
+    } else {
+      state.count.removeAttribute?.('title')
+    }
   }
   const unmountRecordView = (state, record) => {
     const oldView = record.renderedView
@@ -1592,22 +1682,30 @@
     record.renderedView = null
     record.visible = false
   }
-  const renderMessageSearch = (state, query) => {
-    const { history, list, empty, count, latest } = state
+  const renderMessageSearch = (state, query, preservedAnchor = null) => {
+    const { history, list, empty, latest } = state
+    const resetLimit = state.searchQuery !== query
+    state.searchQuery = query
+    if (resetLimit || !Number.isFinite(state.searchRenderLimit)) state.searchRenderLimit = RENDER_BATCH_SIZE
+    const limit = Math.max(RENDER_BATCH_SIZE, state.searchRenderLimit)
+    const anchor = state.inSearchMode ? (preservedAnchor || (!history.follow ? captureViewportAnchor(state) : null)) : null
     if (!state.inSearchMode) {
       releaseMessageViews(state)
       state.inSearchMode = true
+      state.searchQuery = query
+      state.searchRenderLimit = limit
     }
     const words = query.split(/\s+/u)
     const hits = history.messages
       .filter(record => record.retained && matchesFilter(record, history.settings) &&
         words.every(word => messageSearchText(record).includes(word)))
       .sort(compareRecords)
-    const shown = new Set(hits)
+    const start = Math.max(0, hits.length - limit)
+    const page = start > 0 ? hits.slice(start) : hits
+    const shown = new Set(page)
     for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
     let index = 0
     let previousView = null
-    const scrollTop = list.scrollTop
     for (const record of shown) {
       const view = record.view
       if (record.renderedView && record.renderedView !== view) {
@@ -1615,6 +1713,7 @@
         record.renderedView.remove()
       }
       view.hidden = false
+      rowAnchorKeys.set(view, `msg:${record.storageId}`)
       const dateKey = getRecordDateKey(record, history)
       if (dateKey) viewDates.set(view, dateKey)
       else viewDates.delete(view)
@@ -1630,18 +1729,25 @@
       state.messageResizeObserver?.observe(view)
     }
     state.searchShown = shown
-    state.visibleCount = shown.size
+    state.totalVisibleCount = hits.length
+    state.renderedCount = page.length
+    state.visibleCount = hits.length
+    state.hasOlderMessages = start > 0
     history.dirty.clear()
     history.removed.clear()
     state.renderedHistory = null
-    empty.hidden = shown.size > 0
+    empty.hidden = hits.length > 0
     empty.textContent = '找不到符合搜尋的聊天訊息。'
-    count.textContent = `${hits.length} 則符合`
+    syncCountDisplay(state, `${hits.length} 則符合`)
     if (history.follow) {
       list.scrollTop = list.scrollHeight
       state.followScrollTop = list.scrollTop
-    } else {
-      list.scrollTop = scrollTop
+      state.locationPinned = false
+    } else if (anchor) {
+      state.restoringScroll = true
+      restoreViewportAnchor(state, anchor)
+      state.restoringScroll = false
+      state.locationPinned = true
     }
     latest.hidden = history.follow
   }
@@ -1894,7 +2000,7 @@
     const children = list.children
     if (!children.length || typeof list.getBoundingClientRect !== 'function' ||
       typeof children[0]?.getBoundingClientRect !== 'function') {
-      return { key: '', offset: 0, top: list.scrollTop }
+      return { key: '', offset: 0, top: list.scrollTop, scrollHeight: list.scrollHeight }
     }
     const listTop = list.getBoundingClientRect().top
     let low = 0
@@ -1917,6 +2023,7 @@
       key: anchor ? rowAnchorKeys.get(anchor) || '' : '',
       offset: anchor ? anchor.getBoundingClientRect().top - listTop : 0,
       top: list.scrollTop,
+      scrollHeight: list.scrollHeight,
     }
   }
   const restoreViewportAnchor = (state, anchor) => {
@@ -1927,7 +2034,10 @@
       const delta = node.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset
       if (Math.abs(delta) > 0.5) list.scrollTop += delta
     } else {
-      list.scrollTop = anchor.top
+      const deltaH = Number.isFinite(list.scrollHeight) && Number.isFinite(anchor.scrollHeight)
+        ? list.scrollHeight - anchor.scrollHeight
+        : 0
+      list.scrollTop = Math.max(0, anchor.top + (deltaH > 0 ? deltaH : 0))
     }
   }
 
@@ -1954,19 +2064,22 @@
   const renderMessages = (state, rebuild = false, preservedAnchor = null) => {
     cancelMessageRender(state)
     cancelListFollow(state)
-    const { history, list, empty, count, latest } = state
+    const { history, list, empty, latest } = state
     const query = normalizeSearch(history.search)
-    if (query) { renderMessageSearch(state, query); return }
+    if (query) { renderMessageSearch(state, query, preservedAnchor); return }
     if (state.inSearchMode) releaseMessageViews(state)
     empty.textContent = '尚無符合條件的發言。新增目標帳號後開始收集。'
     state.replyDrawers ||= new Map()
     state.openReplyThreads ||= new Set()
     state.targetReplyRefs ||= new Map()
     const filterKey = JSON.stringify(history.settings)
-    const full = rebuild || state.renderedHistory !== history || state.filterKey !== filterKey
+    const contextChanged = state.renderedHistory !== history || state.filterKey !== filterKey
+    if (contextChanged) state.renderLimit = RENDER_BATCH_SIZE
+    state.renderLimit = Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE)
+    const full = rebuild || contextChanged
     const anchor = preservedAnchor || (!history.follow ? captureViewportAnchor(state) : null)
+    let renderRecords
     if (full) {
-      state.visibleCount = 0
       state.mountedTailOrder = 0
       state.mountedTailOffset = null
       clearReplyDrawers(state)
@@ -1974,6 +2087,27 @@
         state.messageResizeObserver?.disconnect()
         list.replaceChildren()
       }
+      const matching = []
+      for (const record of history.messages) {
+        record.renderedView = null
+        record.visible = false
+        record.replyThreadKey = ''
+        record.orphanParentKey = ''
+        record.targetReplyRefId = ''
+        if (record._hasView !== false) record.view?.classList?.remove('ttc-has-replies')
+        if (matchesFilter(record, history.settings)) matching.push(record)
+      }
+      const start = Math.max(0, matching.length - state.renderLimit)
+      renderRecords = start > 0 ? matching.slice(start) : matching
+      state.totalVisibleCount = matching.length
+      state.renderedCount = renderRecords.length
+      state.visibleCount = matching.length
+      state.hasOlderMessages = start > 0
+      state.windowStartRecord = renderRecords[0] || null
+    } else {
+      renderRecords = history.dirty
+      state.totalVisibleCount = Number.isFinite(state.totalVisibleCount) ? state.totalVisibleCount : 0
+      state.renderedCount = Number.isFinite(state.renderedCount) ? state.renderedCount : 0
     }
     let needsReorder = false
     for (const record of history.removed) {
@@ -1981,7 +2115,14 @@
       const threadId = record.id || record.storageId
       const existingDrawer = !full && threadId ? state.replyDrawers.get(`id:${threadId}`) : null
       if (record.renderedView) state.messageResizeObserver?.unobserve(record.renderedView)
-      if (!full && wasVisible) state.visibleCount--
+      if (!full) {
+        if (wasVisible) {
+          state.renderedCount = Math.max(0, state.renderedCount - 1)
+          state.totalVisibleCount = Math.max(0, state.totalVisibleCount - 1)
+        } else if (matchesFilter(record, history.settings)) {
+          state.totalVisibleCount = Math.max(0, state.totalVisibleCount - 1)
+        }
+      }
       record.renderedView?.remove()
       if (record.replyThreadKey) detachFromDrawer(state, record)
       else if (threadId && (existingDrawer || state.targetReplyRefs.get(threadId)?.size)) needsReorder = true
@@ -1995,11 +2136,21 @@
     }
     history.removed.clear()
     if (!full && list.firstChild && viewDates.has(list.firstChild)) syncDateMarker(list.firstChild, null)
-    for (const record of full ? history.messages : history.dirty) {
+    for (const record of renderRecords) {
       const oldView = record.renderedView
       const wasVisible = Boolean(oldView?.parentElement && record.visible)
-      const show = matchesFilter(record, history.settings)
-      state.visibleCount += Number(show) - (full ? 0 : Number(!!wasVisible))
+      const show = full ? true : matchesFilter(record, history.settings)
+      if (!full) {
+        if (!wasVisible && show && state.hasOlderMessages && state.windowStartRecord && compareRecords(record, state.windowStartRecord) < 0) {
+          needsReorder = true
+          continue
+        }
+        const delta = Number(show) - Number(!!wasVisible)
+        state.renderedCount = Math.max(0, state.renderedCount + delta)
+        state.totalVisibleCount = Math.max(state.renderedCount, state.totalVisibleCount + delta)
+        if (delta > 0) state.renderLimit = Math.max(state.renderLimit, state.renderedCount)
+        if (show && !state.windowStartRecord) state.windowStartRecord = record
+      }
       if (!show) {
         const threadId = record.id || record.storageId
         const existingDrawer = !full && threadId ? state.replyDrawers.get(`id:${threadId}`) : null
@@ -2140,10 +2291,13 @@
     history.dirty.clear()
     state.renderedHistory = history
     state.filterKey = filterKey
+    if (!full) {
+      state.visibleCount = state.totalVisibleCount
+      state.hasOlderMessages = state.renderedCount < state.totalVisibleCount
+    }
     if (needsReorder) { renderMessages(state, true, anchor); return }
-    empty.hidden = state.visibleCount > 0
-    const countText = `${state.visibleCount} 則`
-    if (count.textContent !== countText) count.textContent = countText
+    empty.hidden = state.totalVisibleCount > 0
+    syncCountDisplay(state, `${state.totalVisibleCount} 則`)
     // All row writes finish before the one layout read needed for following.
     if (history.follow) {
       list.scrollTop = list.scrollHeight
@@ -2156,6 +2310,31 @@
       state.locationPinned = true
     }
     latest.hidden = history.follow
+  }
+
+  const loadOlderMessages = state => {
+    if (!state?.hasOlderMessages || !state.history?.enabled || state.panel?.hidden || state.loadingOlder) return false
+    state.loadingOlder = true
+    try {
+      const anchor = captureViewportAnchor(state)
+      state.history.follow = false
+      state.latest.hidden = false
+      if (state.inSearchMode) {
+        state.searchRenderLimit = Math.min(
+          state.totalVisibleCount || Number.MAX_SAFE_INTEGER,
+          Math.max(RENDER_BATCH_SIZE, state.searchRenderLimit || RENDER_BATCH_SIZE) + RENDER_BATCH_SIZE
+        )
+      } else {
+        state.renderLimit = Math.min(
+          state.totalVisibleCount || Number.MAX_SAFE_INTEGER,
+          Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE) + RENDER_BATCH_SIZE
+        )
+      }
+      renderMessages(state, true, anchor)
+      return true
+    } finally {
+      state.loadingOlder = false
+    }
   }
 
   const scheduleMessageRender = state => {
@@ -2179,11 +2358,17 @@
       record.replyThreadKey = ''
       record.orphanParentKey = ''
       record.targetReplyRefId = ''
-      record.view?.classList?.remove('ttc-has-replies')
+      if (record._hasView !== false) record.view?.classList?.remove('ttc-has-replies')
     }
     state.targetReplyRefs?.clear()
     state.inSearchMode = false
     state.searchShown = null
+    state.searchQuery = ''
+    state.searchRenderLimit = RENDER_BATCH_SIZE
+    state.hasOlderMessages = false
+    state.renderedCount = 0
+    state.totalVisibleCount = 0
+    state.windowStartRecord = null
     state.renderedHistory = null
     state.mountedTailOrder = 0
     state.mountedTailOffset = null
@@ -2449,6 +2634,10 @@
       if (state.messageSearch) state.messageSearch.value = state.history.search || ''
       const savedAnchor = !state.history.follow ? state.savedReaderAnchor : null
       state.savedReaderAnchor = null
+      if (state.history.follow) {
+        state.renderLimit = RENDER_BATCH_SIZE
+        state.searchRenderLimit = RENDER_BATCH_SIZE
+      }
       renderMessages(state, true, savedAnchor)
     }
   }
@@ -2712,6 +2901,9 @@
         state.followScrollTop = state.list.scrollTop
       }
       state.latest.hidden = state.history.follow
+      if (!state.history.follow && state.hasOlderMessages && state.list.scrollTop <= LOAD_MORE_THRESHOLD) {
+        loadOlderMessages(state)
+      }
     }, { passive: true })
     for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
       state.list.addEventListener(type, event => {
@@ -2719,6 +2911,9 @@
         if (type === 'keydown' && event?.key && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return
         state.readerScrollIntent = true
         state.locationPinned = false
+        if (!state.history.enabled || state.panel.hidden || !state.hasOlderMessages || state.list.scrollTop > LOAD_MORE_THRESHOLD) return
+        if (type === 'wheel' && event?.deltaY < 0) loadOlderMessages(state)
+        else if (type === 'keydown' && ['ArrowUp', 'PageUp', 'Home'].includes(event?.key)) loadOlderMessages(state)
       }, { passive: true })
     }
     state.latest.addEventListener('click', () => {
@@ -2726,7 +2921,11 @@
       state.locationPinned = false
       state.savedReaderAnchor = null
       state.history.follow = true
-      renderMessages(state)
+      const activeLimit = state.inSearchMode ? state.searchRenderLimit : state.renderLimit
+      const shouldTrim = activeLimit > RENDER_BATCH_SIZE
+      state.renderLimit = RENDER_BATCH_SIZE
+      state.searchRenderLimit = RENDER_BATCH_SIZE
+      renderMessages(state, shouldTrim)
     })
     state.host.appendChild(panel)
   }

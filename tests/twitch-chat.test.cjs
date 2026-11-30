@@ -350,7 +350,10 @@ test('Twitch archive: isolate channels, merge concurrent writers, and restore al
   const state = { history: restored, list: new fresh.Element(), empty: {}, count: {}, latest: {} }
   fresh.api.renderMessages(state)
   assert.equal(state.count.textContent, '1003 則')
-  assert.equal(state.list.children[0].children.at(-1).textContent, 'old 0')
+  assert.equal(state.list.children.length, 200)
+  assert.equal(state.hasOlderMessages, true)
+  assert.equal(state.list.children[0].children.at(-1).textContent, 'old 803')
+  assert.equal(restored.messages[0]._hasView, false)
   assert.equal(restored.ids.has('another-channel'), false)
 })
 
@@ -621,6 +624,7 @@ test('Twitch chat: retain >2000 messages without count cap and keep paused reade
   env.api.renderMessages(state)
   assert.equal(state.list.scrollTop, 123)
   assert.equal(state.count.textContent, '2005 則')
+  assert.equal(state.list.children.length, 200)
   assert.equal(state.latest.hidden, false)
   history.follow = true
   env.api.renderMessages(state)
@@ -2644,32 +2648,32 @@ test('Twitch scroll stability: avoid overflow-anchor: none, keep toggles anchore
   state.list.listeners.get('keydown')({ key: 'Control' })
   assert.equal(state.readerScrollIntent, false)
 
-  // Pause reading at m-500 after growing to 1000 messages (m-9 has a 90px open drawer)
-  for (let i = 10; i < 1000; i++) {
+  // Pause reading at m-100 after growing to 190 messages (m-9 has a 90px open drawer)
+  for (let i = 10; i < 190; i++) {
     env.api.captureLine(env.message('mod_a', `msg ${i}`, 'Moderator', `m-${i}`).line, history)
   }
   state.latest.listeners.get('click')()
   state.list.listeners.get('wheel')({})
-  state.list.scrollTop = 500 * 30 + 90
+  state.list.scrollTop = 100 * 30 + 90
   state.list.listeners.get('scroll')()
   assert.equal(history.follow, false)
-  const row500 = history.ids.get('m-500').view
-  assert.equal(row500.getBoundingClientRect().top, LIST_TOP)
+  const row100 = history.ids.get('m-100').view
+  assert.equal(row100.getBoundingClientRect().top, LIST_TOP)
 
-  // Remove 5 oldest retained records (150px) with no full scan -> m-500 stays pinned at LIST_TOP
+  // Remove 5 oldest retained records (150px) with no full scan -> m-100 stays pinned at LIST_TOP
   for (const rec of history.messages.splice(0, 5)) {
     rec.retained = false
     history.ids.delete(rec.id)
     history.removed.add(rec)
   }
   history.messages[Symbol.iterator] = () => { throw Error('unexpected full history scan') }
-  for (let i = 1000; i < 1005; i++) {
+  for (let i = 190; i < 195; i++) {
     env.api.captureLine(env.message('mod_a', `msg ${i}`, 'Moderator', `m-${i}`).line, history)
   }
   env.api.renderMessages(state)
   delete history.messages[Symbol.iterator]
-  assert.equal(state.list.scrollTop, 495 * 30 + 90)
-  assert.equal(row500.getBoundingClientRect().top, LIST_TOP)
+  assert.equal(state.list.scrollTop, 95 * 30 + 90)
+  assert.equal(row100.getBoundingClientRect().top, LIST_TOP)
   assert.equal(state.locationPinned, true)
 
   // Deferred scroll event after programmatic restore must not clobber paused follow state
@@ -2677,13 +2681,13 @@ test('Twitch scroll stability: avoid overflow-anchor: none, keep toggles anchore
   state.list.listeners.get('scroll')()
   assert.equal(history.follow, false)
 
-  // Closing (display:none resets scrollTop to 0 and collapses m-9's 90px open drawer) and reopening keeps m-500 anchored at LIST_TOP
+  // Closing (display:none resets scrollTop to 0 and collapses m-9's 90px open drawer) and reopening keeps m-100 anchored at LIST_TOP
   env.api.setEnabled(state, false)
   state.list.scrollTop = 0
   env.api.setEnabled(state, true)
   assert.equal(history.follow, false)
-  assert.equal(state.list.scrollTop, 495 * 30)
-  assert.equal(row500.getBoundingClientRect().top, LIST_TOP)
+  assert.equal(state.list.scrollTop, 95 * 30)
+  assert.equal(row100.getBoundingClientRect().top, LIST_TOP)
 
   env.api.unmount()
 })
@@ -4054,6 +4058,162 @@ test('Twitch message search: exclude reply quotes and @mentions while matching s
     state.messageSearch.listeners.get('input')()
     assert.equal(state.count.textContent, '1 則符合')
   }
+
+  env.api.unmount()
+})
+
+test('Twitch windowed loading: default to latest 200 messages, auto-load +200 upward on scroll/wheel without scroll jump, upgrade boundary reply threads, search unhydrated history with 200-batch pagination, and reset on latest click', async () => {
+  const database = fakeIndexedDB()
+  const seed = boot({ database })
+  const seedHistory = seed.api.getHistory('sample_channel')
+  await seedHistory.restorePromise
+
+  for (let i = 0; i < 550; i++) {
+    if (i === 360) {
+      const replyLine = seed.message(`viewer_${i}`, `broadhit reply ${i}`, '', `m-${i}`).line
+      replyLine.__reactFiber$1 = {
+        memoizedProps: {
+          message: {
+            id: `m-${i}`,
+            user: { userLogin: `viewer_${i}`, userDisplayName: `viewer_${i}` },
+            reply: {
+              parentMsgId: 'm-348',
+              parentUserLogin: 'mod_a',
+              parentDisplayName: 'ModA',
+              parentMessageBody: 'broadhit msg 348',
+              parentDeleted: false,
+            },
+          },
+        },
+      }
+      seed.api.captureLine(replyLine, seedHistory)
+    } else {
+      const text = i === 5 ? 'needle_old_5' : `broadhit msg ${i}`
+      seed.api.captureLine(seed.message('mod_a', text, 'Moderator', `m-${i}`).line, seedHistory)
+    }
+  }
+  await seed.api.flushHistory(seedHistory)
+
+  const env = boot({ database })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const scroller = stream.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await state.history.restorePromise
+
+  const LIST_TOP = 100
+  state.list.clientHeight = 300
+  state.list.scrollTop = 0
+  Object.defineProperty(state.list, 'scrollHeight', {
+    get() { return state.list.children.length * 30 },
+  })
+  state.list.getBoundingClientRect = () => ({ top: LIST_TOP, bottom: LIST_TOP + state.list.clientHeight, height: state.list.clientHeight })
+  const attachRects = node => {
+    node.getBoundingClientRect = () => {
+      const idx = state.list.children.indexOf(node)
+      const top = LIST_TOP + (idx === -1 ? 0 : idx * 30) - state.list.scrollTop
+      return { top, bottom: top + 30, height: 30 }
+    }
+    const origReplaceWith = node.replaceWith.bind(node)
+    node.replaceWith = other => {
+      attachRects(other)
+      origReplaceWith(other)
+    }
+  }
+  const origAppend = state.list.appendChild.bind(state.list)
+  state.list.appendChild = child => { attachRects(child); return origAppend(child) }
+  const origInsertBefore = state.list.insertBefore.bind(state.list)
+  state.list.insertBefore = (child, ref) => { attachRects(child); return origInsertBefore(child, ref) }
+
+  // 1. Opening defaults to latest 200 matching messages, leaving older records unhydrated
+  env.api.setEnabled(state, true)
+  const { history } = state
+  assert.equal(history.messages.length, 550)
+  assert.equal(state.count.textContent, '550 則')
+  assert.equal(state.list.children.length, 200)
+  assert.equal(state.hasOlderMessages, true)
+  assert.equal(history.ids.get('m-0')._hasView, false)
+  assert.equal(history.ids.get('m-349')._hasView, false)
+  assert.equal(history.ids.get('m-350')._hasView, true)
+  assert.equal(state.list.children[0], history.ids.get('m-350').view)
+  assert.ok(state.list.children.find(n => n.classList?.contains('ttc-reply-group')), 'm-360 reply starts as orphan group while m-348 is outside window')
+
+  // 2. Search covers unhydrated history without hydrating unrelated records, and paginates >200 search hits upward
+  state.messageSearch.value = 'needle_old_5'
+  state.messageSearch.listeners.get('input')()
+  assert.equal(state.count.textContent, '1 則符合')
+  assert.equal(state.list.children.length, 1)
+  assert.equal(state.list.children[0], history.ids.get('m-5').view)
+  assert.equal(history.ids.get('m-1')._hasView, false)
+
+  state.messageSearch.value = 'broadhit'
+  state.messageSearch.listeners.get('input')()
+  assert.equal(state.count.textContent, '549 則符合')
+  assert.equal(state.list.children.length, 200)
+  assert.equal(state.hasOlderMessages, true)
+  assert.equal(history.ids.get('m-1')._hasView, false)
+
+  state.list.listeners.get('wheel')({ deltaY: 1 })
+  state.list.scrollTop = 30
+  const searchAnchor = state.list.children[1]
+  const searchTopBefore = searchAnchor.getBoundingClientRect().top
+  state.list.listeners.get('scroll')()
+  assert.equal(state.list.children.length, 400)
+  assert.equal(searchAnchor.getBoundingClientRect().top, searchTopBefore)
+  assert.equal(history.ids.get('m-1')._hasView, false)
+
+  state.history.follow = true
+  state.messageSearch.value = ''
+  state.messageSearch.listeners.get('input')()
+  assert.equal(state.list.children.length, 200)
+  assert.equal(history.ids.get('m-1')._hasView, false)
+
+  // 3. Scroll near top -> auto-loads +200 older messages (m-150..m-549), upgrades boundary reply thread, and preserves visual anchor
+  state.list.listeners.get('wheel')({ deltaY: 1 })
+  state.list.scrollTop = 60 // m-352 sits cleanly at LIST_TOP (idx 2 * 30 - 60 = 0)
+  const anchor352 = history.ids.get('m-352').view
+  const topBeforeLoad = anchor352.getBoundingClientRect().top
+  assert.equal(topBeforeLoad, LIST_TOP)
+  state.list.listeners.get('scroll')()
+
+  assert.equal(history.follow, false)
+  assert.equal(state.list.children.length, 399, '400 matching records with m-360 folded inside m-348 thread')
+  assert.equal(state.renderedCount, 400)
+  assert.equal(state.hasOlderMessages, true)
+  assert.equal(state.list.children[0], history.ids.get('m-150').view)
+  assert.ok(history.ids.get('m-348').view.closest('.ttc-thread'), 'm-348 and m-360 merged into real thread')
+  assert.equal(state.list.querySelectorAll('.ttc-reply-group').length, 0)
+  assert.equal(anchor352.getBoundingClientRect().top, topBeforeLoad, 'm-352 must stay anchored at exact same viewport top')
+  assert.equal(history.ids.get('m-0')._hasView, false)
+
+  // 3. Wheel up at scrollTop = 0 -> loads remaining 150 older messages and preserves top row position
+  state.list.scrollTop = 0
+  const anchor150 = history.ids.get('m-150').view
+  const topBeforeWheel = anchor150.getBoundingClientRect().top
+  state.list.listeners.get('wheel')({ deltaY: -120 })
+  assert.equal(state.list.children.length, 549, 'all 550 matching records with m-360 folded inside m-348 thread')
+  assert.equal(state.renderedCount, 550)
+  assert.equal(state.hasOlderMessages, false)
+  assert.equal(state.list.children[0], history.ids.get('m-0').view)
+  assert.equal(anchor150.getBoundingClientRect().top, topBeforeWheel)
+
+  // 4. Close & reopen while paused preserves loaded window & anchor; clicking "回到最新訊息" trims back to latest 200
+  env.api.setEnabled(state, false)
+  state.list.scrollTop = 0
+  env.api.setEnabled(state, true)
+  assert.equal(state.list.children.length, 549)
+  assert.equal(anchor150.getBoundingClientRect().top, topBeforeWheel)
+
+  state.latest.listeners.get('click')()
+  assert.equal(history.follow, true)
+  assert.equal(state.list.children.length, 200)
+  assert.equal(state.hasOlderMessages, true)
+  assert.equal(state.list.children[0], history.ids.get('m-350').view)
 
   env.api.unmount()
 })
