@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.11.12
+// @version     0.12.0
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供每分鐘社群名單 MOD／VIP 在線監控與在線徽章，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -28,6 +28,9 @@
   const GQL_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
   const GQL_TIMEOUT_MS = 8000
   const GQL_RETRY_COOLDOWN_MS = 30000
+  const COMMUNITY_POLL_INTERVAL_MS = 60000
+  const COMMUNITY_RETRY_COOLDOWN_MS = 5000
+  const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const MAX_VOD_START_CACHE = 50
   const ARCHIVE_DB = 'twitch-live-chat-tweaks-history-v1'
   const pageKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`
@@ -45,10 +48,22 @@
   const histories = new Map()
   const vodStartCache = new Map()
   const vodStartRequests = new Map()
+  const communityWatchStates = new Map()
+  const gqlSessionHeaders = {
+    clientId: GQL_CLIENT_ID,
+    integrity: '',
+    integrityExpiresAt: 0,
+    authorization: '',
+    deviceId: '',
+    sessionId: '',
+    clientVersion: '',
+  }
+  let internalGqlFetchDepth = 0
+  let notifyCommunityIntegrityReady = () => {}
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
   const normalizeVodTimeMode = value => value === 'broadcast' ? 'broadcast' : 'offset'
-  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, replies: true, vodTimeMode: 'offset', users: [], excludedUsers: [] })
+  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, replies: true, vodTimeMode: 'offset', users: [], excludedUsers: [], watchUsers: [] })
   let globalSettings = defaultSettings()
   let mounted = null
   let refreshTimer = 0
@@ -100,6 +115,81 @@
     return changed
   }
 
+  const readHeaderValue = (headers, targetName) => {
+    if (!headers || !targetName) return ''
+    const lower = targetName.toLowerCase()
+    if (typeof headers.get === 'function') return String(headers.get(targetName) || headers.get(lower) || '').trim()
+    if (Array.isArray(headers)) {
+      for (const entry of headers) {
+        if (Array.isArray(entry) && String(entry[0] || '').toLowerCase() === lower) return String(entry[1] || '').trim()
+      }
+      return ''
+    }
+    if (typeof headers === 'object') {
+      for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lower && value != null) return String(value).trim()
+      }
+    }
+    return ''
+  }
+
+  const readCookieValue = name => {
+    try {
+      const raw = typeof document !== 'undefined' && typeof document.cookie === 'string' ? document.cookie : ''
+      if (!raw) return ''
+      for (const part of raw.split(';')) {
+        const eq = part.indexOf('=')
+        if (eq === -1) continue
+        if (part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim())
+      }
+    } catch (_) {}
+    return ''
+  }
+
+  const captureGqlRequestHeaders = (input, init) => {
+    let integrityUpdated = false
+    for (const source of [input?.headers, init?.headers]) {
+      if (!source) continue
+      const clientId = readHeaderValue(source, 'Client-ID')
+      const integrity = readHeaderValue(source, 'Client-Integrity')
+      const authorization = readHeaderValue(source, 'Authorization')
+      const deviceId = readHeaderValue(source, 'X-Device-Id')
+      const sessionId = readHeaderValue(source, 'Client-Session-Id')
+      const clientVersion = readHeaderValue(source, 'Client-Version')
+      if (clientId) gqlSessionHeaders.clientId = clientId
+      if (integrity && integrity !== gqlSessionHeaders.integrity) {
+        gqlSessionHeaders.integrity = integrity
+        gqlSessionHeaders.integrityExpiresAt = 0
+        integrityUpdated = true
+      }
+      if (authorization) gqlSessionHeaders.authorization = authorization
+      if (deviceId) gqlSessionHeaders.deviceId = deviceId
+      if (sessionId) gqlSessionHeaders.sessionId = sessionId
+      if (clientVersion) gqlSessionHeaders.clientVersion = clientVersion
+    }
+    if (integrityUpdated) notifyCommunityIntegrityReady()
+  }
+
+  const buildCommunityGqlHeaders = () => {
+    const headers = {
+      'Client-ID': gqlSessionHeaders.clientId || GQL_CLIENT_ID,
+      'Content-Type': 'application/json',
+    }
+    if (gqlSessionHeaders.integrity && (!gqlSessionHeaders.integrityExpiresAt || Date.now() < gqlSessionHeaders.integrityExpiresAt)) {
+      headers['Client-Integrity'] = gqlSessionHeaders.integrity
+    }
+    const authorization = gqlSessionHeaders.authorization || (() => {
+      const token = readCookieValue('auth-token')
+      return token ? `OAuth ${token}` : ''
+    })()
+    if (authorization) headers.Authorization = authorization
+    const deviceId = gqlSessionHeaders.deviceId || readCookieValue('unique_id')
+    if (deviceId) headers['X-Device-Id'] = deviceId
+    if (gqlSessionHeaders.sessionId) headers['Client-Session-Id'] = gqlSessionHeaders.sessionId
+    if (gqlSessionHeaders.clientVersion) headers['Client-Version'] = gqlSessionHeaders.clientVersion
+    return headers
+  }
+
   const installVodEmoteFetchFix = () => {
     const fetchHost = typeof window !== 'undefined' && typeof window.fetch === 'function'
       ? window
@@ -109,8 +199,26 @@
     const ttcVodEmoteFetch = function (...args) {
       const input = args[0]
       const reqUrl = typeof input === 'string' ? input : (input?.href || input?.url || '')
-      if (!/^https:\/\/gql\.twitch\.tv\/gql(?:$|[?#])/i.test(reqUrl)) {
+      const isIntegrity = /^https:\/\/gql\.twitch\.tv\/integrity(?:$|[?#])/i.test(reqUrl)
+      const isGql = !isIntegrity && /^https:\/\/gql\.twitch\.tv\/gql(?:$|[?#])/i.test(reqUrl)
+      if (!isIntegrity && !isGql) {
         return origFetch.apply(this, args)
+      }
+      if (internalGqlFetchDepth === 0) captureGqlRequestHeaders(input, args[1])
+      if (isIntegrity) {
+        return Promise.resolve(origFetch.apply(this, args)).then(async response => {
+          if (!response || !response.ok || typeof response.clone !== 'function') return response
+          try {
+            const payload = JSON.parse(await response.clone().text())
+            if (typeof payload?.token === 'string' && payload.token) {
+              const changed = payload.token !== gqlSessionHeaders.integrity
+              gqlSessionHeaders.integrity = payload.token
+              gqlSessionHeaders.integrityExpiresAt = Number.isFinite(Number(payload.expiration)) ? Number(payload.expiration) : 0
+              if (changed) notifyCommunityIntegrityReady()
+            }
+          } catch (_) {}
+          return response
+        })
       }
       const reqBody = args[1] && typeof args[1].body === 'string' ? args[1].body : null
       if (reqBody !== null && !reqBody.includes('VideoCommentsByOffsetOrCursor')) {
@@ -229,13 +337,15 @@
     vodTimeMode: normalizeVodTimeMode(settings.vodTimeMode),
     users: [...(settings.users || [])],
     excludedUsers: [...(settings.excludedUsers || [])],
+    watchUsers: [...(settings.watchUsers || [])],
   })
 
   const loadSettings = (channel = '') => {
     try {
       const stored = readSavedSettings()
       const flat = 'moderators' in stored || 'broadcaster' in stored || 'vip' in stored || 'replies' in stored ||
-        'vodTimeMode' in stored || Array.isArray(stored.users) || Array.isArray(stored.excludedUsers)
+        'vodTimeMode' in stored || Array.isArray(stored.users) || Array.isArray(stored.excludedUsers) ||
+        Array.isArray(stored.watchUsers)
       if (flat) {
         globalSettings = {
           moderators: stored.moderators !== false,
@@ -245,6 +355,7 @@
           vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
           users: normalizeUsers(Array.isArray(stored.users) ? stored.users.join(' ') : ''),
           excludedUsers: normalizeUsers(Array.isArray(stored.excludedUsers) ? stored.excludedUsers.join(' ') : ''),
+          watchUsers: normalizeUsers(Array.isArray(stored.watchUsers) ? stored.watchUsers.join(' ') : ''),
         }
         return cloneSettings(globalSettings)
       }
@@ -260,6 +371,7 @@
         vodTimeMode: normalizeVodTimeMode(legacyGlobal?.vodTimeMode ?? legacyChannel?.vodTimeMode ?? entries.find(entry => entry.vodTimeMode === 'broadcast')?.vodTimeMode),
         users: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.users) ? entry.users : []).join(' ')),
         excludedUsers: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.excludedUsers) ? entry.excludedUsers : []).join(' ')),
+        watchUsers: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.watchUsers) ? entry.watchUsers : []).join(' ')),
       }
       return cloneSettings(globalSettings)
     } catch (_) {
@@ -276,6 +388,7 @@
       vodTimeMode: normalizeVodTimeMode(history.settings.vodTimeMode),
       users: normalizeUsers((history.settings.users || []).join(' ')),
       excludedUsers: normalizeUsers((history.settings.excludedUsers || []).join(' ')),
+      watchUsers: normalizeUsers((history.settings.watchUsers || []).join(' ')),
     }
     globalSettings = cloneSettings(next)
     for (const item of histories.values()) item.settings = cloneSettings(next)
@@ -285,10 +398,16 @@
     } catch (_) { return false }
   }
 
-  const changeTargetUsers = (settings, input, remove = false, exclude = false) => {
+  const targetListKey = (mode = false) => {
+    if (mode === true || mode === 'exclude') return 'excludedUsers'
+    if (mode === 'watch') return 'watchUsers'
+    return 'users'
+  }
+
+  const changeTargetUsers = (settings, input, remove = false, mode = false) => {
     const user = String(input || '').trim().toLowerCase().replace(/^@/, '')
     if (!/^[a-z0-9_]{1,25}$/.test(user)) return null
-    const key = exclude ? 'excludedUsers' : 'users'
+    const key = targetListKey(mode)
     const users = settings[key] || []
     return { ...settings, [key]: remove
       ? users.filter(name => name !== user)
@@ -2072,7 +2191,7 @@
     state.replyDrawers ||= new Map()
     state.openReplyThreads ||= new Set()
     state.targetReplyRefs ||= new Map()
-    const filterKey = JSON.stringify(history.settings)
+    const filterKey = JSON.stringify({ ...history.settings, watchUsers: undefined })
     const contextChanged = state.renderedHistory !== history || state.filterKey !== filterKey
     if (contextChanged) state.renderLimit = RENDER_BATCH_SIZE
     state.renderLimit = Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE)
@@ -2390,7 +2509,9 @@
   const TOOLTIP_HOVER_GRACE = 100
   let nextTooltipId = 0
   let openTooltipState = null
+  let openWatchPopoverState = null
   let tooltipDismissBound = false
+  let watchPopoverDismissBound = false
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -2398,8 +2519,418 @@
     if (tooltipDismissBound) return
     tooltipDismissBound = true
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && openTooltipState) hideTooltip(openTooltipState)
+      if (event.key !== 'Escape') return
+      if (openTooltipState) hideTooltip(openTooltipState)
+      if (openWatchPopoverState) closeWatchPopover(openWatchPopoverState)
     })
+  }
+
+  const bindWatchPopoverDismiss = () => {
+    if (watchPopoverDismissBound) return
+    watchPopoverDismissBound = true
+    document.addEventListener('pointerdown', event => {
+      const state = openWatchPopoverState
+      if (!state?.watchPopoverOpen) return
+      const target = event?.target
+      if (target && (state.watchPopover?.contains?.(target) || state.watchBadge?.contains?.(target))) return
+      closeWatchPopover(state)
+    })
+  }
+
+  const getCommunityWatchState = channel => {
+    if (!channel || channel.startsWith('vod:')) return null
+    let watchState = communityWatchStates.get(channel)
+    if (!watchState) {
+      watchState = {
+        channel,
+        moderators: new Set(),
+        vips: new Set(),
+        online: [],
+        lastCheckedAt: 0,
+        lastError: '',
+        needsIntegrity: false,
+        lastIntegrityRetryAt: 0,
+        inflight: null,
+      }
+    } else {
+      communityWatchStates.delete(channel)
+    }
+    communityWatchStates.set(channel, watchState)
+    if (communityWatchStates.size > MAX_CHANNELS * 2) {
+      communityWatchStates.delete(communityWatchStates.keys().next().value)
+    }
+    return watchState
+  }
+
+  const recomputeWatchMatches = (watchState, settings) => {
+    if (!watchState) return []
+    const watchUsers = normalizeUsers((settings?.watchUsers || []).join(' '))
+    if (!watchUsers.length) {
+      watchState.online = []
+      return watchState.online
+    }
+    const matches = []
+    for (const login of watchUsers) {
+      const role = watchState.moderators.has(login) ? 'MOD' : (watchState.vips.has(login) ? 'VIP' : '')
+      if (role) matches.push({ login, role })
+    }
+    matches.sort((a, b) => a.login.localeCompare(b.login))
+    watchState.online = matches
+    return matches
+  }
+
+  const fetchChannelModVip = channel => {
+    const watchState = getCommunityWatchState(channel)
+    if (!watchState || typeof fetch !== 'function') return Promise.resolve(null)
+    if (watchState.inflight) return watchState.inflight
+    const request = (async () => {
+      const headers = buildCommunityGqlHeaders()
+      try {
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(GQL_TIMEOUT_MS)
+          : undefined
+        internalGqlFetchDepth++
+        let response
+        try {
+          response = await fetch(GQL_URL, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              query: COMMUNITY_WATCH_QUERY,
+              variables: { login: channel },
+            }),
+            ...(signal ? { signal } : {}),
+          })
+        } finally {
+          internalGqlFetchDepth--
+        }
+        if (!response?.ok) throw new Error(`HTTP ${response?.status}`)
+        const payload = await response.json()
+        const errors = Array.isArray(payload?.errors) ? payload.errors : []
+        const integrityFailed = errors.some(err =>
+          err?.extensions?.code === 'IntegrityCheckFailed' || /integrity/i.test(String(err?.message || ''))
+        )
+        if (integrityFailed) {
+          watchState.lastError = 'integrity'
+          watchState.needsIntegrity = true
+          if (headers['Client-Integrity']) {
+            gqlSessionHeaders.integrity = ''
+            gqlSessionHeaders.integrityExpiresAt = 0
+          }
+          return null
+        }
+        const chatters = payload?.data?.channel?.chatters
+        if (!chatters || typeof chatters !== 'object') {
+          watchState.lastError = 'error'
+          return null
+        }
+        const nextMods = new Set()
+        for (const entry of Array.isArray(chatters.moderators) ? chatters.moderators : []) {
+          const login = normalizeLogin(entry?.login)
+          if (login) nextMods.add(login)
+        }
+        const nextVips = new Set()
+        for (const entry of Array.isArray(chatters.vips) ? chatters.vips : []) {
+          const login = normalizeLogin(entry?.login)
+          if (login) nextVips.add(login)
+        }
+        watchState.moderators = nextMods
+        watchState.vips = nextVips
+        watchState.lastCheckedAt = Date.now()
+        watchState.lastError = ''
+        watchState.needsIntegrity = false
+        const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
+        recomputeWatchMatches(watchState, activeSettings)
+        return watchState
+      } catch (_) {
+        watchState.lastError = 'error'
+        return null
+      } finally {
+        watchState.inflight = null
+        if (mounted?.history?.channel === channel) {
+          renderCommunityWatchBadge(mounted)
+          if (mounted.watchPopoverOpen) renderWatchPopover(mounted)
+          if (mounted.targetMode === 'watch') renderTargets(mounted)
+        }
+      }
+    })()
+    watchState.inflight = request
+    if (mounted?.history?.channel === channel && mounted.watchPopoverOpen) renderWatchPopover(mounted)
+    return request
+  }
+
+  const stopCommunityWatchTimer = state => {
+    if (!state?.communityPollTimer) return
+    clearTimeout(state.communityPollTimer)
+    state.communityPollTimer = 0
+  }
+
+  const scheduleCommunityPoll = (state, delay = COMMUNITY_POLL_INTERVAL_MS) => {
+    stopCommunityWatchTimer(state)
+    const channel = state?.history?.channel
+    if (!state || mounted !== state || !channel || channel.startsWith('vod:') || document.hidden) return
+    if (!(state.history.settings?.watchUsers?.length > 0)) return
+    state.communityPollTimer = setTimeout(() => {
+      state.communityPollTimer = 0
+      if (mounted !== state || state.history.channel !== channel || document.hidden) return
+      if (!(state.history.settings?.watchUsers?.length > 0)) return
+      pollCommunityWatch(state)
+    }, Math.max(1000, delay))
+  }
+
+  const pollCommunityWatch = async state => {
+    const channel = state?.history?.channel
+    if (!state || mounted !== state || !channel || channel.startsWith('vod:')) return null
+    if (!(state.history.settings?.watchUsers?.length > 0)) return null
+    stopCommunityWatchTimer(state)
+    try {
+      return await fetchChannelModVip(channel)
+    } finally {
+      if (mounted === state && state.history.channel === channel && !document.hidden &&
+        state.history.settings?.watchUsers?.length > 0) {
+        scheduleCommunityPoll(state, COMMUNITY_POLL_INTERVAL_MS)
+      }
+    }
+  }
+
+  notifyCommunityIntegrityReady = () => {
+    if (!mounted || document.hidden) return
+    const channel = mounted.history?.channel
+    if (!channel || channel.startsWith('vod:') || !(mounted.history.settings?.watchUsers?.length > 0)) return
+    const watchState = communityWatchStates.get(channel)
+    if (!watchState?.needsIntegrity || watchState.inflight) return
+    const now = Date.now()
+    if (now - watchState.lastIntegrityRetryAt < COMMUNITY_RETRY_COOLDOWN_MS) return
+    watchState.lastIntegrityRetryAt = now
+    pollCommunityWatch(mounted)
+  }
+
+  const positionWatchPopover = state => {
+    const { watchBadge, watchPopover } = state
+    if (!state.watchPopoverOpen || !watchPopover || typeof watchBadge?.getBoundingClientRect !== 'function' ||
+      typeof watchPopover.getBoundingClientRect !== 'function') return
+    const rect = watchBadge.getBoundingClientRect()
+    if (rect.width === 0 && rect.height === 0) {
+      closeWatchPopover(state)
+      return
+    }
+    const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
+      ? window.innerWidth : (document.documentElement?.clientWidth || 0)
+    const viewportHeight = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+      ? window.innerHeight : (document.documentElement?.clientHeight || 0)
+    const popRect = watchPopover.getBoundingClientRect()
+    const rawLeft = rect.right - popRect.width
+    const left = viewportWidth > 0
+      ? clamp(Math.round(rawLeft), 8, Math.max(8, Math.round(viewportWidth - popRect.width - 8)))
+      : Math.max(8, Math.round(rawLeft))
+    const belowTop = Math.round(rect.bottom + 6)
+    const aboveTop = Math.round(rect.top - popRect.height - 6)
+    const fitsBelow = !viewportHeight || belowTop + popRect.height <= viewportHeight - 8
+    const top = fitsBelow
+      ? belowTop
+      : (viewportHeight > 0 ? clamp(aboveTop, 8, Math.max(8, Math.round(viewportHeight - popRect.height - 8))) : Math.max(8, aboveTop))
+    watchPopover.style.left = `${left}px`
+    watchPopover.style.top = `${top}px`
+  }
+
+  const closeWatchPopover = state => {
+    if (!state) return
+    if (state.watchPopoverFrame) {
+      cancelAnimationFrame(state.watchPopoverFrame)
+      state.watchPopoverFrame = 0
+    }
+    state.watchPopoverOpen = false
+    if (openWatchPopoverState === state) openWatchPopoverState = null
+    state.watchBadge?.setAttribute?.('aria-expanded', 'false')
+    if (!state.watchPopover) return
+    state.watchPopover.hidden = true
+    state.watchPopover.style.visibility = ''
+    if (state.watchPopoverLayerOpen) {
+      try { state.watchPopover.hidePopover() } catch (_) {}
+      state.watchPopoverLayerOpen = false
+    }
+  }
+
+  const renderWatchPopover = state => {
+    const popover = state?.watchPopover
+    if (!popover) return
+    const channel = state.history?.channel || ''
+    const watchState = communityWatchStates.get(channel)
+    const online = watchState?.online || []
+    const list = $('.ttc-watch-popover-list', popover)
+    const empty = $('.ttc-watch-popover-empty', popover)
+    const meta = $('.ttc-watch-popover-meta', popover)
+    const refreshBtn = $('.ttc-watch-popover-refresh', popover)
+    if (list) {
+      list.replaceChildren()
+      for (const item of online) {
+        list.appendChild(element('li', {}, [
+          element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [item.role]),
+          element('span', { class: 'ttc-watch-name' }, [item.login]),
+        ]))
+      }
+    }
+    if (empty) {
+      empty.hidden = online.length > 0
+      empty.textContent = (state.history?.settings?.watchUsers?.length || 0) > 0
+        ? '目前監控名單中無 MOD / VIP 在線'
+        : '尚未新增社群監控帳號'
+    }
+    if (meta) {
+      const timeLabel = watchState?.lastCheckedAt ? `上次檢查 ${formatClockTime(watchState.lastCheckedAt)}` : '尚未完成檢查'
+      const errorLabel = watchState?.lastError === 'integrity'
+        ? '（等待 Twitch 驗證）'
+        : (watchState?.lastError === 'error' ? '（查詢失敗）' : '')
+      meta.textContent = `${timeLabel}${errorLabel}`
+    }
+    if (refreshBtn) {
+      const busy = Boolean(watchState?.inflight)
+      refreshBtn.setAttribute('aria-disabled', String(busy))
+      refreshBtn.textContent = busy ? '檢查中…' : '立即檢查'
+    }
+  }
+
+  const ensureWatchPopover = state => {
+    if (state.watchPopover) return state.watchPopover
+    const popover = element('div', {
+      class: 'ttc-watch-popover',
+      role: 'dialog',
+      'aria-label': '社群監控在線名單',
+      popover: 'manual',
+      hidden: '',
+    }, [
+      element('div', { class: 'ttc-watch-popover-header' }, [
+        element('strong', {}, ['社群監控 MOD / VIP']),
+        element('span', { class: 'ttc-watch-popover-meta' }),
+      ]),
+      element('ul', { class: 'ttc-watch-popover-list' }),
+      element('p', { class: 'ttc-watch-popover-empty' }),
+      element('div', { class: 'ttc-watch-popover-footer' }, [
+        element('button', { type: 'button', class: 'ttc-watch-popover-refresh', 'aria-disabled': 'false' }, ['立即檢查']),
+        element('button', { type: 'button', class: 'ttc-watch-popover-manage' }, ['管理名單']),
+      ]),
+    ])
+    $('.ttc-watch-popover-refresh', popover).addEventListener('click', event => {
+      const btn = event.currentTarget || $('.ttc-watch-popover-refresh', popover)
+      if (btn?.getAttribute?.('aria-disabled') === 'true') return
+      pollCommunityWatch(state)
+    })
+    $('.ttc-watch-popover-manage', popover).addEventListener('click', () => {
+      closeWatchPopover(state)
+      if (!state.history.enabled) setEnabled(state, true)
+      state.setTargetsOpen?.(true)
+      state.setTargetMode?.('watch')
+    })
+    ;(document.body || document.documentElement).appendChild(popover)
+    state.watchPopover = popover
+    state.watchPopoverOpen = false
+    state.watchPopoverLayerOpen = false
+    state.watchPopoverFrame = 0
+    return popover
+  }
+
+  const openWatchPopover = state => {
+    if (!state?.watchBadge || state.watchBadge.hidden || state.watchBadge.isConnected === false) return
+    const popover = ensureWatchPopover(state)
+    if (openWatchPopoverState && openWatchPopoverState !== state) closeWatchPopover(openWatchPopoverState)
+    openWatchPopoverState = state
+    state.watchPopoverOpen = true
+    bindTooltipDismiss()
+    bindWatchPopoverDismiss()
+    renderWatchPopover(state)
+    popover.hidden = false
+    popover.style.visibility = 'hidden'
+    state.watchBadge.setAttribute('aria-expanded', 'true')
+    if (!state.watchPopoverLayerOpen && typeof popover.showPopover === 'function') {
+      try { popover.showPopover(); state.watchPopoverLayerOpen = true } catch (_) {}
+    }
+    if (state.watchPopoverFrame) cancelAnimationFrame(state.watchPopoverFrame)
+    state.watchPopoverFrame = requestAnimationFrame(() => {
+      state.watchPopoverFrame = 0
+      if (!state.watchPopoverOpen || state.watchBadge?.isConnected === false) return
+      positionWatchPopover(state)
+      if (state.watchPopoverOpen) popover.style.visibility = ''
+    })
+  }
+
+  const renderCommunityWatchBadge = state => {
+    if (!state?.history) return
+    const channel = state.history.channel || ''
+    const isVod = channel.startsWith('vod:')
+    const watchUsers = state.history.settings?.watchUsers || []
+    const watchState = !isVod ? communityWatchStates.get(channel) : null
+    const online = !isVod && watchUsers.length > 0 ? (watchState?.online || []) : []
+    if (state.watchBadge) {
+      const showBadge = online.length > 0
+      state.watchBadge.hidden = !showBadge
+      if (!showBadge && state.watchPopoverOpen) closeWatchPopover(state)
+      const countNode = $('.ttc-watch-badge-count', state.watchBadge)
+      if (countNode) countNode.textContent = String(online.length)
+      const summaryNames = online.map(item => `${item.role} ${item.login}`).join('、')
+      const label = showBadge ? `社群監控：${online.length} 位在線（${summaryNames}）` : '社群監控在線名單'
+      state.watchBadge.setAttribute('aria-label', label)
+      state.watchBadge.setAttribute('title', label)
+    }
+    if (state.watchBar) {
+      state.watchBar.hidden = online.length === 0
+      state.watchBar.replaceChildren()
+      const currentSearch = normalizeSearch(state.history.search)
+      for (const item of online) {
+        const active = currentSearch === item.login
+        const chip = element('button', {
+          type: 'button',
+          class: 'ttc-watch-chip',
+          'aria-pressed': String(active),
+          title: `搜尋 ${item.login} 的發言`,
+        }, [
+          element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
+          element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [item.role]),
+          element('span', { class: 'ttc-watch-name' }, [item.login]),
+        ])
+        chip.addEventListener('click', () => {
+          const nextQuery = normalizeSearch(state.history.search) === item.login ? '' : item.login
+          state.history.search = nextQuery
+          if (state.messageSearch) state.messageSearch.value = nextQuery
+          state.readerScrollIntent = false
+          state.history.follow = true
+          renderCommunityWatchBadge(state)
+          if (state.history.enabled) renderMessages(state, true)
+        })
+        state.watchBar.appendChild(chip)
+      }
+    }
+  }
+
+  const syncCommunityWatch = (state, { immediate = false } = {}) => {
+    if (!state?.history) return
+    const channel = state.history.channel || ''
+    if (!channel || channel.startsWith('vod:')) {
+      stopCommunityWatchTimer(state)
+      closeWatchPopover(state)
+      renderCommunityWatchBadge(state)
+      return
+    }
+    const watchUsers = state.history.settings?.watchUsers || []
+    const watchState = getCommunityWatchState(channel)
+    recomputeWatchMatches(watchState, state.history.settings)
+    if (!watchUsers.length) {
+      stopCommunityWatchTimer(state)
+      closeWatchPopover(state)
+      renderCommunityWatchBadge(state)
+      return
+    }
+    renderCommunityWatchBadge(state)
+    if (state.watchPopoverOpen) renderWatchPopover(state)
+    if (document.hidden) {
+      stopCommunityWatchTimer(state)
+      return
+    }
+    const elapsed = watchState.lastCheckedAt ? Date.now() - watchState.lastCheckedAt : Infinity
+    if (immediate || !watchState.lastCheckedAt || elapsed >= COMMUNITY_POLL_INTERVAL_MS) {
+      pollCommunityWatch(state)
+    } else {
+      scheduleCommunityPoll(state, COMMUNITY_POLL_INTERVAL_MS - elapsed)
+    }
   }
 
   const positionTooltip = state => {
@@ -2551,13 +3082,14 @@
     })
   }
   const schedulePanelPosition = () => {
-    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen) || panelFramePending) return
+    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen && !mounted?.watchPopoverOpen) || panelFramePending) return
     panelFramePending = true
     requestAnimationFrame(() => {
       panelFramePending = false
       if (!mounted) return
       if (mounted.inTopLayer) positionFilterPanel(mounted)
       if (mounted.tooltipOpen) positionTooltip(mounted)
+      if (mounted.watchPopoverOpen) positionWatchPopover(mounted)
     })
   }
   const setPanelLayer = (state, enabled) => {
@@ -2644,40 +3176,54 @@
 
   const renderTargets = (state) => {
     const { panel, history } = state
-    const exclude = state.targetMode === 'exclude'
+    const mode = state.targetMode === 'exclude' || state.targetMode === 'watch' ? state.targetMode : 'include'
+    const exclude = mode === 'exclude'
+    const watch = mode === 'watch'
     const settings = history.settings
-    const targets = exclude ? settings.excludedUsers || [] : settings.users
+    const targets = exclude ? settings.excludedUsers || [] : (watch ? settings.watchUsers || [] : settings.users)
     const includeButton = $('.ttc-mode-include', panel)
     const excludeButton = $('.ttc-mode-exclude', panel)
+    const watchButton = $('.ttc-mode-watch', panel)
+    const watchNote = $('.ttc-watch-note', panel)
     includeButton.textContent = `＋ 包含（${settings.users.length}）`
     excludeButton.textContent = `－ 排除（${(settings.excludedUsers || []).length}）`
-    includeButton.setAttribute('aria-pressed', String(!exclude))
+    if (watchButton) watchButton.textContent = `◉ 監控（${(settings.watchUsers || []).length}）`
+    includeButton.setAttribute('aria-pressed', String(mode === 'include'))
     excludeButton.setAttribute('aria-pressed', String(exclude))
+    watchButton?.setAttribute('aria-pressed', String(watch))
+    if (watchNote) watchNote.hidden = !watch
     const query = $('[name="search-users"]', panel).value.trim().toLowerCase().replace(/^@/, '')
     const users = targets.filter(user => user.includes(query)).sort()
     const list = $('.ttc-target-list', panel)
-    list.setAttribute('aria-label', exclude ? '排除帳號清單' : '包含帳號清單')
+    list.setAttribute('aria-label', exclude ? '排除帳號清單' : (watch ? '社群監控名單' : '包含帳號清單'))
     list.replaceChildren()
+    const onlineRoles = watch && !history.channel.startsWith('vod:')
+      ? new Map((communityWatchStates.get(history.channel)?.online || []).map(item => [item.login, item.role]))
+      : null
     for (const user of users) {
       const row = document.createElement('li')
       const name = document.createElement('span')
       name.textContent = user
+      row.appendChild(name)
+      const role = onlineRoles?.get(user)
+      if (role) {
+        row.appendChild(element('span', { class: 'ttc-watch-role', 'data-role': role.toLowerCase() }, [role]))
+      }
       const remove = document.createElement('button')
       remove.type = 'button'
       remove.textContent = '移除'
       remove.setAttribute('aria-label', `移除 ${user}`)
       remove.addEventListener('click', () => {
-        state.updateSettings(changeTargetUsers(history.settings, user, true, exclude),
-          exclude ? `已取消排除 ${user}。` : `已移除 ${user}。`)
+        state.updateSettings(changeTargetUsers(history.settings, user, true, mode),
+          exclude ? `已取消排除 ${user}。` : (watch ? `已移除監控 ${user}。` : `已移除 ${user}。`))
       })
-      row.appendChild(name)
       row.appendChild(remove)
       list.appendChild(row)
     }
     const empty = $('.ttc-target-empty', panel)
     empty.hidden = users.length > 0
     empty.textContent = targets.length ? '找不到符合搜尋的帳號。'
-      : exclude ? '尚未排除任何帳號。' : '尚未新增目標帳號。'
+      : exclude ? '尚未排除任何帳號。' : (watch ? '尚未新增社群監控帳號。' : '尚未新增目標帳號。')
   }
 
   const showTargetStatus = (state, message = '') => {
@@ -2721,6 +3267,7 @@
           ]),
           element('span', { class: 'ttc-count' }),
         ]),
+        element('div', { class: 'ttc-watch-bar', 'aria-label': '社群監控在線名單', hidden: '' }),
         element('search', { class: 'ttc-message-search' }, [
           element('label', { class: 'ttc-visually-hidden', for: 'ttc-input-search-messages' }, ['搜尋聊天紀錄']),
           element('input', {
@@ -2756,7 +3303,9 @@
           element('div', { class: 'ttc-target-modes', role: 'group', 'aria-label': '帳號篩選方式' }, [
             element('button', { type: 'button', class: 'ttc-mode-include' }, ['＋ 包含']),
             element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['－ 排除']),
+            element('button', { type: 'button', class: 'ttc-mode-watch' }, ['◉ 監控']),
           ]),
+          element('p', { class: 'ttc-watch-note', hidden: '' }, ['每分鐘檢查目前直播社群名單中的 MOD / VIP，命中時顯示在線徽章（不影響聊天室篩選）。']),
           element('form', { class: 'ttc-users' }, [
             element('label', { for: 'ttc-input-users' }, ['新增帳號']),
             element('input', {
@@ -2805,6 +3354,7 @@
     state.list.addEventListener('error', () => scheduleListFollow(state), true)
     state.empty = $('.ttc-empty', panel)
     state.count = $('.ttc-count', panel)
+    state.watchBar = $('.ttc-watch-bar', panel)
     state.latest = $('.ttc-latest', panel)
     state.messageSearch = $('[name="search-messages"]', panel)
     state.messageSearch.value = state.history.search || ''
@@ -2812,6 +3362,7 @@
       state.history.search = state.messageSearch.value
       state.readerScrollIntent = false
       state.history.follow = true
+      renderCommunityWatchBadge(state)
       if (state.history.enabled) renderMessages(state, true)
     })
     const moderators = $('[name="moderators"]', panel)
@@ -2832,6 +3383,7 @@
       showTargetStatus(state, saved ? message : '此瀏覽器無法儲存設定；設定僅保留至本次頁面結束。')
       renderTargets(state)
       renderVodTimeMode(state)
+      syncCommunityWatch(state)
       if (normalizeVodTimeMode(settings.vodTimeMode) === 'broadcast' &&
         state.history.channel.startsWith('vod:') && !Number.isFinite(state.history.vodStartTime)) {
         ensureVodStartTime(state.history)
@@ -2851,16 +3403,16 @@
     for (const input of [moderators, broadcaster, vip, replies]) input.addEventListener('change', applyRoles)
     $('.ttc-users', panel).addEventListener('submit', event => {
       event.preventDefault()
-      const exclude = state.targetMode === 'exclude'
-      const key = exclude ? 'excludedUsers' : 'users'
-      const nextSettings = changeTargetUsers(state.history.settings, users.value, false, exclude)
+      const mode = state.targetMode === 'exclude' || state.targetMode === 'watch' ? state.targetMode : 'include'
+      const key = targetListKey(mode)
+      const nextSettings = changeTargetUsers(state.history.settings, users.value, false, mode)
       if (!nextSettings) {
         showTargetStatus(state, '請輸入一個英文帳號。')
         return
       }
       const added = nextSettings[key].length - (state.history.settings[key] || []).length
       state.updateSettings(nextSettings, added
-        ? exclude ? '已排除帳號。' : '已新增帳號。'
+        ? mode === 'exclude' ? '已排除帳號。' : (mode === 'watch' ? '已新增監控帳號。' : '已新增帳號。')
         : '此帳號已在名單中。')
       users.value = ''
     })
@@ -2869,8 +3421,10 @@
       showTargetStatus(state)
       renderTargets(state)
     }
+    state.setTargetMode = setTargetMode
     $('.ttc-mode-include', panel).addEventListener('click', () => setTargetMode('include'))
     $('.ttc-mode-exclude', panel).addEventListener('click', () => setTargetMode('exclude'))
+    $('.ttc-mode-watch', panel).addEventListener('click', () => setTargetMode('watch'))
     $('[name="search-users"]', panel).addEventListener('input', () => renderTargets(state))
     const targetSettings = $('.ttc-targets', panel)
     const targetButton = $('.ttc-target-summary', panel)
@@ -2880,6 +3434,7 @@
       panel.classList.toggle('ttc-managing', open)
       $('.ttc-message-search', panel).hidden = open
     }
+    state.setTargetsOpen = setTargetsOpen
     targetButton.addEventListener('click', () => setTargetsOpen(targetSettings.hidden))
     setTargetsOpen(false)
     renderTargets(state)
@@ -2933,11 +3488,15 @@
   const unmount = () => {
     if (!mounted) return
     hideTooltip(mounted)
+    closeWatchPopover(mounted)
+    stopCommunityWatchTimer(mounted)
     releaseMessageViews(mounted)
     mounted.openReplyThreads?.clear()
     setPanelLayer(mounted, false)
     clearTimeout(mounted.statusTimer)
     mounted.observer.disconnect()
+    mounted.watchBadge?.remove()
+    mounted.watchPopover?.remove()
     mounted.button.remove()
     mounted.tooltip?.remove()
     mounted.panel.remove()
@@ -2960,7 +3519,8 @@
     const host = scroller && (scroller.parentElement && scroller.parentElement !== stream && !scroller.parentElement.contains?.(header)
       ? scroller.parentElement : scroller)
     if (mounted && (mounted.history.channel !== channel || mounted.header !== header ||
-      mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected)) unmount()
+      mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected ||
+      (mounted.watchBadge && !mounted.watchBadge.isConnected))) unmount()
     if (mounted || !channel || !header || !host) return
     const state = { history: getHistory(channel), stream, header, scroller, host }
     state.host.classList.add('ttc-host')
@@ -2976,11 +3536,33 @@
     ])
     button.type = 'button'
     state.button = button
+    const isVod = channel.startsWith('vod:')
+    if (!isVod) {
+      const watchBadge = element('button', {
+        type: 'button',
+        class: 'ttc-watch-badge',
+        'aria-label': '社群監控在線名單',
+        'aria-expanded': 'false',
+        'aria-haspopup': 'dialog',
+        hidden: '',
+      }, [
+        element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
+        element('span', { class: 'ttc-watch-badge-count' }, ['0']),
+      ])
+      watchBadge.addEventListener('click', () => {
+        if (state.watchPopoverOpen) closeWatchPopover(state)
+        else openWatchPopover(state)
+      })
+      state.watchBadge = watchBadge
+    }
     const community = $('[data-test-selector="chat-viewer-list"]', header)
     const actions = community?.parentElement?.parentElement
-    if (actions && header.contains(actions)) actions.insertBefore(button, community.parentElement)
-    else {
+    if (actions && header.contains(actions)) {
+      if (state.watchBadge) actions.insertBefore(state.watchBadge, community.parentElement)
+      actions.insertBefore(button, community.parentElement)
+    } else {
       if (header.matches?.('.video-chat__header')) header.classList.add('ttc-vod-header')
+      if (state.watchBadge) header.appendChild(state.watchBadge)
       header.appendChild(button)
     }
     button.addEventListener('click', () => setEnabled(state, !state.history.enabled))
@@ -2999,6 +3581,7 @@
     mounted = state
     setEnabled(state, state.history.enabled)
     updateArchiveStatus(state.history)
+    syncCommunityWatch(state, { immediate: true })
   }
 
   const scheduleRefresh = () => {
@@ -3021,6 +3604,7 @@
     if (repliesInput) repliesInput.checked = history.settings.replies
     renderTargets(mounted)
     renderVodTimeMode(mounted)
+    syncCommunityWatch(mounted)
     if (normalizeVodTimeMode(history.settings.vodTimeMode) === 'broadcast' &&
       history.channel.startsWith('vod:') && !Number.isFinite(history.vodStartTime)) {
       ensureVodStartTime(history)
@@ -3125,8 +3709,48 @@
       .ttc-targets { margin-top: 12px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .ttc-targets > :not(.ttc-target-list) { flex-shrink: 0; }
       .ttc-target-modes { display: flex; gap: 6px; margin-bottom: 8px; }
-      .ttc-target-modes button { flex: 1; padding: 4px 8px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 12px; }
+      .ttc-target-modes button { flex: 1; min-inline-size: 0; padding: 4px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 12px; white-space: nowrap; }
       .ttc-target-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
+      .ttc-watch-note { margin: 0 0 8px; font-size: 11px; line-height: 1.4; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-watch-badge { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-inline-size: 24px; min-block-size: 24px; margin-right: 4px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.5); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.16); font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; }
+      .ttc-watch-badge[hidden] { display: none !important; }
+      .ttc-watch-badge:focus-visible, .ttc-watch-chip:focus-visible, .ttc-watch-popover button:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
+      .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+      .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden] { display: none !important; }
+      .ttc-watch-chip { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; min-block-size: 24px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.14); font: inherit; font-size: 11px; line-height: 1.3; cursor: pointer; }
+      .ttc-watch-chip[aria-pressed="true"] { border-color: #9147ff; background: rgba(145, 71, 255, 0.24); }
+      .ttc-watch-role { flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 1.4; letter-spacing: 0.02em; }
+      .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
+      .ttc-watch-role[data-role="vip"] { color: #e879f9; background: rgba(224, 5, 185, 0.18); }
+      .ttc-watch-name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .ttc-watch-popover { position: fixed; inset: auto; z-index: 2147483647; box-sizing: border-box; width: min(280px, calc(100vw - 16px)); margin: 0; padding: 10px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 6px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); font-size: 12px; }
+      .ttc-watch-popover[hidden] { display: none !important; }
+      .ttc-watch-popover-header { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+      .ttc-watch-popover-meta { font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-watch-popover-list { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+      .ttc-watch-popover-list li { display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 2px 0; }
+      .ttc-watch-popover-empty { margin: 4px 0 8px; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-watch-popover-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--color-border-base, #ffffff22); }
+      .ttc-watch-popover-footer button { min-block-size: 26px; padding: 4px 10px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .ttc-watch-popover-footer button[aria-disabled="true"] { opacity: 0.6; cursor: default; }
+      @media (hover: hover) {
+        .ttc-watch-badge:hover, .ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
+        .ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
+        .ttc-watch-popover-footer button:not([aria-disabled="true"]):hover { background: var(--color-background-button-text-active, #ffffff33); }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .ttc-watch-badge, .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
+      }
+      @media (prefers-contrast: more) {
+        .ttc-watch-badge, .ttc-watch-chip, .ttc-watch-popover, .ttc-watch-popover-footer button { border-color: currentColor; }
+        .ttc-watch-badge:focus-visible, .ttc-watch-chip:focus-visible, .ttc-watch-popover button:focus-visible { outline: 2px solid currentColor; }
+      }
+      @media (forced-colors: active) {
+        .ttc-watch-badge, .ttc-watch-chip, .ttc-watch-popover, .ttc-watch-popover-footer button { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
+        .ttc-watch-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
+      }
       .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
       .ttc-vod-time-modes button { padding: 2px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; }
       .ttc-vod-time-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
@@ -3153,17 +3777,23 @@
     document.addEventListener('fullscreenchange', schedulePanelPosition)
     const observer = new MutationObserver(mutations => {
       if (mounted?.button.isConnected && mounted.panel.isConnected &&
-        mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
+        mounted.scroller.isConnected && (!mounted.watchBadge || mounted.watchBadge.isConnected) &&
+        getChannel() === mounted.history.channel) return
       if (mutations.some(mutation => {
         const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
+        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-badge, .ttc-watch-popover, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
       })) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
     window.addEventListener('popstate', scheduleRefresh)
     document.addEventListener('visibilitychange', () => {
       handleMessageVisibility()
-      if (!document.hidden) pruneHistories()
+      if (document.hidden) {
+        if (mounted) stopCommunityWatchTimer(mounted)
+      } else {
+        pruneHistories()
+        if (mounted) syncCommunityWatch(mounted)
+      }
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
     setInterval(pruneHistories, 60000)
