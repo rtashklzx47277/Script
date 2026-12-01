@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 const path = require('node:path')
 
-function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver = false, database, now, scheduler, performance, fetch, readyState, withBody = true, Response: customResponse, Headers: customHeaders } = {}) {
+function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver = false, database, now, scheduler, performance, fetch, readyState, withBody = true, Response: customResponse, Headers: customHeaders, AudioContext: customAudioContext } = {}) {
   class Element {
     constructor(tag = 'div') {
       this.tagName = tag
@@ -175,12 +175,16 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     document, location: { pathname: '/sample_channel', href: 'https://www.twitch.tv/sample_channel' }, console, URL,
     indexedDB: database,
     ...(fetch ? { fetch } : {}),
+    ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
     ...(typeof ResponseCtor === 'function' ? { Response: ResponseCtor } : {}),
     ...(typeof HeadersCtor === 'function' ? { Headers: HeadersCtor } : {}),
     ...(scheduler ? { scheduler } : {}),
     ...(performance !== undefined ? { performance } : { performance: { now: () => 0 } }),
     Date: now ? class extends Date { static now() { return now() } } : Date,
-    window: { addEventListener(name, fn) { listeners.set(name, fn) } },
+    window: {
+      addEventListener(name, fn) { listeners.set(name, fn) },
+      ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
+    },
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id },
     clearTimeout(id) { timers.delete(id) }, setInterval() {},
     requestAnimationFrame(fn) { const id = ++nextTimer; frames.set(id, fn); return id },
@@ -208,7 +212,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     fetchVodStartTime, ensureVodStartTime, syncHistoryTimes,
     fixVodEmoteOffsets, installVodEmoteFetchFix,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
-    gqlSessionHeaders, buildCommunityGqlHeaders,
+    gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
     setMounted: state => { mounted = state }
@@ -4283,13 +4287,35 @@ test('Twitch community watch: dedicated watchUsers list persists, syncs across t
   env.api.unmount()
 })
 
-test('Twitch community watch: queries MOD/VIP only, renders header badge, popover, toolbar chips, and search toggle', async () => {
+test('Twitch community watch: queries MOD/VIP only, turns funnel green, updates tooltip, plays first-online chime, and supports chips & watch refresh', async () => {
   const gqlCalls = []
   let nowTime = 1_700_000_000_000
   let holdSecondCall = null
+  let pollPhase = 1
+  const oscStarts = []
+  class MockAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 1; this.destination = {} }
+    createOscillator() {
+      const node = {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { oscStarts.push(t) },
+        stop() {},
+      }
+      return node
+    }
+    createGain() {
+      return {
+        gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect() {},
+      }
+    }
+  }
   const env = boot({
     trustedTypes: true,
     now: () => nowTime,
+    AudioContext: MockAudioContext,
     saved: JSON.stringify({
       users: [],
       watchUsers: ['vip_user', 'mod_and_vip', 'offline_mod'],
@@ -4307,7 +4333,9 @@ test('Twitch community watch: queries MOD/VIP only, renders header badge, popove
             data: {
               channel: {
                 chatters: {
-                  moderators: [{ login: 'mod_and_vip' }, { login: 'unwatched_mod' }],
+                  moderators: pollPhase >= 3
+                    ? [{ login: 'mod_and_vip' }, { login: 'offline_mod' }, { login: 'unwatched_mod' }]
+                    : [{ login: 'mod_and_vip' }, { login: 'unwatched_mod' }],
                   vips: [{ login: 'mod_and_vip' }, { login: 'vip_user' }, { login: 'unwatched_vip' }],
                 },
               },
@@ -4317,6 +4345,9 @@ test('Twitch community watch: queries MOD/VIP only, renders header badge, popove
       })
     },
   })
+
+  const styleText = env.document.head.querySelector('style').textContent
+  assert.match(styleText, /\.ttc-toggle\[data-watch-online="true"\][^{]*\{\s*color:\s*#22c55e/)
 
   const stream = env.document.body.appendChild(new env.Element('div'))
   stream.className = 'stream-chat'
@@ -4343,11 +4374,19 @@ test('Twitch community watch: queries MOD/VIP only, renders header badge, popove
   assert.equal(body.query.includes('viewers'), false)
   assert.equal(body.variables.login, 'sample_channel')
 
-  // Header badge is placed before native community button and shows online count
-  assert.equal(state.watchBadge.hidden, false)
-  assert.equal(state.watchBadge.querySelector('.ttc-watch-badge-count').textContent, '2')
-  assert.equal(actions.children[0], state.watchBadge)
-  assert.equal(actions.children[1], state.button)
+  // No extra header badge inserted (avoids squeezing Twitch Enhancer Latency); funnel turns green
+  assert.equal(header.querySelector('.ttc-watch-badge'), null)
+  assert.equal(actions.children[0], state.button)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.match(state.button.getAttribute('aria-label'), /MOD mod_and_vip、VIP vip_user/)
+
+  // First-time online detection played 1 chime (2 notes)
+  assert.equal(oscStarts.length, 2)
+
+  // Hovering funnel shows online MOD/VIP list in tooltip
+  state.button.listeners.get('mouseenter')()
+  assert.match(state.tooltip.textContent, /^聊天室篩選｜在線：MOD mod_and_vip、VIP vip_user$/)
+  state.button.listeners.get('blur')()
 
   // Toolbar chips show deduplicated MOD (precedence over VIP) and VIP
   assert.equal(state.watchBar.hidden, false)
@@ -4358,31 +4397,16 @@ test('Twitch community watch: queries MOD/VIP only, renders header badge, popove
   assert.equal(chips[1].querySelector('.ttc-watch-role').textContent, 'VIP')
   assert.equal(chips[1].querySelector('.ttc-watch-name').textContent, 'vip_user')
 
-  // Watch mode target list shows online role pill while keeping row.children[0] as login span
+  // Watch mode target list shows online role pill and watch meta row with 立即檢查
   state.panel.querySelector('.ttc-mode-watch').listeners.get('click')()
+  assert.equal(state.panel.querySelector('.ttc-watch-meta-row').hidden, false)
   const rows = [...state.panel.querySelector('.ttc-target-list').children]
   assert.equal(rows.find(r => r.children[0].textContent === 'mod_and_vip').querySelector('.ttc-watch-role').textContent, 'MOD')
   assert.equal(rows.find(r => r.children[0].textContent === 'offline_mod').querySelector('.ttc-watch-role'), null)
 
-  // Clicking a chip toggles message search for that login
-  env.api.setEnabled(state, true)
-  chips[0].listeners.get('click')()
-  assert.equal(state.messageSearch.value, 'mod_and_vip')
-  assert.equal(state.watchBar.querySelectorAll('.ttc-watch-chip')[0].getAttribute('aria-pressed'), 'true')
-  state.watchBar.querySelectorAll('.ttc-watch-chip')[0].listeners.get('click')()
-  assert.equal(state.messageSearch.value, '')
-  assert.equal(state.watchBar.querySelectorAll('.ttc-watch-chip')[0].getAttribute('aria-pressed'), 'false')
-
-  // Opening popover shows online list, supports Escape, 立即檢查 (aria-disabled), and 管理名單
-  state.watchBadge.getBoundingClientRect = () => ({ left: 1000, top: 20, right: 1050, bottom: 48, width: 50, height: 28 })
-  state.watchBadge.listeners.get('click')()
-  state.watchPopover.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 140, right: 280, bottom: 140 })
-  assert.equal(state.watchPopoverOpen, true)
-  assert.equal(state.watchPopover.hidden, false)
-  assert.equal(state.watchPopover.querySelector('.ttc-watch-popover-list').children.length, 2)
-
-  // Clicking 立即檢查 sets aria-disabled="true" while inflight and ignores duplicate clicks
-  const refreshBtn = state.watchPopover.querySelector('.ttc-watch-popover-refresh')
+  // Clicking 立即檢查 sets aria-disabled="true" while inflight and ignores duplicate clicks;
+  // same users still online -> 0 new chimes
+  const refreshBtn = state.panel.querySelector('.ttc-watch-refresh')
   refreshBtn.listeners.get('click')({ currentTarget: refreshBtn })
   assert.equal(refreshBtn.getAttribute('aria-disabled'), 'true')
   assert.equal(gqlCalls.length, 2)
@@ -4397,18 +4421,30 @@ test('Twitch community watch: queries MOD/VIP only, renders header badge, popove
   })
   await env.api.getCommunityWatchState('sample_channel').inflight
   assert.equal(refreshBtn.getAttribute('aria-disabled'), 'false')
+  assert.equal(oscStarts.length, 2, 'must not re-chime for already-notified online users')
 
-  // Escape closes popover
-  env.document.listeners.get('keydown')({ key: 'Escape' })
-  assert.equal(state.watchPopoverOpen, false)
-  assert.equal(state.watchPopover.hidden, true)
+  // Third poll where offline_mod newly comes online -> plays 1 new chime (total 4 notes)
+  pollPhase = 3
+  await env.api.pollCommunityWatch(state)
+  assert.equal(oscStarts.length, 4, 'must chime once when a new watched user comes online')
 
-  // Reopen & click 管理名單 -> opens target settings in watch mode
-  state.watchBadge.listeners.get('click')()
-  state.watchPopover.querySelector('.ttc-watch-popover-manage').listeners.get('click')()
-  assert.equal(state.watchPopoverOpen, false)
-  assert.equal(state.panel.querySelector('.ttc-targets').hidden, false)
-  assert.equal(state.panel.querySelector('.ttc-mode-watch').getAttribute('aria-pressed'), 'true')
+  // Clicking a chip toggles message search for that login
+  env.api.setEnabled(state, true)
+  const freshChips = state.watchBar.querySelectorAll('.ttc-watch-chip')
+  freshChips[0].listeners.get('click')()
+  assert.equal(state.messageSearch.value, 'mod_and_vip')
+  assert.equal(state.watchBar.querySelectorAll('.ttc-watch-chip')[0].getAttribute('aria-pressed'), 'true')
+  state.watchBar.querySelectorAll('.ttc-watch-chip')[0].listeners.get('click')()
+  assert.equal(state.messageSearch.value, '')
+  assert.equal(state.watchBar.querySelectorAll('.ttc-watch-chip')[0].getAttribute('aria-pressed'), 'false')
+
+  // Clearing watchUsers removes green funnel state & restores default tooltip text
+  env.api.setEnabled(state, false)
+  state.updateSettings({ ...state.history.settings, watchUsers: [] })
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(state.button.getAttribute('aria-label'), '切換指定用戶聊天室')
+  state.button.listeners.get('mouseenter')()
+  assert.equal(state.tooltip.textContent, '聊天室篩選')
   env.api.unmount()
 })
 
@@ -4478,7 +4514,7 @@ test('Twitch community watch: passively captures Client-Integrity and auto-retri
   assert.equal(seenHeaders.length, 1)
   assert.equal(env.api.getCommunityWatchState('sample_channel').lastError, 'integrity')
   assert.equal(env.api.getCommunityWatchState('sample_channel').needsIntegrity, true)
-  assert.equal(env.api.mounted.watchBadge.hidden, true)
+  assert.equal(env.api.mounted.button.getAttribute('data-watch-online'), null)
 
   // Simulate Twitch's own /integrity + /gql fetch calls passing through hooked fetch
   await env.fetch('https://gql.twitch.tv/integrity', { method: 'POST', headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'X-Device-Id': 'dev-123' } })
@@ -4487,8 +4523,7 @@ test('Twitch community watch: passively captures Client-Integrity and auto-retri
   assert.equal(seenHeaders.length, 2)
   assert.equal(seenHeaders[1]['Client-Integrity'], 'fresh-integrity-token')
   assert.equal(seenHeaders[1]['X-Device-Id'], 'dev-123')
-  assert.equal(env.api.mounted.watchBadge.hidden, false)
-  assert.equal(env.api.mounted.watchBadge.querySelector('.ttc-watch-badge-count').textContent, '1')
+  assert.equal(env.api.mounted.button.getAttribute('data-watch-online'), 'true')
 
   // Ensure outgoing Twitch /gql header capture also stores Authorization & Client-Session-Id
   await env.fetch('https://gql.twitch.tv/gql', {
@@ -4510,14 +4545,37 @@ test('Twitch community watch: polls every 60s, pauses while hidden, skips VOD, a
   let nowTime = 1_700_000_000_000
   let pendingResolve = null
   let chattersCalls = 0
+  let chimeCount = 0
+  class CountAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { chimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+  }
   const env = boot({
     now: () => nowTime,
+    AudioContext: CountAudioContext,
     saved: JSON.stringify({ watchUsers: ['mod_a'] }),
     fetch: (url, init) => {
       if (!String(init?.body || '').includes('chatters')) {
         return Promise.resolve({ ok: true, status: 200, async json() { return { data: {} } } })
       }
       chattersCalls++
+      if (chattersCalls === 1) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          async json() { return { data: { channel: { chatters: { moderators: [], vips: [] } } } } },
+        })
+      }
       if (chattersCalls === 2) {
         return new Promise(resolve => { pendingResolve = resolve })
       }
@@ -4551,6 +4609,7 @@ test('Twitch community watch: polls every 60s, pauses while hidden, skips VOD, a
   env.api.refresh()
   await env.api.getCommunityWatchState('sample_channel').inflight
   assert.equal(chattersCalls, 1)
+  assert.equal(chimeCount, 0)
 
   // Scheduled 60,000ms timer
   const pollTimer = [...env.timers.entries()].find(([, t]) => t.delay === 60000)
@@ -4576,11 +4635,11 @@ test('Twitch community watch: polls every 60s, pauses while hidden, skips VOD, a
   env.location.href = 'https://www.twitch.tv/videos/999888'
   env.api.refresh()
   assert.equal(env.api.mounted.history.channel, 'vod:999888')
-  assert.equal(env.api.mounted.watchBadge, undefined)
+  assert.equal(env.api.mounted.button.getAttribute('data-watch-online'), null)
   assert.equal(env.api.mounted.watchBar.hidden, true)
   assert.equal([...env.timers.values()].some(t => t.delay >= 1000), false)
 
-  // Resolve stale live-channel request after VOD switch; must not show badges or restart timer
+  // Resolve stale live-channel request after VOD switch; must not turn funnel green, chime, or restart timer
   pendingResolve({
     ok: true,
     status: 200,
@@ -4590,7 +4649,9 @@ test('Twitch community watch: polls every 60s, pauses while hidden, skips VOD, a
   })
   await Promise.resolve()
   await Promise.resolve()
+  assert.equal(env.api.mounted.button.getAttribute('data-watch-online'), null)
   assert.equal(env.api.mounted.watchBar.hidden, true)
+  assert.equal(chimeCount, 0)
   assert.equal(chattersCalls, 2)
   env.api.unmount()
 })

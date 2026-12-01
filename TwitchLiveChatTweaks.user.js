@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.12.0
+// @version     0.12.1
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供每分鐘社群名單 MOD／VIP 在線監控與在線徽章，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供每分鐘社群名單 MOD／VIP 在線監控（有人在線時漏斗變綠、首次上線音效通知與工具列在線標籤），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -2509,9 +2509,8 @@
   const TOOLTIP_HOVER_GRACE = 100
   let nextTooltipId = 0
   let openTooltipState = null
-  let openWatchPopoverState = null
   let tooltipDismissBound = false
-  let watchPopoverDismissBound = false
+  let watchAudioContext = null
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -2519,22 +2518,51 @@
     if (tooltipDismissBound) return
     tooltipDismissBound = true
     document.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') return
-      if (openTooltipState) hideTooltip(openTooltipState)
-      if (openWatchPopoverState) closeWatchPopover(openWatchPopoverState)
+      if (event.key === 'Escape' && openTooltipState) hideTooltip(openTooltipState)
     })
   }
 
-  const bindWatchPopoverDismiss = () => {
-    if (watchPopoverDismissBound) return
-    watchPopoverDismissBound = true
-    document.addEventListener('pointerdown', event => {
-      const state = openWatchPopoverState
-      if (!state?.watchPopoverOpen) return
-      const target = event?.target
-      if (target && (state.watchPopover?.contains?.(target) || state.watchBadge?.contains?.(target))) return
-      closeWatchPopover(state)
-    })
+  const scheduleWatchChime = ctx => {
+    if (!ctx || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function') return
+    const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0
+    for (const [offset, freq, duration] of [[0, 1046.5, 0.12], [0.11, 1318.5, 0.22]]) {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      if (osc.frequency?.setValueAtTime) osc.frequency.setValueAtTime(freq, now + offset)
+      else if (osc.frequency) osc.frequency.value = freq
+      gain.gain?.setValueAtTime?.(0.0001, now + offset)
+      gain.gain?.exponentialRampToValueAtTime?.(0.14, now + offset + 0.015)
+      gain.gain?.exponentialRampToValueAtTime?.(0.0001, now + offset + duration)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now + offset)
+      osc.stop(now + offset + duration + 0.01)
+    }
+  }
+
+  const playCommunityWatchSound = () => {
+    try {
+      const AudioCtx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) ||
+        (typeof globalThis !== 'undefined' && (globalThis.AudioContext || globalThis.webkitAudioContext)) || null
+      if (typeof AudioCtx !== 'function') return false
+      if (!watchAudioContext || watchAudioContext.state === 'closed') watchAudioContext = new AudioCtx()
+      const ctx = watchAudioContext
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        const triggeredAt = Date.now()
+        Promise.resolve(ctx.resume()).then(() => {
+          if (ctx.state === 'running' && Date.now() - triggeredAt < 1500) scheduleWatchChime(ctx)
+        }).catch(() => {})
+        return true
+      }
+      if (!ctx.state || ctx.state === 'running') {
+        scheduleWatchChime(ctx)
+        return true
+      }
+      return false
+    } catch (_) {
+      return false
+    }
   }
 
   const getCommunityWatchState = channel => {
@@ -2546,6 +2574,7 @@
         moderators: new Set(),
         vips: new Set(),
         online: [],
+        notifiedOnline: new Set(),
         lastCheckedAt: 0,
         lastError: '',
         needsIntegrity: false,
@@ -2565,6 +2594,10 @@
   const recomputeWatchMatches = (watchState, settings) => {
     if (!watchState) return []
     const watchUsers = normalizeUsers((settings?.watchUsers || []).join(' '))
+    const watchSet = new Set(watchUsers)
+    for (const login of [...watchState.notifiedOnline]) {
+      if (!watchSet.has(login)) watchState.notifiedOnline.delete(login)
+    }
     if (!watchUsers.length) {
       watchState.online = []
       return watchState.online
@@ -2577,6 +2610,15 @@
     matches.sort((a, b) => a.login.localeCompare(b.login))
     watchState.online = matches
     return matches
+  }
+
+  const notifyNewOnlineUsers = watchState => {
+    if (!watchState?.online?.length) return false
+    const newlyOnline = watchState.online.filter(item => !watchState.notifiedOnline.has(item.login))
+    if (!newlyOnline.length) return false
+    for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
+    playCommunityWatchSound()
+    return true
   }
 
   const fetchChannelModVip = channel => {
@@ -2641,6 +2683,7 @@
         watchState.needsIntegrity = false
         const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
         recomputeWatchMatches(watchState, activeSettings)
+        if (mounted?.history?.channel === channel) notifyNewOnlineUsers(watchState)
         return watchState
       } catch (_) {
         watchState.lastError = 'error'
@@ -2649,13 +2692,12 @@
         watchState.inflight = null
         if (mounted?.history?.channel === channel) {
           renderCommunityWatchBadge(mounted)
-          if (mounted.watchPopoverOpen) renderWatchPopover(mounted)
           if (mounted.targetMode === 'watch') renderTargets(mounted)
         }
       }
     })()
     watchState.inflight = request
-    if (mounted?.history?.channel === channel && mounted.watchPopoverOpen) renderWatchPopover(mounted)
+    if (mounted?.history?.channel === channel) renderWatchMeta(mounted)
     return request
   }
 
@@ -2705,77 +2747,27 @@
     pollCommunityWatch(mounted)
   }
 
-  const positionWatchPopover = state => {
-    const { watchBadge, watchPopover } = state
-    if (!state.watchPopoverOpen || !watchPopover || typeof watchBadge?.getBoundingClientRect !== 'function' ||
-      typeof watchPopover.getBoundingClientRect !== 'function') return
-    const rect = watchBadge.getBoundingClientRect()
-    if (rect.width === 0 && rect.height === 0) {
-      closeWatchPopover(state)
-      return
-    }
-    const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
-      ? window.innerWidth : (document.documentElement?.clientWidth || 0)
-    const viewportHeight = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
-      ? window.innerHeight : (document.documentElement?.clientHeight || 0)
-    const popRect = watchPopover.getBoundingClientRect()
-    const rawLeft = rect.right - popRect.width
-    const left = viewportWidth > 0
-      ? clamp(Math.round(rawLeft), 8, Math.max(8, Math.round(viewportWidth - popRect.width - 8)))
-      : Math.max(8, Math.round(rawLeft))
-    const belowTop = Math.round(rect.bottom + 6)
-    const aboveTop = Math.round(rect.top - popRect.height - 6)
-    const fitsBelow = !viewportHeight || belowTop + popRect.height <= viewportHeight - 8
-    const top = fitsBelow
-      ? belowTop
-      : (viewportHeight > 0 ? clamp(aboveTop, 8, Math.max(8, Math.round(viewportHeight - popRect.height - 8))) : Math.max(8, aboveTop))
-    watchPopover.style.left = `${left}px`
-    watchPopover.style.top = `${top}px`
+  const getWatchOnlineList = state => {
+    const channel = state?.history?.channel || ''
+    if (!channel || channel.startsWith('vod:')) return []
+    const watchUsers = state.history?.settings?.watchUsers || []
+    if (!watchUsers.length) return []
+    return communityWatchStates.get(channel)?.online || []
   }
 
-  const closeWatchPopover = state => {
-    if (!state) return
-    if (state.watchPopoverFrame) {
-      cancelAnimationFrame(state.watchPopoverFrame)
-      state.watchPopoverFrame = 0
-    }
-    state.watchPopoverOpen = false
-    if (openWatchPopoverState === state) openWatchPopoverState = null
-    state.watchBadge?.setAttribute?.('aria-expanded', 'false')
-    if (!state.watchPopover) return
-    state.watchPopover.hidden = true
-    state.watchPopover.style.visibility = ''
-    if (state.watchPopoverLayerOpen) {
-      try { state.watchPopover.hidePopover() } catch (_) {}
-      state.watchPopoverLayerOpen = false
-    }
+  const getToggleTooltipText = state => {
+    const online = getWatchOnlineList(state)
+    if (!online.length) return TOOLTIP_TEXT
+    return `${TOOLTIP_TEXT}｜在線：${online.map(item => `${item.role} ${item.login}`).join('、')}`
   }
 
-  const renderWatchPopover = state => {
-    const popover = state?.watchPopover
-    if (!popover) return
+  const renderWatchMeta = state => {
+    const panel = state?.panel
+    if (!panel) return
+    const meta = $('.ttc-watch-meta', panel)
+    const refreshBtn = $('.ttc-watch-refresh', panel)
     const channel = state.history?.channel || ''
-    const watchState = communityWatchStates.get(channel)
-    const online = watchState?.online || []
-    const list = $('.ttc-watch-popover-list', popover)
-    const empty = $('.ttc-watch-popover-empty', popover)
-    const meta = $('.ttc-watch-popover-meta', popover)
-    const refreshBtn = $('.ttc-watch-popover-refresh', popover)
-    if (list) {
-      list.replaceChildren()
-      for (const item of online) {
-        list.appendChild(element('li', {}, [
-          element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [item.role]),
-          element('span', { class: 'ttc-watch-name' }, [item.login]),
-        ]))
-      }
-    }
-    if (empty) {
-      empty.hidden = online.length > 0
-      empty.textContent = (state.history?.settings?.watchUsers?.length || 0) > 0
-        ? '目前監控名單中無 MOD / VIP 在線'
-        : '尚未新增社群監控帳號'
-    }
+    const watchState = !channel.startsWith('vod:') ? communityWatchStates.get(channel) : null
     if (meta) {
       const timeLabel = watchState?.lastCheckedAt ? `上次檢查 ${formatClockTime(watchState.lastCheckedAt)}` : '尚未完成檢查'
       const errorLabel = watchState?.lastError === 'integrity'
@@ -2790,87 +2782,24 @@
     }
   }
 
-  const ensureWatchPopover = state => {
-    if (state.watchPopover) return state.watchPopover
-    const popover = element('div', {
-      class: 'ttc-watch-popover',
-      role: 'dialog',
-      'aria-label': '社群監控在線名單',
-      popover: 'manual',
-      hidden: '',
-    }, [
-      element('div', { class: 'ttc-watch-popover-header' }, [
-        element('strong', {}, ['社群監控 MOD / VIP']),
-        element('span', { class: 'ttc-watch-popover-meta' }),
-      ]),
-      element('ul', { class: 'ttc-watch-popover-list' }),
-      element('p', { class: 'ttc-watch-popover-empty' }),
-      element('div', { class: 'ttc-watch-popover-footer' }, [
-        element('button', { type: 'button', class: 'ttc-watch-popover-refresh', 'aria-disabled': 'false' }, ['立即檢查']),
-        element('button', { type: 'button', class: 'ttc-watch-popover-manage' }, ['管理名單']),
-      ]),
-    ])
-    $('.ttc-watch-popover-refresh', popover).addEventListener('click', event => {
-      const btn = event.currentTarget || $('.ttc-watch-popover-refresh', popover)
-      if (btn?.getAttribute?.('aria-disabled') === 'true') return
-      pollCommunityWatch(state)
-    })
-    $('.ttc-watch-popover-manage', popover).addEventListener('click', () => {
-      closeWatchPopover(state)
-      if (!state.history.enabled) setEnabled(state, true)
-      state.setTargetsOpen?.(true)
-      state.setTargetMode?.('watch')
-    })
-    ;(document.body || document.documentElement).appendChild(popover)
-    state.watchPopover = popover
-    state.watchPopoverOpen = false
-    state.watchPopoverLayerOpen = false
-    state.watchPopoverFrame = 0
-    return popover
-  }
-
-  const openWatchPopover = state => {
-    if (!state?.watchBadge || state.watchBadge.hidden || state.watchBadge.isConnected === false) return
-    const popover = ensureWatchPopover(state)
-    if (openWatchPopoverState && openWatchPopoverState !== state) closeWatchPopover(openWatchPopoverState)
-    openWatchPopoverState = state
-    state.watchPopoverOpen = true
-    bindTooltipDismiss()
-    bindWatchPopoverDismiss()
-    renderWatchPopover(state)
-    popover.hidden = false
-    popover.style.visibility = 'hidden'
-    state.watchBadge.setAttribute('aria-expanded', 'true')
-    if (!state.watchPopoverLayerOpen && typeof popover.showPopover === 'function') {
-      try { popover.showPopover(); state.watchPopoverLayerOpen = true } catch (_) {}
-    }
-    if (state.watchPopoverFrame) cancelAnimationFrame(state.watchPopoverFrame)
-    state.watchPopoverFrame = requestAnimationFrame(() => {
-      state.watchPopoverFrame = 0
-      if (!state.watchPopoverOpen || state.watchBadge?.isConnected === false) return
-      positionWatchPopover(state)
-      if (state.watchPopoverOpen) popover.style.visibility = ''
-    })
-  }
-
   const renderCommunityWatchBadge = state => {
     if (!state?.history) return
-    const channel = state.history.channel || ''
-    const isVod = channel.startsWith('vod:')
-    const watchUsers = state.history.settings?.watchUsers || []
-    const watchState = !isVod ? communityWatchStates.get(channel) : null
-    const online = !isVod && watchUsers.length > 0 ? (watchState?.online || []) : []
-    if (state.watchBadge) {
-      const showBadge = online.length > 0
-      state.watchBadge.hidden = !showBadge
-      if (!showBadge && state.watchPopoverOpen) closeWatchPopover(state)
-      const countNode = $('.ttc-watch-badge-count', state.watchBadge)
-      if (countNode) countNode.textContent = String(online.length)
-      const summaryNames = online.map(item => `${item.role} ${item.login}`).join('、')
-      const label = showBadge ? `社群監控：${online.length} 位在線（${summaryNames}）` : '社群監控在線名單'
-      state.watchBadge.setAttribute('aria-label', label)
-      state.watchBadge.setAttribute('title', label)
+    const online = getWatchOnlineList(state)
+    if (state.button) {
+      if (online.length > 0) {
+        const summaryNames = online.map(item => `${item.role} ${item.login}`).join('、')
+        state.button.setAttribute('data-watch-online', 'true')
+        state.button.setAttribute('aria-label', `切換指定用戶聊天室（社群監控在線：${summaryNames}）`)
+      } else {
+        state.button.removeAttribute('data-watch-online')
+        state.button.setAttribute('aria-label', '切換指定用戶聊天室')
+      }
+      if (state.tooltipOpen && state.tooltip) {
+        state.tooltip.textContent = getToggleTooltipText(state)
+        positionTooltip(state)
+      }
     }
+    renderWatchMeta(state)
     if (state.watchBar) {
       state.watchBar.hidden = online.length === 0
       state.watchBar.replaceChildren()
@@ -2906,7 +2835,6 @@
     const channel = state.history.channel || ''
     if (!channel || channel.startsWith('vod:')) {
       stopCommunityWatchTimer(state)
-      closeWatchPopover(state)
       renderCommunityWatchBadge(state)
       return
     }
@@ -2915,12 +2843,11 @@
     recomputeWatchMatches(watchState, state.history.settings)
     if (!watchUsers.length) {
       stopCommunityWatchTimer(state)
-      closeWatchPopover(state)
       renderCommunityWatchBadge(state)
       return
     }
+    if (mounted === state && watchState.lastCheckedAt > 0) notifyNewOnlineUsers(watchState)
     renderCommunityWatchBadge(state)
-    if (state.watchPopoverOpen) renderWatchPopover(state)
     if (document.hidden) {
       stopCommunityWatchTimer(state)
       return
@@ -3035,7 +2962,7 @@
     openTooltipState = state
     state.tooltipOpen = true
     bindTooltipDismiss()
-    tooltip.textContent = TOOLTIP_TEXT
+    tooltip.textContent = getToggleTooltipText(state)
     tooltip.setAttribute('data-visible', 'true')
     tooltip.style.visibility = 'hidden'
     if (!state.tooltipLayerOpen && typeof tooltip.showPopover === 'function') {
@@ -3082,14 +3009,13 @@
     })
   }
   const schedulePanelPosition = () => {
-    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen && !mounted?.watchPopoverOpen) || panelFramePending) return
+    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen) || panelFramePending) return
     panelFramePending = true
     requestAnimationFrame(() => {
       panelFramePending = false
       if (!mounted) return
       if (mounted.inTopLayer) positionFilterPanel(mounted)
       if (mounted.tooltipOpen) positionTooltip(mounted)
-      if (mounted.watchPopoverOpen) positionWatchPopover(mounted)
     })
   }
   const setPanelLayer = (state, enabled) => {
@@ -3185,6 +3111,7 @@
     const excludeButton = $('.ttc-mode-exclude', panel)
     const watchButton = $('.ttc-mode-watch', panel)
     const watchNote = $('.ttc-watch-note', panel)
+    const watchMetaRow = $('.ttc-watch-meta-row', panel)
     includeButton.textContent = `＋ 包含（${settings.users.length}）`
     excludeButton.textContent = `－ 排除（${(settings.excludedUsers || []).length}）`
     if (watchButton) watchButton.textContent = `◉ 監控（${(settings.watchUsers || []).length}）`
@@ -3192,6 +3119,10 @@
     excludeButton.setAttribute('aria-pressed', String(exclude))
     watchButton?.setAttribute('aria-pressed', String(watch))
     if (watchNote) watchNote.hidden = !watch
+    if (watchMetaRow) {
+      watchMetaRow.hidden = !(watch && !history.channel.startsWith('vod:'))
+      renderWatchMeta(state)
+    }
     const query = $('[name="search-users"]', panel).value.trim().toLowerCase().replace(/^@/, '')
     const users = targets.filter(user => user.includes(query)).sort()
     const list = $('.ttc-target-list', panel)
@@ -3305,7 +3236,11 @@
             element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['－ 排除']),
             element('button', { type: 'button', class: 'ttc-mode-watch' }, ['◉ 監控']),
           ]),
-          element('p', { class: 'ttc-watch-note', hidden: '' }, ['每分鐘檢查目前直播社群名單中的 MOD / VIP，命中時顯示在線徽章（不影響聊天室篩選）。']),
+          element('p', { class: 'ttc-watch-note', hidden: '' }, ['每分鐘檢查目前直播社群名單中的 MOD / VIP，有人在線時漏斗變綠並於首次上線播放音效（不影響聊天室篩選）。']),
+          element('div', { class: 'ttc-watch-meta-row', hidden: '' }, [
+            element('span', { class: 'ttc-watch-meta' }, ['尚未完成檢查']),
+            element('button', { type: 'button', class: 'ttc-watch-refresh', 'aria-disabled': 'false' }, ['立即檢查']),
+          ]),
           element('form', { class: 'ttc-users' }, [
             element('label', { for: 'ttc-input-users' }, ['新增帳號']),
             element('input', {
@@ -3425,6 +3360,11 @@
     $('.ttc-mode-include', panel).addEventListener('click', () => setTargetMode('include'))
     $('.ttc-mode-exclude', panel).addEventListener('click', () => setTargetMode('exclude'))
     $('.ttc-mode-watch', panel).addEventListener('click', () => setTargetMode('watch'))
+    $('.ttc-watch-refresh', panel).addEventListener('click', event => {
+      const btn = event.currentTarget || $('.ttc-watch-refresh', panel)
+      if (btn?.getAttribute?.('aria-disabled') === 'true') return
+      pollCommunityWatch(state)
+    })
     $('[name="search-users"]', panel).addEventListener('input', () => renderTargets(state))
     const targetSettings = $('.ttc-targets', panel)
     const targetButton = $('.ttc-target-summary', panel)
@@ -3488,15 +3428,12 @@
   const unmount = () => {
     if (!mounted) return
     hideTooltip(mounted)
-    closeWatchPopover(mounted)
     stopCommunityWatchTimer(mounted)
     releaseMessageViews(mounted)
     mounted.openReplyThreads?.clear()
     setPanelLayer(mounted, false)
     clearTimeout(mounted.statusTimer)
     mounted.observer.disconnect()
-    mounted.watchBadge?.remove()
-    mounted.watchPopover?.remove()
     mounted.button.remove()
     mounted.tooltip?.remove()
     mounted.panel.remove()
@@ -3519,8 +3456,7 @@
     const host = scroller && (scroller.parentElement && scroller.parentElement !== stream && !scroller.parentElement.contains?.(header)
       ? scroller.parentElement : scroller)
     if (mounted && (mounted.history.channel !== channel || mounted.header !== header ||
-      mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected ||
-      (mounted.watchBadge && !mounted.watchBadge.isConnected))) unmount()
+      mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected)) unmount()
     if (mounted || !channel || !header || !host) return
     const state = { history: getHistory(channel), stream, header, scroller, host }
     state.host.classList.add('ttc-host')
@@ -3536,33 +3472,11 @@
     ])
     button.type = 'button'
     state.button = button
-    const isVod = channel.startsWith('vod:')
-    if (!isVod) {
-      const watchBadge = element('button', {
-        type: 'button',
-        class: 'ttc-watch-badge',
-        'aria-label': '社群監控在線名單',
-        'aria-expanded': 'false',
-        'aria-haspopup': 'dialog',
-        hidden: '',
-      }, [
-        element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
-        element('span', { class: 'ttc-watch-badge-count' }, ['0']),
-      ])
-      watchBadge.addEventListener('click', () => {
-        if (state.watchPopoverOpen) closeWatchPopover(state)
-        else openWatchPopover(state)
-      })
-      state.watchBadge = watchBadge
-    }
     const community = $('[data-test-selector="chat-viewer-list"]', header)
     const actions = community?.parentElement?.parentElement
-    if (actions && header.contains(actions)) {
-      if (state.watchBadge) actions.insertBefore(state.watchBadge, community.parentElement)
-      actions.insertBefore(button, community.parentElement)
-    } else {
+    if (actions && header.contains(actions)) actions.insertBefore(button, community.parentElement)
+    else {
       if (header.matches?.('.video-chat__header')) header.classList.add('ttc-vod-header')
-      if (state.watchBadge) header.appendChild(state.watchBadge)
       header.appendChild(button)
     }
     button.addEventListener('click', () => setEnabled(state, !state.history.enabled))
@@ -3626,6 +3540,7 @@
       .ttc-toggle:hover { background: var(--color-background-button-text-hover, #ffffff22); }
       .ttc-toggle:active { background: var(--color-background-button-text-active, #ffffff33); }
       .ttc-toggle[aria-pressed="true"] { color: var(--color-text-link, #bf94ff); background: var(--color-background-button-text-hover, #ffffff22); }
+      .ttc-toggle[data-watch-online="true"], .ttc-toggle[aria-pressed="true"][data-watch-online="true"] { color: #22c55e; }
       .ttc-toggle:focus-visible, .ttc-panel button:focus-visible, .ttc-panel input:focus-visible { outline: 2px solid #9147ff; outline-offset: -2px; }
       .ttc-visually-hidden:where(:not(:focus-within, :active)) { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
       .ttc-tooltip { position: fixed; inset: auto; z-index: 2147483647; display: none; overflow: visible; box-sizing: border-box; width: max-content; min-height: 27.6px; margin: 0; padding: 4px 8px; border: 0; border-radius: 4px; color: var(--color-text-tooltip, #0e0e10); background: var(--color-background-tooltip, #ffffff); font-family: Inter, "Noto Sans Arabic", Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 19.6px; overflow-wrap: break-word; pointer-events: none; }
@@ -3711,10 +3626,12 @@
       .ttc-target-modes { display: flex; gap: 6px; margin-bottom: 8px; }
       .ttc-target-modes button { flex: 1; min-inline-size: 0; padding: 4px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 12px; white-space: nowrap; }
       .ttc-target-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
-      .ttc-watch-note { margin: 0 0 8px; font-size: 11px; line-height: 1.4; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-badge { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-inline-size: 24px; min-block-size: 24px; margin-right: 4px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.5); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.16); font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; }
-      .ttc-watch-badge[hidden] { display: none !important; }
-      .ttc-watch-badge:focus-visible, .ttc-watch-chip:focus-visible, .ttc-watch-popover button:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-watch-note { margin: 0 0 6px; font-size: 11px; line-height: 1.4; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-watch-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-watch-meta { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .ttc-watch-refresh { flex-shrink: 0; min-block-size: 24px; padding: 2px 8px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .ttc-watch-refresh[aria-disabled="true"] { opacity: 0.6; cursor: default; }
+      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden] { display: none !important; }
@@ -3724,30 +3641,22 @@
       .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
       .ttc-watch-role[data-role="vip"] { color: #e879f9; background: rgba(224, 5, 185, 0.18); }
       .ttc-watch-name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .ttc-watch-popover { position: fixed; inset: auto; z-index: 2147483647; box-sizing: border-box; width: min(280px, calc(100vw - 16px)); margin: 0; padding: 10px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 6px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); font-size: 12px; }
-      .ttc-watch-popover[hidden] { display: none !important; }
-      .ttc-watch-popover-header { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
-      .ttc-watch-popover-meta { font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-popover-list { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-      .ttc-watch-popover-list li { display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 2px 0; }
-      .ttc-watch-popover-empty { margin: 4px 0 8px; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-popover-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--color-border-base, #ffffff22); }
-      .ttc-watch-popover-footer button { min-block-size: 26px; padding: 4px 10px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
-      .ttc-watch-popover-footer button[aria-disabled="true"] { opacity: 0.6; cursor: default; }
       @media (hover: hover) {
-        .ttc-watch-badge:hover, .ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
+        .ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
         .ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
-        .ttc-watch-popover-footer button:not([aria-disabled="true"]):hover { background: var(--color-background-button-text-active, #ffffff33); }
+        .ttc-watch-refresh:not([aria-disabled="true"]):hover { background: var(--color-background-button-text-active, #ffffff33); }
       }
       @media (prefers-reduced-motion: no-preference) {
-        .ttc-watch-badge, .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
+        .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
       }
       @media (prefers-contrast: more) {
-        .ttc-watch-badge, .ttc-watch-chip, .ttc-watch-popover, .ttc-watch-popover-footer button { border-color: currentColor; }
-        .ttc-watch-badge:focus-visible, .ttc-watch-chip:focus-visible, .ttc-watch-popover button:focus-visible { outline: 2px solid currentColor; }
+        .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
+        .ttc-watch-chip, .ttc-watch-refresh { border-color: currentColor; }
+        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
-        .ttc-watch-badge, .ttc-watch-chip, .ttc-watch-popover, .ttc-watch-popover-footer button { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
+        .ttc-watch-chip, .ttc-watch-refresh { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
@@ -3777,11 +3686,10 @@
     document.addEventListener('fullscreenchange', schedulePanelPosition)
     const observer = new MutationObserver(mutations => {
       if (mounted?.button.isConnected && mounted.panel.isConnected &&
-        mounted.scroller.isConnected && (!mounted.watchBadge || mounted.watchBadge.isConnected) &&
-        getChannel() === mounted.history.channel) return
+        mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
       if (mutations.some(mutation => {
         const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-badge, .ttc-watch-popover, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
+        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
       })) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
