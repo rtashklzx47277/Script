@@ -3252,3 +3252,38 @@ test('YouTube native target highlight: dynamic settings, mutations, recycling, c
   assert.equal(verified.line.classList.contains('ytcf-target-line'), false)
   assert.equal(gift.line.classList.contains('ytcf-target-line'), false)
 })
+
+test('YouTube gift redemption announcements: align native chat layout CSS with regular messages while staying excluded from SC and target capture', () => {
+  const env = boot()
+  const stylesText = env.document.head.querySelectorAll('style').map(s => s.textContent).join('\n')
+  for (const tag of [
+    'ytd-sponsorships-live-chat-gift-redemption-announcement-renderer',
+    'yt-live-chat-sponsorships-gift-redemption-announcement-renderer',
+  ]) {
+    assert.match(stylesText, new RegExp(`#items > ${tag}[\\s\\S]*padding:\\s*var\\(--chat-message-padding-block\\)\\s+var\\(--chat-inline-padding\\)`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag}[\\s\\S]*display:\\s*block\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag}[\\s\\S]*font-size:\\s*14px\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag}[\\s\\S]*line-height:\\s*1\\.5\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag} > #content[\\s\\S]*display:\\s*inline\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag} > #author-photo[\\s\\S]*width:\\s*1\\.4em\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag} > #author-photo[\\s\\S]*margin:\\s*0 4px 0 0\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag} > #author-photo > img[\\s\\S]*object-fit:\\s*cover\\s*!important`))
+    assert.match(stylesText, new RegExp(`#item-scroller #items > ${tag} :is\\(yt-live-chat-author-chip, #author-name, #message\\)[\\s\\S]*font-size:\\s*inherit\\s*!important`))
+  }
+  assert.doesNotMatch(stylesText, /#items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #author-photo\s*\{\s*margin:\s*0 var\(--chat-inline-padding\) 0 0/)
+
+  const history = env.api.getHistory('channel:@host')
+  history.settings.users = ['@member']
+  const root = new env.Element()
+  for (const tag of [
+    'ytd-sponsorships-live-chat-gift-redemption-announcement-renderer',
+    'yt-live-chat-sponsorships-gift-redemption-announcement-renderer',
+  ]) {
+    const redemption = membershipMessage(env, { tag, id: `redemption-css-${tag}`, text: 'received a gift' })
+    root.appendChild(redemption.line)
+    assert.equal(env.api.captureMutations([{ target: redemption.line, addedNodes: [redemption.line] }], history), false)
+    assert.equal(redemption.line.classList.contains('ytcf-target-line'), false)
+  }
+  assert.equal(env.api.captureTree(root, history), false)
+  assert.equal(history.messages.length, 0)
+})

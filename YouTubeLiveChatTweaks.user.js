@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        YouTube Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.8.19
+// @version     0.8.20
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、原生聊天室篩選目標底色高亮、表情複製、重新載入、斷線自動恢復與自動跟隨。
@@ -117,19 +117,27 @@
 
     #items > yt-live-chat-text-message-renderer, /* 一般訊息 */
     #items > yt-gift-message-view-model, /* 禮物訊息 */
-    #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer /* 贈禮公告 */ {
+    #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer, /* 贈禮公告 */
+    #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer {
       padding: var(--chat-message-padding-block) var(--chat-inline-padding) !important;
     }
 
     /* Use one inline flow so wrapped text can also use the avatar's column. */
     #item-scroller #items > yt-live-chat-text-message-renderer,
-    #item-scroller #items > yt-gift-message-view-model {
+    #item-scroller #items > yt-gift-message-view-model,
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer,
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer {
       display: block !important;
     }
 
-    #item-scroller #items > yt-gift-message-view-model {
+    #item-scroller #items > yt-gift-message-view-model,
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer,
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer {
       font-size: 14px !important;
       line-height: 1.5 !important;
+    }
+
+    #item-scroller #items > yt-gift-message-view-model {
       cursor: auto !important;
     }
 
@@ -138,14 +146,18 @@
     }
 
     #item-scroller #items > yt-live-chat-text-message-renderer > #content,
-    #item-scroller #items > yt-gift-message-view-model #content {
+    #item-scroller #items > yt-gift-message-view-model #content,
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #content,
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer > #content {
       display: inline !important;
       min-width: 0;
       overflow-wrap: anywhere;
     }
 
     #item-scroller #items > yt-live-chat-text-message-renderer > #author-photo,
-    #item-scroller #items > yt-gift-message-view-model #author-photo {
+    #item-scroller #items > yt-gift-message-view-model #author-photo,
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #author-photo,
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer > #author-photo {
       display: inline-block !important;
       float: none !important;
       width: 1.4em !important;
@@ -157,7 +169,9 @@
     /* YouTube gives the inner image fixed width/height attributes (24px).
        Resize it with the host to avoid an off-center crop inside the circle. */
     #item-scroller #items > yt-live-chat-text-message-renderer > #author-photo > img,
-    #item-scroller #items > yt-gift-message-view-model #author-photo > img {
+    #item-scroller #items > yt-gift-message-view-model #author-photo > img,
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #author-photo > img,
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer > #author-photo > img {
       display: block !important;
       width: 100% !important;
       height: 100% !important;
@@ -165,13 +179,11 @@
       object-position: center !important;
     }
 
-    #item-scroller #items > yt-gift-message-view-model :is(#author-name-v2, #message-v2, #author-name, #message) {
+    #item-scroller #items > yt-gift-message-view-model :is(#author-name-v2, #message-v2, #author-name, #message),
+    #item-scroller #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer :is(yt-live-chat-author-chip, #author-name, #message),
+    #item-scroller #items > yt-live-chat-sponsorships-gift-redemption-announcement-renderer :is(yt-live-chat-author-chip, #author-name, #message) {
       font-size: inherit !important;
       line-height: inherit !important;
-    }
-
-    #items > ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #author-photo {
-      margin: 0 var(--chat-inline-padding) 0 0 !important;
     }
 
     #pickers > #emoji {

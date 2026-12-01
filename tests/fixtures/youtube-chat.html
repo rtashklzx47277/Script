@@ -25,6 +25,10 @@
   yt-gift-message-view-model #message-v2 { display: inline; color: #fff; font-size: 12px; line-height: 18px; }
   yt-gift-message-view-model #gift-image { display: inline-block; width: 24px; height: 24px; margin-left: 4px; vertical-align: middle; }
   yt-gift-message-view-model #gift-image img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  ytd-sponsorships-live-chat-gift-redemption-announcement-renderer { display: flex; padding: 4px 24px; font-size: 12px; line-height: 18px; }
+  ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #author-photo { display: block; flex: none; width: 24px; height: 24px; margin-right: 16px; overflow: hidden; border-radius: 50%; }
+  ytd-sponsorships-live-chat-gift-redemption-announcement-renderer > #content { display: inline-block; flex: 1; min-width: 0; color: #aaa; }
+  ytd-sponsorships-live-chat-gift-redemption-announcement-renderer yt-live-chat-author-chip { display: inline-flex; font-size: 12px; line-height: 18px; }
   yt-live-chat-text-message-renderer > #content { flex: 1; min-width: 0; }
   yt-live-chat-text-message-renderer > #author-photo { display: block; flex: none; width: 24px; height: 24px; overflow: hidden; border-radius: 50%; }
   #author-photo img { display: block; border-radius: 50%; }
@@ -430,6 +434,16 @@
     line.data = original.data
     while (original.firstChild) line.appendChild(original.firstChild)
     const content = line.querySelector('#content')
+    if (kind === 'redemption') {
+      const chip = content.querySelector('yt-live-chat-author-chip')
+      while (chip && chip.nextSibling) chip.nextSibling.remove()
+      const message = document.createElement('yt-formatted-string')
+      message.id = 'message'
+      message.textContent = ' さんが @donor さんからメンバーシップ ギフトを受け取りました'
+      content.appendChild(message)
+      original.replaceWith(line)
+      return
+    }
     content.style.backgroundColor = '#124936'
     content.style.color = '#fff'
     line.querySelector('#author-name').style.color = '#fff'
