@@ -4797,9 +4797,10 @@ test('Twitch community watch: live chat speech triggers online detection with 5-
   env.api.unmount()
 })
 
-test('Twitch community watch: IRC membership hook requests CAP once, strips other JOIN/PART lines, and directly triggers online UI', async () => {
+test('Twitch community watch: IRC JOIN triggers online, excludes channel owner, ignores PART, and exits via chatters or 5m bridge TTL', async () => {
   let chimeCount = 0
   let gqlMods = []
+  let nowTime = 1_000_000
   class CountAudioContext {
     constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
     createOscillator() {
@@ -4816,7 +4817,8 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
   }
   const env = boot({
     AudioContext: CountAudioContext,
-    saved: JSON.stringify({ watchUsers: ['alice', 'bob'] }),
+    now: () => nowTime,
+    saved: JSON.stringify({ watchUsers: ['alice', 'bob', 'sample_channel'] }),
     fetch: () => Promise.resolve({
       ok: true,
       status: 200,
@@ -4836,6 +4838,21 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
   const state = env.api.mounted
   await env.api.getCommunityWatchState('sample_channel').inflight
   assert.equal(state.button.getAttribute('data-watch-online'), null)
+
+  // Current channel broadcaster ("sample_channel") is excluded even if present in chatters, IRC JOIN, or live chat speech
+  gqlMods = [{ login: 'sample_channel' }]
+  await env.api.pollCommunityWatch(state)
+  const ownerJoin = new env.MessageEvent('message', {
+    data: ':sample_channel!sample_channel@sample_channel.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} },
+  })
+  void ownerJoin.data
+  const ownerMsg = env.message('sample_channel', 'owner speaking', 'broadcaster', 'own-1')
+  scroller.appendChild(ownerMsg.line)
+  env.api.captureMutations([{ addedNodes: [ownerMsg.line], target: scroller }], state.history)
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(chimeCount, 0)
+  gqlMods = []
 
   const sentFrames = []
   const ircSocket = {
@@ -4888,9 +4905,7 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
   assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').getAttribute('data-role'), 'mod')
   assert.equal(chimeCount, 1)
 
-  // Clear GQL mods and verify bob JOIN -> online, then PART -> immediately offline
-  gqlMods = []
-  await env.api.pollCommunityWatch(state)
+  // Bob joins via IRC -> 2 online; IRC PART is stripped from native chat and does NOT remove online presence
   const evJoinBob = new env.MessageEvent('message', {
     data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
@@ -4905,6 +4920,18 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
     target: ircSocket,
   })
   assert.equal(evPartBoth.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(state.watchBar.children.length, 2)
+
+  // Leaving GQL chatters immediately clears alice (including her prior ircOnline) without waiting for 5m TTL
+  gqlMods = []
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.watchBar.children.length, 1)
+  assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-name').textContent, 'bob')
+
+  // After 5m bridge TTL expires without appearing in chatters, bob also goes offline
+  nowTime += 6 * 60 * 1000
+  await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
   env.api.unmount()

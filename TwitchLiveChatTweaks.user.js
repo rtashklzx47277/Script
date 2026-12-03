@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.7
+// @version     0.14.8
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進房在線監控（聊天室頂部在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -2880,7 +2880,7 @@
         channel,
         moderators: new Set(),
         vips: new Set(),
-        ircOnline: new Set(),
+        ircOnline: new Map(),
         chatSeen: new Map(),
         online: [],
         notifiedOnline: new Set(),
@@ -2912,17 +2912,20 @@
   const recomputeWatchMatches = (watchState, settings) => {
     if (!watchState) return []
     const watchSet = getLoginSet(settings?.watchUsers)
+    const channelOwner = watchState.channel || ''
     const now = Date.now()
     for (const login of [...watchState.notifiedOnline]) {
-      if (!watchSet.has(login)) watchState.notifiedOnline.delete(login)
+      if (!watchSet.has(login) || login === channelOwner) watchState.notifiedOnline.delete(login)
     }
     for (const [login, entry] of [...watchState.chatSeen.entries()]) {
-      if (!watchSet.has(login) || !entry || now - entry.seenAt > COMMUNITY_CHAT_SEEN_TTL_MS) {
+      if (!watchSet.has(login) || login === channelOwner || !entry || now - entry.seenAt > COMMUNITY_CHAT_SEEN_TTL_MS) {
         watchState.chatSeen.delete(login)
       }
     }
-    for (const login of [...watchState.ircOnline]) {
-      if (!watchSet.has(login)) watchState.ircOnline.delete(login)
+    for (const [login, joinedAt] of [...watchState.ircOnline.entries()]) {
+      if (!watchSet.has(login) || login === channelOwner || !Number.isFinite(joinedAt) || now - joinedAt > COMMUNITY_CHAT_SEEN_TTL_MS) {
+        watchState.ircOnline.delete(login)
+      }
     }
     if (!watchSet.size) {
       watchState.online = []
@@ -2930,6 +2933,7 @@
     }
     const matches = []
     for (const login of watchSet) {
+      if (login === channelOwner) continue
       const seen = watchState.chatSeen.get(login)
       const isMod = watchState.moderators.has(login)
       const isVip = watchState.vips.has(login)
@@ -3014,6 +3018,7 @@
           watchState.lastError = 'error'
           return null
         }
+        const prevChatters = new Set([...watchState.moderators, ...watchState.vips])
         const nextMods = new Set()
         for (const entry of Array.isArray(chatters.moderators) ? chatters.moderators : []) {
           const login = normalizeLogin(entry?.login)
@@ -3026,6 +3031,12 @@
         }
         watchState.moderators = nextMods
         watchState.vips = nextVips
+        for (const login of prevChatters) {
+          if (!nextMods.has(login) && !nextVips.has(login)) {
+            watchState.ircOnline.delete(login)
+            watchState.chatSeen.delete(login)
+          }
+        }
         watchState.lastCheckedAt = Date.now()
         watchState.lastError = ''
         watchState.needsIntegrity = false
@@ -3334,7 +3345,7 @@
 
   noteWatchChatSpeech = (message, history) => {
     const channel = history?.channel || ''
-    if (!message?.user || !channel || channel.startsWith('vod:')) return
+    if (!message?.user || !channel || channel.startsWith('vod:') || message.user === channel) return
     if (!getLoginSet(history.settings?.watchUsers).has(message.user)) return
     const watchState = getCommunityWatchState(channel)
     if (!watchState) return
@@ -3355,22 +3366,16 @@
   }
 
   onIrcMembershipEvent = (channel, login, verb) => {
-    if (!channel || channel.startsWith('vod:') || !login) return
+    if (!channel || channel.startsWith('vod:') || !login || login === channel || verb !== 'JOIN') return
     const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
     const watchSet = getLoginSet(activeSettings?.watchUsers)
+    if (!watchSet.has(login)) return
     const watchState = getCommunityWatchState(channel)
     if (!watchState) return
-    if (verb === 'JOIN') {
-      if (!watchSet.has(login)) return
-      watchState.ircOnline.add(login)
-    } else if (verb === 'PART') {
-      if (!watchState.ircOnline.delete(login)) return
-    } else {
-      return
-    }
+    watchState.ircOnline.set(login, Date.now())
     recomputeWatchMatches(watchState, activeSettings)
     if (mounted?.history?.channel === channel) {
-      if (verb === 'JOIN') notifyNewOnlineUsers(watchState)
+      notifyNewOnlineUsers(watchState)
       renderCommunityWatchBadge(mounted)
       if (mounted.targetMode === 'watch') renderTargets(mounted)
     }
