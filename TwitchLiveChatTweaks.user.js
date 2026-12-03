@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.12.1
+// @version     0.13.0
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供每分鐘社群名單 MOD／VIP 在線監控（有人在線時漏斗變綠、首次上線音效通知與工具列在線標籤），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生 VOD 聊天室以不同色高亮篩選目標發言與 @提及篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（有人在線時漏斗變綠、首次上線音效通知與工具列在線標籤），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -15,7 +15,7 @@
 (() => {
   'use strict'
 
-  const MESSAGE_SELECTOR = '[data-a-target="chat-line-message"], .vod-message, [data-test-selector="message-layout"]'
+  const MESSAGE_SELECTOR = '[data-a-target="chat-line-message"], .chat-line__message, .vod-message, [data-test-selector="message-layout"]'
   const USER_SELECTOR = '[data-a-target="chat-message-username"], .chat-author__display-name, [data-test-selector="message-author"], [data-test-selector="message-username"]'
   const BODY_SELECTOR = '[data-a-target="chat-line-message-body"], [data-test-selector="message-text"]'
   const STORAGE_KEY = 'twitch-live-chat-tweaks-settings-v1'
@@ -30,7 +30,11 @@
   const GQL_RETRY_COOLDOWN_MS = 30000
   const COMMUNITY_POLL_INTERVAL_MS = 60000
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
+  const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
+  const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
+  const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
+  const IRC_WELCOME_LINE = /^:tmi\.twitch\.tv 001 ([a-z0-9_]{1,25})\b/i
   const MAX_VOD_START_CACHE = 50
   const ARCHIVE_DB = 'twitch-live-chat-tweaks-history-v1'
   const pageKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`
@@ -49,6 +53,10 @@
   const vodStartCache = new Map()
   const vodStartRequests = new Map()
   const communityWatchStates = new Map()
+  const ircMembershipSockets = new WeakSet()
+  const ircFilteredEvents = new WeakMap()
+  const activeIrcSockets = new Set()
+  let ircCurrentUser = ''
   const gqlSessionHeaders = {
     clientId: GQL_CLIENT_ID,
     integrity: '',
@@ -60,6 +68,8 @@
   }
   let internalGqlFetchDepth = 0
   let notifyCommunityIntegrityReady = () => {}
+  let onIrcMembershipEvent = () => {}
+  let hasActiveWatchUsers = () => false
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
   const normalizeVodTimeMode = value => value === 'broadcast' ? 'broadcast' : 'offset'
@@ -255,6 +265,112 @@
   }
 
   installVodEmoteFetchFix()
+
+  const requestIrcMembershipCap = ws => {
+    if (!ws || ircMembershipSockets.has(ws) || ws.readyState !== 1 || typeof ws.send !== 'function') return false
+    if (!hasActiveWatchUsers()) return false
+    ircMembershipSockets.add(ws)
+    try {
+      ws.send('CAP REQ :twitch.tv/membership')
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  const ensureIrcMembershipCap = () => {
+    for (const ws of [...activeIrcSockets]) {
+      if (!ws || ws.readyState > 1) {
+        activeIrcSockets.delete(ws)
+        continue
+      }
+      if (ws.readyState === 1) requestIrcMembershipCap(ws)
+    }
+  }
+
+  const trackIrcSocket = ws => {
+    if (!ws || activeIrcSockets.has(ws)) return
+    for (const existing of [...activeIrcSockets]) {
+      if (!existing || existing.readyState > 1) activeIrcSockets.delete(existing)
+    }
+    if (activeIrcSockets.size >= 16) {
+      activeIrcSockets.delete(activeIrcSockets.keys().next().value)
+    }
+    activeIrcSockets.add(ws)
+    if (typeof ws.addEventListener === 'function') {
+      try {
+        ws.addEventListener('close', () => activeIrcSockets.delete(ws), { once: true })
+      } catch (_) {}
+    }
+  }
+
+  const processIrcMessageData = (raw, target) => {
+    trackIrcSocket(target)
+    requestIrcMembershipCap(target)
+    const hadTrailingCrlf = raw.endsWith('\r\n')
+    const lines = raw.split('\r\n')
+    if (hadTrailingCrlf && lines.at(-1) === '') lines.pop()
+    const kept = []
+    let stripped = false
+    for (const line of lines) {
+      const welcomeMatch = IRC_WELCOME_LINE.exec(line)
+      if (welcomeMatch) {
+        const selfLogin = String(welcomeMatch[1] || '').trim().toLowerCase()
+        if (/^[a-z0-9_]{1,25}$/.test(selfLogin)) ircCurrentUser = selfLogin
+        kept.push(line)
+        continue
+      }
+      const match = IRC_MEMBERSHIP_LINE.exec(line)
+      if (!match) {
+        kept.push(line)
+        continue
+      }
+      const login = String(match[1] || '').trim().toLowerCase()
+      const verb = match[2].toUpperCase()
+      const channel = String(match[3] || '').trim().toLowerCase()
+      if ((ircCurrentUser && login === ircCurrentUser) || /^justinfan\d+$/i.test(login)) {
+        kept.push(line)
+        continue
+      }
+      onIrcMembershipEvent(channel, login, verb)
+      if (ircMembershipSockets.has(target)) {
+        stripped = true
+        continue
+      }
+      kept.push(line)
+    }
+    if (!stripped) return raw
+    return kept.length ? `${kept.join('\r\n')}${hadTrailingCrlf ? '\r\n' : ''}` : ''
+  }
+
+  const installIrcMembershipHook = () => {
+    const EventCtor = (typeof window !== 'undefined' && window.MessageEvent) ||
+      (typeof globalThis !== 'undefined' && globalThis.MessageEvent) || null
+    const proto = EventCtor?.prototype
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'data') : null
+    if (!desc?.get || desc.get.__ttcIrcMembership) return
+    const origGet = desc.get
+    const ttcIrcDataGetter = function () {
+      const raw = origGet.call(this)
+      if (typeof raw !== 'string') return raw
+      const target = this.target || this.currentTarget
+      if (typeof target?.url !== 'string' || !target.url.startsWith(IRC_WS_URL)) return raw
+      if (ircFilteredEvents.has(this)) return ircFilteredEvents.get(this)
+      const filtered = processIrcMessageData(raw, target)
+      ircFilteredEvents.set(this, filtered)
+      return filtered
+    }
+    ttcIrcDataGetter.__ttcIrcMembership = true
+    try {
+      Object.defineProperty(proto, 'data', {
+        configurable: true,
+        enumerable: Boolean(desc.enumerable),
+        get: ttcIrcDataGetter,
+      })
+    } catch (_) {}
+  }
+
+  installIrcMembershipHook()
 
   const $ = (selector, root = document) => root.querySelector(selector)
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)]
@@ -1444,16 +1560,16 @@
         ...resolveParentRoles(channel, history, parentUser, parentRecord),
       })
     }
-    const vodMentions = []
+    const mentions = []
+    const seenMentions = new Set()
     if (vodLine) {
-      const seenVodMentions = new Set()
-      for (const raw of vodMeta?.mentions || []) pushVodMention(vodMentions, seenVodMentions, raw)
-      for (const raw of readVodMentionsFromDom(body)) pushVodMention(vodMentions, seenVodMentions, raw)
+      for (const raw of vodMeta?.mentions || []) pushVodMention(mentions, seenMentions, raw)
     }
+    for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
     return { user, moderator, broadcaster, vip, reply, author, body, badges, id,
       vodOffset: vodMeta ? vodMeta.vodOffset : null,
       broadcastAt: vodMeta ? vodMeta.broadcastAt : null,
-      mentions: vodMentions }
+      mentions }
   }
 
   const resolveMentionUser = (mentionText, history) => {
@@ -1462,8 +1578,13 @@
     return history?.displayNames?.get(clean.toLowerCase()) || normalizeLogin(clean) || ''
   }
 
-  const isVodNativeLine = (line, history) =>
-    Boolean(history?.channel?.startsWith('vod:') && line && (line.matches?.('.vod-message') || line.closest?.('.video-chat')))
+  const isVodNativeLine = (line, history) => {
+    if (!history?.channel || !line || line.closest?.('.ttc-panel')) return false
+    if (history.channel.startsWith('vod:')) {
+      return Boolean(line.matches?.('.vod-message') || line.closest?.('.video-chat'))
+    }
+    return Boolean(line.matches?.(MESSAGE_SELECTOR) || line.closest?.('.stream-chat'))
+  }
 
   const matchesVodMentionTarget = (mentionText, senderUser, owner, history) => {
     const mentionUser = resolveMentionUser(mentionText, history)
@@ -1481,27 +1602,31 @@
 
   const applyVodMentionHighlight = (line, message, owner, history) => {
     if (!line?.classList) return false
-    const vodNative = isVodNativeLine(line, history) && Boolean(history?.settings)
-    const isTarget = Boolean(vodNative && message && matchesTarget(message, history.settings))
-    const isMention = Boolean(
-      vodNative &&
-      !isTarget &&
+    const nativeLine = isVodNativeLine(line, history) && Boolean(history?.settings)
+    const isTarget = Boolean(nativeLine && message && matchesTarget(message, history.settings))
+    const notExcluded = Boolean(message && !(history.settings.excludedUsers || []).includes(message.user))
+    const mentionsTarget = Boolean(
       message?.mentions?.length &&
-      !(history.settings.excludedUsers || []).includes(message.user) &&
       message.mentions.some(mentionText => matchesVodMentionTarget(mentionText, message.user, owner, history))
     )
+    const repliesTarget = Boolean(
+      !history?.channel?.startsWith('vod:') &&
+      matchesReplyTarget(message?.reply, history?.settings)
+    )
+    const isMention = Boolean(nativeLine && !isTarget && notExcluded && (mentionsTarget || repliesTarget))
     line.classList.toggle('ttc-vod-target-line', isTarget)
     line.classList.toggle('ttc-vod-mention-line', isMention)
     return isTarget || isMention
   }
 
   const syncVodMentionHighlights = (root, history) => {
-    if (!root || !history?.channel?.startsWith('vod:')) return
-    const owner = getVodOwner()
+    if (!root || !history?.channel) return
+    const isVod = history.channel.startsWith('vod:')
+    const owner = isVod ? getVodOwner() : history.channel
     const lines = new Set()
     collectMessageLines(root, lines)
     for (const line of lines) {
-      const message = readMessage(line, owner, history, true)
+      const message = readMessage(line, owner, history, isVod)
       if (message) applyVodMentionHighlight(line, message, owner, history)
       else for (const cls of VOD_HIGHLIGHT_CLASSES) line.classList?.remove(cls)
     }
@@ -1586,7 +1711,9 @@
     return row
   }
 
-  const captureLine = (line, history, deferResync = false) => {
+  let noteWatchChatSpeech = () => {}
+
+  const captureLine = (line, history, deferResync = false, isLiveMutation = false) => {
     const isVod = history.channel.startsWith('vod:')
     const owner = isVod ? getVodOwner() : history.channel
     const message = readMessage(line, owner, history, isVod)
@@ -1597,13 +1724,12 @@
       vip: message.vip,
       color: message.author.style?.color || '',
     })
-    if (isVod) {
-      applyVodMentionHighlight(line, message, owner, history)
-      if (learned) {
-        if (deferResync) history.mentionResyncNeeded = true
-        else syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
-      }
+    applyVodMentionHighlight(line, message, owner, history)
+    if (learned) {
+      if (deferResync) history.mentionResyncNeeded = true
+      else syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
     }
+    if (!isVod && isLiveMutation) noteWatchChatSpeech(message, history)
     const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)
     // Only retain messages matching the active filter so unchecked roles and
     // excluded accounts do not bloat retained history.
@@ -1685,7 +1811,7 @@
     collectMessageLines(node, lines)
     history.mentionResyncNeeded = false
     let changed = false
-    for (const line of lines) changed = captureLine(line, history, true) || changed
+    for (const line of lines) changed = captureLine(line, history, true, false) || changed
     if (history.mentionResyncNeeded) {
       history.mentionResyncNeeded = false
       syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : node, history)
@@ -1706,7 +1832,7 @@
     // pruned/reused before the browser delivers another animation frame.
     history.mentionResyncNeeded = false
     let changed = false
-    for (const line of lines) changed = captureLine(line, history, true) || changed
+    for (const line of lines) changed = captureLine(line, history, true, true) || changed
     if (history.mentionResyncNeeded) {
       history.mentionResyncNeeded = false
       syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
@@ -2573,6 +2699,8 @@
         channel,
         moderators: new Set(),
         vips: new Set(),
+        ircOnline: new Set(),
+        chatSeen: new Map(),
         online: [],
         notifiedOnline: new Set(),
         lastCheckedAt: 0,
@@ -2591,12 +2719,24 @@
     return watchState
   }
 
+  const WATCH_ROLE_RANK = { LIVE: 1, VIP: 2, MOD: 3 }
+  const formatWatchRoleLabel = role => (role === 'LIVE' ? '在線' : String(role || ''))
+
   const recomputeWatchMatches = (watchState, settings) => {
     if (!watchState) return []
     const watchUsers = normalizeUsers((settings?.watchUsers || []).join(' '))
     const watchSet = new Set(watchUsers)
+    const now = Date.now()
     for (const login of [...watchState.notifiedOnline]) {
       if (!watchSet.has(login)) watchState.notifiedOnline.delete(login)
+    }
+    for (const [login, entry] of [...watchState.chatSeen.entries()]) {
+      if (!watchSet.has(login) || !entry || now - entry.seenAt > COMMUNITY_CHAT_SEEN_TTL_MS) {
+        watchState.chatSeen.delete(login)
+      }
+    }
+    for (const login of [...watchState.ircOnline]) {
+      if (!watchSet.has(login)) watchState.ircOnline.delete(login)
     }
     if (!watchUsers.length) {
       watchState.online = []
@@ -2604,7 +2744,12 @@
     }
     const matches = []
     for (const login of watchUsers) {
-      const role = watchState.moderators.has(login) ? 'MOD' : (watchState.vips.has(login) ? 'VIP' : '')
+      const seen = watchState.chatSeen.get(login)
+      const role = watchState.moderators.has(login) || seen?.role === 'MOD'
+        ? 'MOD'
+        : (watchState.vips.has(login) || seen?.role === 'VIP'
+          ? 'VIP'
+          : (watchState.ircOnline.has(login) || Boolean(seen) ? 'LIVE' : ''))
       if (role) matches.push({ login, role })
     }
     matches.sort((a, b) => a.login.localeCompare(b.login))
@@ -2758,7 +2903,7 @@
   const getToggleTooltipText = state => {
     const online = getWatchOnlineList(state)
     if (!online.length) return TOOLTIP_TEXT
-    return `${TOOLTIP_TEXT}｜在線：${online.map(item => `${item.role} ${item.login}`).join('、')}`
+    return `${TOOLTIP_TEXT}｜在線：${online.map(item => `${formatWatchRoleLabel(item.role)} ${item.login}`).join('、')}`
   }
 
   const renderWatchMeta = state => {
@@ -2787,7 +2932,7 @@
     const online = getWatchOnlineList(state)
     if (state.button) {
       if (online.length > 0) {
-        const summaryNames = online.map(item => `${item.role} ${item.login}`).join('、')
+        const summaryNames = online.map(item => `${formatWatchRoleLabel(item.role)} ${item.login}`).join('、')
         state.button.setAttribute('data-watch-online', 'true')
         state.button.setAttribute('aria-label', `切換指定用戶聊天室（社群監控在線：${summaryNames}）`)
       } else {
@@ -2813,7 +2958,7 @@
           title: `搜尋 ${item.login} 的發言`,
         }, [
           element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
-          element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [item.role]),
+          element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [formatWatchRoleLabel(item.role)]),
           element('span', { class: 'ttc-watch-name' }, [item.login]),
         ])
         chip.addEventListener('click', () => {
@@ -2827,6 +2972,56 @@
         })
         state.watchBar.appendChild(chip)
       }
+    }
+  }
+
+  hasActiveWatchUsers = () => {
+    const activeSettings = mounted?.history?.settings || globalSettings
+    return normalizeUsers((activeSettings?.watchUsers || []).join(' ')).length > 0
+  }
+
+  noteWatchChatSpeech = (message, history) => {
+    const channel = history?.channel || ''
+    if (!message?.user || !channel || channel.startsWith('vod:')) return
+    const watchUsers = normalizeUsers((history.settings?.watchUsers || []).join(' '))
+    if (!watchUsers.includes(message.user)) return
+    const watchState = getCommunityWatchState(channel)
+    if (!watchState) return
+    const now = Date.now()
+    const nextRole = message.moderator ? 'MOD' : (message.vip ? 'VIP' : 'LIVE')
+    const prev = watchState.chatSeen.get(message.user)
+    const resolvedRole = prev && now - prev.seenAt <= COMMUNITY_CHAT_SEEN_TTL_MS &&
+      (WATCH_ROLE_RANK[prev.role] || 0) > WATCH_ROLE_RANK[nextRole]
+      ? prev.role
+      : nextRole
+    watchState.chatSeen.set(message.user, { role: resolvedRole, seenAt: now })
+    recomputeWatchMatches(watchState, history.settings)
+    if (mounted?.history === history) {
+      notifyNewOnlineUsers(watchState)
+      renderCommunityWatchBadge(mounted)
+      if (mounted.targetMode === 'watch') renderTargets(mounted)
+    }
+  }
+
+  onIrcMembershipEvent = (channel, login, verb) => {
+    if (!channel || channel.startsWith('vod:') || !login) return
+    const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
+    const watchUsers = normalizeUsers((activeSettings?.watchUsers || []).join(' '))
+    const watchState = getCommunityWatchState(channel)
+    if (!watchState) return
+    if (verb === 'JOIN') {
+      if (!watchUsers.includes(login)) return
+      watchState.ircOnline.add(login)
+    } else if (verb === 'PART') {
+      if (!watchState.ircOnline.delete(login)) return
+    } else {
+      return
+    }
+    recomputeWatchMatches(watchState, activeSettings)
+    if (mounted?.history?.channel === channel) {
+      if (verb === 'JOIN') notifyNewOnlineUsers(watchState)
+      renderCommunityWatchBadge(mounted)
+      if (mounted.targetMode === 'watch') renderTargets(mounted)
     }
   }
 
@@ -2846,7 +3041,10 @@
       renderCommunityWatchBadge(state)
       return
     }
-    if (mounted === state && watchState.lastCheckedAt > 0) notifyNewOnlineUsers(watchState)
+    ensureIrcMembershipCap()
+    if (mounted === state && (watchState.lastCheckedAt > 0 || watchState.ircOnline.size > 0 || watchState.chatSeen.size > 0)) {
+      notifyNewOnlineUsers(watchState)
+    }
     renderCommunityWatchBadge(state)
     if (document.hidden) {
       stopCommunityWatchTimer(state)
@@ -3138,7 +3336,7 @@
       row.appendChild(name)
       const role = onlineRoles?.get(user)
       if (role) {
-        row.appendChild(element('span', { class: 'ttc-watch-role', 'data-role': role.toLowerCase() }, [role]))
+        row.appendChild(element('span', { class: 'ttc-watch-role', 'data-role': role.toLowerCase() }, [formatWatchRoleLabel(role)]))
       }
       const remove = document.createElement('button')
       remove.type = 'button'
@@ -3236,7 +3434,7 @@
             element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['－ 排除']),
             element('button', { type: 'button', class: 'ttc-mode-watch' }, ['◉ 監控']),
           ]),
-          element('p', { class: 'ttc-watch-note', hidden: '' }, ['每分鐘檢查目前直播社群名單中的 MOD / VIP，有人在線時漏斗變綠並於首次上線播放音效（不影響聊天室篩選）。']),
+          element('p', { class: 'ttc-watch-note', hidden: '' }, ['獨立於發言篩選：每分鐘查詢直播 MOD／VIP，並即時偵測發言與 IRC 進出（小台未發言亦直接觸發）；有人在線時漏斗變綠並於首次上線音效提醒。']),
           element('div', { class: 'ttc-watch-meta-row', hidden: '' }, [
             element('span', { class: 'ttc-watch-meta' }, ['尚未完成檢查']),
             element('button', { type: 'button', class: 'ttc-watch-refresh', 'aria-disabled': 'false' }, ['立即檢查']),
@@ -3571,16 +3769,16 @@
       .ttc-empty { padding: 16px 12px; color: var(--color-text-alt-2, #adadb8); }
       .ttc-history-status { margin: 0; padding: 8px 12px; color: var(--color-text-alt-2, #adadb8); font-size: 12px; }
       .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: rgba(255, 255, 255, 0.45); --ttc-scrollbar-track: transparent; scrollbar-color: var(--ttc-scrollbar-thumb) var(--ttc-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
-      .video-chat .vod-message.ttc-vod-target-line { background: rgba(245, 158, 11, 0.16); background: color-mix(in srgb, #f59e0b 16%, transparent); box-shadow: inset 3px 0 0 #f59e0b; border-radius: 4px; }
-      .video-chat .vod-message.ttc-vod-target-line:hover { background: rgba(245, 158, 11, 0.24); background: color-mix(in srgb, #f59e0b 24%, transparent); }
-      .video-chat .vod-message.ttc-vod-mention-line { background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.14)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 14%, transparent); box-shadow: inset 3px 0 0 var(--color-text-link, #9147ff); border-radius: 4px; }
-      .video-chat .vod-message.ttc-vod-mention-line:hover { background: var(--color-background-button-text-active, rgba(145, 71, 255, 0.22)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 22%, transparent); }
-      .video-chat .vod-message.ttc-vod-mention-line .mention-fragment { color: var(--color-text-link, #bf94ff); font-weight: 600; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line { background: rgba(245, 158, 11, 0.16); background: color-mix(in srgb, #f59e0b 16%, transparent); box-shadow: inset 3px 0 0 #f59e0b; border-radius: 4px; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line:hover { background: rgba(245, 158, 11, 0.24); background: color-mix(in srgb, #f59e0b 24%, transparent); }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.14)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 14%, transparent); box-shadow: inset 3px 0 0 var(--color-text-link, #9147ff); border-radius: 4px; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line:hover { background: var(--color-background-button-text-active, rgba(145, 71, 255, 0.22)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 22%, transparent); }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line .mention-fragment { color: var(--color-text-link, #bf94ff); font-weight: 600; }
       @media (prefers-contrast: more) {
         .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: #ffffff; --ttc-scrollbar-track: #000000; }
         .ttc-toggle:focus-visible, .ttc-panel button:focus-visible, .ttc-panel input:focus-visible, .ttc-replies-toggle:focus-visible { outline: 2px solid currentColor; }
-        .video-chat .vod-message.ttc-vod-target-line { outline: 2px solid currentColor; outline-offset: -2px; box-shadow: inset 4px 0 0 #f59e0b; }
-        .video-chat .vod-message.ttc-vod-mention-line { outline: 1px solid currentColor; outline-offset: -1px; box-shadow: inset 4px 0 0 currentColor; }
+        :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line { outline: 2px solid currentColor; outline-offset: -2px; box-shadow: inset 4px 0 0 #f59e0b; }
+        :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { outline: 1px solid currentColor; outline-offset: -1px; box-shadow: inset 4px 0 0 currentColor; }
       }
       .ttc-list { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; }
       .ttc-message { padding: 5px 10px; overflow-wrap: anywhere; line-height: 1.6; content-visibility: auto; contain-intrinsic-size: auto none auto 30px; }
@@ -3640,6 +3838,7 @@
       .ttc-watch-role { flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 1.4; letter-spacing: 0.02em; }
       .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
       .ttc-watch-role[data-role="vip"] { color: #e879f9; background: rgba(224, 5, 185, 0.18); }
+      .ttc-watch-role[data-role="live"] { color: #38bdf8; background: rgba(56, 189, 248, 0.18); }
       .ttc-watch-name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       @media (hover: hover) {
         .ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }

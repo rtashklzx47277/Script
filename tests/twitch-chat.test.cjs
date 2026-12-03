@@ -171,9 +171,19 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
   let nextTimer = 0
   const ResponseCtor = customResponse !== undefined ? customResponse : globalThis.Response
   const HeadersCtor = customHeaders !== undefined ? customHeaders : globalThis.Headers
+  class MessageEventMock {
+    constructor(type, init = {}) {
+      this.type = type
+      this._data = init.data
+      this.target = init.target || null
+      this.currentTarget = init.currentTarget || null
+    }
+    get data() { return this._data }
+  }
   const context = {
     document, location: { pathname: '/sample_channel', href: 'https://www.twitch.tv/sample_channel' }, console, URL,
     indexedDB: database,
+    MessageEvent: MessageEventMock,
     ...(fetch ? { fetch } : {}),
     ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
     ...(typeof ResponseCtor === 'function' ? { Response: ResponseCtor } : {}),
@@ -183,6 +193,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     Date: now ? class extends Date { static now() { return now() } } : Date,
     window: {
       addEventListener(name, fn) { listeners.set(name, fn) },
+      MessageEvent: MessageEventMock,
       ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
     },
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id },
@@ -210,8 +221,9 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     scheduleMessageRender, releaseMessageViews, handleMessageVisibility,
     archiveTree, restoreTree, archiveRecord, restoreRecord, flushHistory, pruneHistories, pruneArchive,
     fetchVodStartTime, ensureVodStartTime, syncHistoryTimes,
-    fixVodEmoteOffsets, installVodEmoteFetchFix,
+    fixVodEmoteOffsets, installVodEmoteFetchFix, installIrcMembershipHook,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
+    recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
@@ -243,7 +255,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     body.textContent = text
     return { line, body, authorContainer }
   }
-  return { api: context.api, message, Element, storage, timers, frames, observers, document, window: context.window, location: context.location, listeners,
+  return { api: context.api, message, Element, MessageEvent: context.MessageEvent, storage, timers, frames, observers, document, window: context.window, location: context.location, listeners,
     fetch: (...args) => context.fetch?.(...args),
     flushFrames() { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn() } }
 }
@@ -3898,9 +3910,17 @@ test('Twitch native VOD mention highlight: highlight leading and mid-message @me
   assert.equal(leadBroadcaster.classList.contains('ttc-vod-mention-line'), false)
   assert.equal(earlyToMysteryMod.classList.contains('ttc-vod-mention-line'), false)
 
-  // Live stream chat control: .chat-line__message (both target self and viewer mention) is never highlighted
+  // Live stream chat: .chat-line__message highlights active targets in gold, @mentions and replies to targets in purple,
+  // never highlights excluded users, updates on settings changes, and cleans up on unmount
   const liveEnv = boot({
-    saved: JSON.stringify({ broadcaster: true, moderators: true, vip: true, replies: true, users: ['star_user'], excludedUsers: [] }),
+    saved: JSON.stringify({
+      broadcaster: true,
+      moderators: true,
+      vip: true,
+      replies: true,
+      users: ['star_user'],
+      excludedUsers: ['muted_viewer'],
+    }),
   })
   liveEnv.location.pathname = '/vod_owner'
   const liveStream = liveEnv.document.body.appendChild(new liveEnv.Element('div'))
@@ -3912,33 +3932,70 @@ test('Twitch native VOD mention highlight: highlight leading and mid-message @me
   liveEnv.api.refresh()
   const liveState = liveEnv.api.mounted
   await liveState.history.restorePromise
-  const liveLine = liveScroller.appendChild(new liveEnv.Element('div'))
-  liveLine.className = 'chat-line__message'
-  const liveAuthor = liveLine.appendChild(new liveEnv.Element('span'))
-  liveAuthor.setAttribute('data-a-target', 'chat-message-username')
-  liveAuthor.setAttribute('data-a-user', 'viewer_live')
-  liveAuthor.textContent = 'viewer_live'
-  const liveBody = liveLine.appendChild(new liveEnv.Element('span'))
-  liveBody.setAttribute('data-a-target', 'chat-message-text')
-  const liveMention = liveBody.appendChild(new liveEnv.Element('span'))
-  liveMention.className = 'mention-fragment'
-  liveMention.setAttribute('data-a-target', 'chat-message-mention')
-  liveMention.textContent = '@star_user'
-  const liveTargetLine = liveScroller.appendChild(new liveEnv.Element('div'))
-  liveTargetLine.className = 'chat-line__message'
-  const liveTargetAuthor = liveTargetLine.appendChild(new liveEnv.Element('span'))
-  liveTargetAuthor.setAttribute('data-a-target', 'chat-message-username')
-  liveTargetAuthor.setAttribute('data-a-user', 'star_user')
-  liveTargetAuthor.textContent = 'star_user'
-  const liveTargetBody = liveTargetLine.appendChild(new liveEnv.Element('span'))
-  liveTargetBody.setAttribute('data-a-target', 'chat-message-text')
-  liveTargetBody.textContent = 'hello'
+
+  const makeLiveLine = (login, displayName, bodyText, { mentionText = '', replyUser = '' } = {}) => {
+    const line = liveScroller.appendChild(new liveEnv.Element('div'))
+    line.className = 'chat-line__message'
+    if (replyUser) {
+      line['__reactFiber$test'] = {
+        memoizedProps: {
+          message: {
+            sender: { login, displayName },
+            reply: { parentUserLogin: replyUser, parentDisplayName: replyUser, parentMessageBody: 'orig' },
+          },
+        },
+      }
+    }
+    const authorWrap = line.appendChild(new liveEnv.Element('div'))
+    authorWrap.className = 'chat-line__username-container'
+    const author = authorWrap.appendChild(new liveEnv.Element('span'))
+    author.setAttribute('data-a-target', 'chat-message-username')
+    author.setAttribute('data-a-user', login)
+    author.textContent = displayName
+    const body = line.appendChild(new liveEnv.Element('span'))
+    body.setAttribute('data-a-target', 'chat-line-message-body')
+    if (mentionText) {
+      const mention = body.appendChild(new liveEnv.Element('span'))
+      mention.className = 'mention-fragment'
+      mention.setAttribute('data-a-target', 'chat-message-mention')
+      mention.textContent = mentionText
+    }
+    if (bodyText) {
+      const textSpan = body.appendChild(new liveEnv.Element('span'))
+      textSpan.setAttribute('data-a-target', 'chat-message-text')
+      textSpan.textContent = bodyText
+    }
+    return line
+  }
+
+  const liveLine = makeLiveLine('viewer_live', 'viewer_live', ' hi', { mentionText: '@star_user' })
+  const liveTargetLine = makeLiveLine('star_user', 'star_user', 'hello')
+  const liveReplyLine = makeLiveLine('viewer_reply', 'viewer_reply', 'good point', { replyUser: 'star_user' })
+  const liveExcludedLine = makeLiveLine('muted_viewer', 'muted_viewer', ' muted', { mentionText: '@star_user' })
   liveEnv.api.captureTree(liveScroller, liveState.history)
-  assert.equal(liveLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(liveLine.classList.contains('ttc-vod-mention-line'), true)
   assert.equal(liveLine.classList.contains('ttc-vod-target-line'), false)
-  assert.equal(liveTargetLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(liveTargetLine.classList.contains('ttc-vod-target-line'), true)
   assert.equal(liveTargetLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(liveReplyLine.classList.contains('ttc-vod-mention-line'), true)
+  assert.equal(liveExcludedLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(liveExcludedLine.classList.contains('ttc-vod-mention-line'), false)
+
+  // Removing star_user from targets clears live highlights immediately
+  liveState.updateSettings({ ...liveState.history.settings, users: [] })
+  assert.equal(liveTargetLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(liveLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(liveReplyLine.classList.contains('ttc-vod-mention-line'), false)
+
+  // Re-adding star_user restores highlights, then unmount cleans them up
+  liveState.updateSettings({ ...liveState.history.settings, users: ['star_user'] })
+  assert.equal(liveTargetLine.classList.contains('ttc-vod-target-line'), true)
+  assert.equal(liveLine.classList.contains('ttc-vod-mention-line'), true)
+  assert.equal(liveReplyLine.classList.contains('ttc-vod-mention-line'), true)
   liveEnv.api.unmount()
+  assert.equal(liveTargetLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(liveLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(liveReplyLine.classList.contains('ttc-vod-mention-line'), false)
 })
 
 test('Twitch message search: exclude reply quotes and @mentions while matching speaker messages and replies', () => {
@@ -4653,5 +4710,197 @@ test('Twitch community watch: polls every 60s, pauses while hidden, skips VOD, a
   assert.equal(env.api.mounted.watchBar.hidden, true)
   assert.equal(chimeCount, 0)
   assert.equal(chattersCalls, 2)
+  env.api.unmount()
+})
+
+test('Twitch community watch: live chat speech triggers online detection with 5-minute TTL bridging GQL chatters lag', async () => {
+  let nowTime = 1_700_000_000_000
+  let chimeCount = 0
+  class CountAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { chimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+  }
+  const env = boot({
+    now: () => nowTime,
+    AudioContext: CountAudioContext,
+    saved: JSON.stringify({ watchUsers: ['alice', 'vip_bob'] }),
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return { data: { channel: { chatters: { moderators: [], vips: [] } } } } },
+    }),
+  })
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  // Pre-existing tree message before observer mutations should NOT falsely trigger live speech detection
+  const initialMsg = env.message('alice', 'old line', '', 'old-1')
+  scroller.appendChild(initialMsg.line)
+  env.api.refresh()
+  const state = env.api.mounted
+  await env.api.getCommunityWatchState('sample_channel').inflight
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(chimeCount, 0)
+
+  // Live mutation from watched ordinary viewer alice immediately turns funnel green with "在線" badge & plays chime once
+  const liveMsg = env.message('alice', 'hello live', '', 'live-1')
+  scroller.appendChild(liveMsg.line)
+  env.api.captureMutations([{ addedNodes: [liveMsg.line], target: scroller }], state.history)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1)
+  assert.equal(state.watchBar.hidden, false)
+  const aliceChip = state.watchBar.children[0]
+  assert.equal(aliceChip.querySelector('.ttc-watch-role').getAttribute('data-role'), 'live')
+  assert.equal(aliceChip.querySelector('.ttc-watch-role').textContent, '在線')
+  assert.equal(aliceChip.querySelector('.ttc-watch-name').textContent, 'alice')
+
+  // Live mutation from watched VIP preserves VIP badge and only chimes once for the new VIP
+  const vipMsg = env.message('vip_bob', 'vip hi', 'localized-vip', 'live-2')
+  scroller.appendChild(vipMsg.line)
+  env.api.captureMutations([{ addedNodes: [vipMsg.line], target: scroller }], state.history)
+  assert.equal(chimeCount, 2)
+  assert.deepEqual([...state.watchBar.children].map(c => c.querySelector('.ttc-watch-role').textContent), ['在線', 'VIP'])
+
+  // Empty GQL poll 4 minutes later preserves chatSeen users (within 5m TTL) without re-chiming
+  nowTime += 4 * 60 * 1000
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(state.watchBar.children.length, 2)
+  assert.equal(chimeCount, 2)
+
+  // After 5m TTL expires (> 5 * 60 * 1000 since last speech), empty GQL poll clears online status
+  nowTime += 2 * 60 * 1000
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(state.watchBar.hidden, true)
+  env.api.unmount()
+})
+
+test('Twitch community watch: IRC membership hook requests CAP once, strips other JOIN/PART lines, and directly triggers online UI', async () => {
+  let chimeCount = 0
+  let gqlMods = []
+  class CountAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { chimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+  }
+  const env = boot({
+    AudioContext: CountAudioContext,
+    saved: JSON.stringify({ watchUsers: ['alice', 'bob'] }),
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return { data: { channel: { chatters: { moderators: gqlMods, vips: [] } } } } },
+    }),
+  })
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await env.api.getCommunityWatchState('sample_channel').inflight
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+
+  const sentFrames = []
+  const ircSocket = {
+    url: 'wss://irc-ws.chat.twitch.tv/',
+    readyState: 1,
+    send(payload) { sentFrames.push(payload) },
+    addEventListener() {},
+  }
+
+  // Own login welcome + own JOIN + justinfan JOIN + watched user JOIN + unrelated user JOIN
+  const batch1 = [
+    ':tmi.twitch.tv 001 viewer_me :Welcome, GLHF!',
+    ':viewer_me!viewer_me@viewer_me.tmi.twitch.tv JOIN #sample_channel',
+    ':justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN #sample_channel',
+    ':stranger!stranger@stranger.tmi.twitch.tv JOIN #sample_channel',
+    ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel',
+    ':alice!alice@alice.tmi.twitch.tv PRIVMSG #sample_channel :hi',
+  ].join('\r\n') + '\r\n'
+  const ev1 = new env.MessageEvent('message', { data: batch1, target: ircSocket })
+  const filtered1 = ev1.data
+
+  assert.deepEqual(sentFrames, ['CAP REQ :twitch.tv/membership'], 'must request membership capability once')
+  assert.equal(ev1.data, filtered1, 'repeated reads of event.data return cached filtered payload')
+  assert.equal(filtered1.includes('viewer_me.tmi.twitch.tv JOIN'), true)
+  assert.equal(filtered1.includes('justinfan12345.tmi.twitch.tv JOIN'), true)
+  assert.equal(filtered1.includes('stranger!stranger'), false, 'other users JOIN stripped so native UI shows nothing')
+  assert.equal(filtered1.includes('alice!alice@alice.tmi.twitch.tv JOIN'), false, 'watched user JOIN also stripped from native chat')
+  assert.equal(filtered1.includes('PRIVMSG #sample_channel :hi'), true, 'PRIVMSG preserved intact')
+
+  // Direct trigger for alice: funnel green + "在線" chip + tooltip + 1 chime
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1)
+  assert.equal(state.watchBar.hidden, false)
+  assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').textContent, '在線')
+  assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').getAttribute('data-role'), 'live')
+  assert.equal(state.button.getAttribute('aria-label').includes('在線 alice'), true)
+
+  // Non-IRC WebSocket must not be touched
+  const otherSocket = { url: 'wss://pubsub-edge.twitch.tv/v1', readyState: 1, send() { throw new Error('must not send') } }
+  const evOther = new env.MessageEvent('message', {
+    data: ':stranger!stranger@stranger.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: otherSocket,
+  })
+  assert.equal(evOther.data.includes('JOIN'), true)
+
+  // Subsequent GQL chatters confirming alice is MOD upgrades "在線" -> "MOD" without playing a second chime
+  gqlMods = [{ login: 'alice' }]
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').textContent, 'MOD')
+  assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').getAttribute('data-role'), 'mod')
+  assert.equal(chimeCount, 1)
+
+  // Clear GQL mods and verify bob JOIN -> online, then PART -> immediately offline
+  gqlMods = []
+  await env.api.pollCommunityWatch(state)
+  const evJoinBob = new env.MessageEvent('message', {
+    data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evJoinBob.data, '')
+  assert.deepEqual(sentFrames.length, 1, 'CAP REQ is only sent once per socket')
+  assert.equal(state.watchBar.children.length, 2)
+  assert.equal(chimeCount, 2)
+
+  const evPartBoth = new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n:bob!bob@bob.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evPartBoth.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(state.watchBar.hidden, true)
   env.api.unmount()
 })
