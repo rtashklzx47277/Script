@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.9
+// @version     0.14.10
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -4320,7 +4320,7 @@
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
       .ttc-header-merged { border-bottom-color: transparent !important; box-shadow: none !important; }
-      .ttc-watch-banner { display: flex; align-items: center; justify-content: center; flex-shrink: 0; box-sizing: border-box; width: 100%; min-inline-size: 0; padding: 0 10px 6px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.1)); color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); font-size: 11px; line-height: 1.3; }
+      .ttc-watch-banner { display: flex; align-items: center; justify-content: center; flex-shrink: 0; box-sizing: border-box; width: 100%; min-inline-size: 0; padding: 4px 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.1)); color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); font-size: 11px; line-height: 1.3; }
       .ttc-watch-banner-list { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; max-width: 100%; min-inline-size: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
       .ttc-watch-banner-list::-webkit-scrollbar { display: none; }
       .ttc-watch-banner-item { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 2px 7px; border: 1px solid transparent; border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); font-size: 11px; line-height: 1.3; white-space: nowrap; cursor: default; }
