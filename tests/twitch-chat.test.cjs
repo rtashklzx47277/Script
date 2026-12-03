@@ -4997,15 +4997,23 @@ test('Twitch community watch alerts: green funnel, pulse, non-clickable top bann
   pulseTimer[1].fn()
   assert.equal(state.button.getAttribute('data-watch-pulse'), null)
 
-  // Top banner visible with non-clickable pill for alice (no tooltip/click-to-search)
+  // Top banner visible with single-row color-dot pill for alice (no text label, no tooltip, no click-to-search)
   assert.ok(state.watchBanner)
   assert.equal(state.watchBanner.hidden, false)
+  assert.equal(state.watchBanner.querySelector('.ttc-watch-banner-label'), null)
   assert.equal(state.watchBannerList.children.length, 1)
   const aliceBannerPill = state.watchBannerList.children[0]
   assert.equal(aliceBannerPill.tagName.toLowerCase(), 'span')
+  assert.equal(aliceBannerPill.className, 'ttc-watch-banner-item')
+  assert.equal(aliceBannerPill.getAttribute('data-role'), 'live')
+  assert.equal(aliceBannerPill.getAttribute('aria-label'), '在線 alice')
   assert.equal(aliceBannerPill.listeners.has('click'), false)
   assert.equal(aliceBannerPill.getAttribute('title'), null)
-  assert.match(aliceBannerPill.textContent, /在線.*alice/)
+  assert.equal(aliceBannerPill.querySelector('.ttc-watch-role-dot')?.getAttribute('data-role'), 'live')
+  assert.equal(aliceBannerPill.textContent, 'alice')
+  const styleNode = env.document.head.children.find(child => child.tagName === 'style')
+  assert.match(styleNode.textContent, /\.ttc-watch-banner-list\s*\{[^}]*flex-wrap:\s*nowrap/)
+  assert.match(styleNode.textContent, /\.ttc-watch-role-dot\[data-role="mod"\]/)
 
   // Floating toast popup is completely removed
   assert.equal(state.watchToast, undefined)

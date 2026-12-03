@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.6
+// @version     0.14.7
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -3211,12 +3211,18 @@
       hidden: '',
     }, [
       element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
-      element('span', { class: 'ttc-watch-banner-label' }, ['監控在線']),
       element('div', { class: 'ttc-watch-banner-list' }),
       closeBtn,
     ])
+    const list = $('.ttc-watch-banner-list', banner)
+    list?.addEventListener('wheel', event => {
+      if (list.scrollWidth > list.clientWidth && event.deltaY) {
+        list.scrollLeft += event.deltaY
+        event.preventDefault()
+      }
+    }, { passive: false })
     state.watchBanner = banner
-    state.watchBannerList = $('.ttc-watch-banner-list', banner)
+    state.watchBannerList = list
     state.host.appendChild(banner)
     return banner
   }
@@ -3241,10 +3247,14 @@
     if (!banner || !state.watchBannerList) return
     state.watchBannerList.replaceChildren()
     for (const item of online) {
+      const roleKey = item.role.toLowerCase()
+      const roleLabel = formatWatchRoleLabel(item.role)
       const chip = element('span', {
-        class: 'ttc-watch-chip ttc-watch-banner-chip',
+        class: 'ttc-watch-banner-item',
+        'data-role': roleKey,
+        'aria-label': `${roleLabel} ${item.login}`,
       }, [
-        element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [formatWatchRoleLabel(item.role)]),
+        element('span', { class: 'ttc-watch-role-dot', 'data-role': roleKey, 'aria-hidden': 'true' }),
         element('span', { class: 'ttc-watch-name' }, [item.login]),
       ])
       state.watchBannerList.appendChild(chip)
@@ -4299,12 +4309,16 @@
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
-      .ttc-watch-banner { position: absolute; top: 6px; inset-inline: 8px; z-index: 20; display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 4px 8px; border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 8px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); font-size: 11px; line-height: 1.3; pointer-events: auto; }
-      .ttc-watch-banner-label { flex-shrink: 0; font-weight: 700; color: #4ade80; }
-      .ttc-watch-banner-list { display: flex; align-items: center; gap: 4px; flex: 1; min-inline-size: 0; flex-wrap: wrap; }
-      .ttc-watch-banner-close { flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 20px; text-align: center; cursor: pointer; }
+      .ttc-watch-banner { position: absolute; top: 6px; inset-inline: 8px; z-index: 20; display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 3px 6px 3px 8px; border: 1px solid rgba(34, 197, 94, 0.42); border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42); font-size: 11px; line-height: 1.3; pointer-events: auto; }
+      .ttc-watch-banner-list { display: flex; align-items: center; gap: 4px; flex: 1; min-inline-size: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+      .ttc-watch-banner-list::-webkit-scrollbar { display: none; }
+      .ttc-watch-banner-close { flex-shrink: 0; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 18px; text-align: center; cursor: pointer; }
+      .ttc-watch-banner-item { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 1px 6px; border: 1px solid transparent; border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 11px; line-height: 1.3; white-space: nowrap; cursor: default; }
+      .ttc-watch-role-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #38bdf8; }
+      .ttc-watch-role-dot[data-role="mod"] { background: #22c55e; }
+      .ttc-watch-role-dot[data-role="vip"] { background: #e879f9; }
+      .ttc-watch-role-dot[data-role="live"] { background: #38bdf8; }
       .ttc-watch-chip { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; min-block-size: 24px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.14); font: inherit; font-size: 11px; line-height: 1.3; cursor: pointer; }
-      .ttc-watch-banner-chip { cursor: default; }
       .ttc-watch-chip[aria-pressed="true"] { border-color: #9147ff; background: rgba(145, 71, 255, 0.24); }
       .ttc-watch-role { flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 1.4; letter-spacing: 0.02em; }
       .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
@@ -4321,14 +4335,14 @@
       }
       @media (prefers-contrast: more) {
         .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner { border-color: currentColor; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-banner-item { border-color: currentColor; }
         .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
-        .ttc-watch-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
+        .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
       .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
       .ttc-vod-time-modes button { padding: 2px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; }
