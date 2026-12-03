@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 const path = require('node:path')
 
-function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver = false, database, now, scheduler, performance, fetch, readyState, withBody = true, Response: customResponse, Headers: customHeaders, AudioContext: customAudioContext } = {}) {
+function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver = false, database, now, scheduler, performance, fetch, readyState, withBody = true, Response: customResponse, Headers: customHeaders, AudioContext: customAudioContext, Notification: customNotification, title } = {}) {
   class Element {
     constructor(tag = 'div') {
       this.tagName = tag
@@ -157,6 +157,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
   document.head = new Element('head')
   document.body = withBody ? new Element('body') : null
   document.hidden = false
+  document.title = title !== undefined ? title : 'sample_channel - Twitch'
   if (readyState !== undefined) document.readyState = readyState
   document.appendChild(document.head)
   if (document.body) document.appendChild(document.body)
@@ -186,6 +187,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     MessageEvent: MessageEventMock,
     ...(fetch ? { fetch } : {}),
     ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
+    ...(customNotification !== undefined ? { Notification: customNotification } : {}),
     ...(typeof ResponseCtor === 'function' ? { Response: ResponseCtor } : {}),
     ...(typeof HeadersCtor === 'function' ? { Headers: HeadersCtor } : {}),
     ...(scheduler ? { scheduler } : {}),
@@ -193,8 +195,10 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     Date: now ? class extends Date { static now() { return now() } } : Date,
     window: {
       addEventListener(name, fn) { listeners.set(name, fn) },
+      focus() {},
       MessageEvent: MessageEventMock,
       ...(typeof customAudioContext === 'function' ? { AudioContext: customAudioContext } : {}),
+      ...(customNotification !== undefined ? { Notification: customNotification } : {}),
     },
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id },
     clearTimeout(id) { timers.delete(id) }, setInterval() {},
@@ -224,6 +228,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     fixVodEmoteOffsets, installVodEmoteFetchFix, installIrcMembershipHook,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
     recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
+    dismissWatchToast, syncWatchDocumentTitle, triggerWatchButtonPulse,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
@@ -4437,8 +4442,8 @@ test('Twitch community watch: queries MOD/VIP only, turns funnel green, updates 
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
   assert.match(state.button.getAttribute('aria-label'), /MOD mod_and_vip、VIP vip_user/)
 
-  // First-time online detection played 1 chime (2 notes)
-  assert.equal(oscStarts.length, 2)
+  // First-time online detection played 1 chime (3 notes)
+  assert.equal(oscStarts.length, 3)
 
   // Hovering funnel shows online MOD/VIP list in tooltip
   state.button.listeners.get('mouseenter')()
@@ -4478,12 +4483,12 @@ test('Twitch community watch: queries MOD/VIP only, turns funnel green, updates 
   })
   await env.api.getCommunityWatchState('sample_channel').inflight
   assert.equal(refreshBtn.getAttribute('aria-disabled'), 'false')
-  assert.equal(oscStarts.length, 2, 'must not re-chime for already-notified online users')
+  assert.equal(oscStarts.length, 3, 'must not re-chime for already-notified online users')
 
-  // Third poll where offline_mod newly comes online -> plays 1 new chime (total 4 notes)
+  // Third poll where offline_mod newly comes online -> plays 1 new chime (total 6 notes)
   pollPhase = 3
   await env.api.pollCommunityWatch(state)
-  assert.equal(oscStarts.length, 4, 'must chime once when a new watched user comes online')
+  assert.equal(oscStarts.length, 6, 'must chime once when a new watched user comes online')
 
   // Clicking a chip toggles message search for that login
   env.api.setEnabled(state, true)
@@ -4903,4 +4908,189 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
   env.api.unmount()
+})
+
+test('Twitch community watch alerts: badge count, pulse, top banner, accessible toast, tab title, sound mute/test, and desktop notifications', async () => {
+  let chimeCount = 0
+  let focusCalls = 0
+  const desktopNotes = []
+  let permissionState = 'default'
+  let permissionRequests = 0
+  class CountAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { chimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+  }
+  class FakeNotification {
+    constructor(title, options = {}) {
+      this.title = title
+      this.options = options
+      this.closed = false
+      desktopNotes.push(this)
+    }
+    close() { this.closed = true }
+    static get permission() { return permissionState }
+    static async requestPermission() {
+      permissionRequests++
+      permissionState = 'granted'
+      return permissionState
+    }
+  }
+  let gqlMods = []
+  const env = boot({
+    AudioContext: CountAudioContext,
+    Notification: FakeNotification,
+    title: 'sample_channel - Twitch',
+    saved: JSON.stringify({ watchUsers: ['alice', 'bob'], watchSound: true, watchDesktopNotify: false }),
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return { data: { channel: { chatters: { moderators: gqlMods, vips: [] } } } } },
+    }),
+  })
+  env.window.focus = () => { focusCalls++ }
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await env.api.getCommunityWatchState('sample_channel').inflight
+  assert.equal(state.buttonBadge.hidden, true)
+  assert.equal(env.document.title, 'sample_channel - Twitch')
+  assert.equal(state.watchBanner, undefined)
+
+  // 1. Alice joins via IRC -> count badge "1", pulse active, banner visible, toast shown, tab title prefixed
+  const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
+  const joinAlice = new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  })
+  void joinAlice.data
+
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(state.button.getAttribute('data-watch-count'), '1')
+  assert.equal(state.button.getAttribute('data-watch-pulse'), 'true')
+  assert.equal(state.buttonBadge.hidden, false)
+  assert.equal(state.buttonBadge.textContent, '1')
+  assert.equal(env.document.title, '🟢(1) sample_channel - Twitch')
+  assert.equal(chimeCount, 1)
+  assert.equal(desktopNotes.length, 0)
+
+  // Pulse auto-clears after 3200ms
+  const pulseTimer = [...env.timers.entries()].find(([, t]) => t.delay === 3200)
+  assert.ok(pulseTimer, 'pulse timer must clear data-watch-pulse after 3.2s')
+  env.timers.delete(pulseTimer[0])
+  pulseTimer[1].fn()
+  assert.equal(state.button.getAttribute('data-watch-pulse'), null)
+
+  // Top banner visible with clickable chip for alice
+  assert.ok(state.watchBanner)
+  assert.equal(state.watchBanner.hidden, false)
+  assert.equal(state.watchBannerList.children.length, 1)
+  assert.match(state.watchBannerList.children[0].textContent, /在線.*alice/)
+
+  // Toast accessible markup + source label + hover/focus pause
+  const toast = state.watchToast
+  assert.ok(toast)
+  assert.equal(toast.getAttribute('popover'), 'manual')
+  assert.match(toast.textContent, /監控上線：在線 alice（IRC 進房）/)
+  let toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
+  assert.ok(toastTimer, 'toast must schedule 7s auto-dismiss')
+
+  // Hovering toast pauses auto-dismiss; leaving resumes
+  toast.listeners.get('mouseenter')()
+  assert.equal(env.timers.has(toastTimer[0]), false)
+  toast.listeners.get('mouseleave')()
+  toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
+  assert.ok(toastTimer, 'mouseleave must reschedule toast dismiss')
+  toast.listeners.get('focusin')()
+  assert.equal(env.timers.has(toastTimer[0]), false)
+  toast.listeners.get('focusout')({})
+  toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
+  assert.ok(toastTimer, 'focusout must reschedule toast dismiss')
+  env.timers.delete(toastTimer[0])
+  toastTimer[1].fn()
+  assert.equal(state.watchToast, null)
+
+  // Dismissing top banner hides it until a new user comes online
+  state.watchBanner.querySelector('.ttc-watch-banner-close').listeners.get('click')()
+  assert.equal(state.watchBanner.hidden, true)
+
+  // Opening & closing watch sound mute + test chime + desktop notification controls
+  state.setTargetMode('watch')
+  state.setTargetsOpen(true)
+  const soundToggle = state.panel.querySelector('[name="watch-sound"]')
+  const soundTestBtn = state.panel.querySelector('.ttc-watch-sound-test')
+  const desktopToggle = state.panel.querySelector('[name="watch-desktop-notify"]')
+  assert.equal(soundToggle.checked, true)
+  assert.equal(desktopToggle.checked, false)
+
+  // Mute auto sound, then click test chime -> test chime still plays
+  soundToggle.checked = false
+  soundToggle.listeners.get('change')()
+  assert.equal(state.history.settings.watchSound, false)
+  soundTestBtn.listeners.get('click')()
+  assert.equal(chimeCount, 2, 'manual sound test plays even when auto sound is muted')
+
+  // Enable desktop notifications -> requests permission & saves setting
+  desktopToggle.checked = true
+  desktopToggle.listeners.get('change')()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(permissionRequests, 1)
+  assert.equal(state.history.settings.watchDesktopNotify, true)
+
+  // Bob joins via IRC while sound muted & desktop notify enabled:
+  // banner un-dismisses, count badge -> "2", title -> "🟢(2) ...", no auto chime, desktop notification fires!
+  const joinBob = new env.MessageEvent('message', {
+    data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  })
+  void joinBob.data
+  assert.equal(chimeCount, 2, 'muted watchSound suppresses automatic chime')
+  assert.equal(state.buttonBadge.textContent, '2')
+  assert.equal(env.document.title, '🟢(2) sample_channel - Twitch')
+  assert.equal(state.watchBanner.hidden, false, 'new online user brings banner back')
+  assert.equal(desktopNotes.length, 1)
+  assert.match(desktopNotes[0].title, /sample_channel/)
+  assert.match(desktopNotes[0].options.body, /在線 bob（IRC 進房）/)
+  desktopNotes[0].onclick()
+  assert.equal(focusCalls, 1)
+  assert.equal(desktopNotes[0].closed, true)
+
+  // Clicking toast "查看" action opens filter panel and hides top banner
+  state.watchToast.querySelector('.ttc-watch-toast-action').listeners.get('click')()
+  assert.equal(state.history.enabled, true)
+  assert.equal(state.watchBanner.hidden, true, 'banner hides while filter panel is open')
+  assert.equal(state.history.search, 'bob')
+
+  // Switching back to native chat restores top banner; clicking banner chip opens filter for alice
+  env.api.setEnabled(state, false)
+  assert.equal(state.watchBanner.hidden, false)
+  state.watchBannerList.children[0].listeners.get('click')()
+  assert.equal(state.history.enabled, true)
+  assert.equal(state.history.search, 'alice')
+
+  // Explicit close button on toast dismisses it cleanly
+  env.api.dismissWatchToast(state)
+
+  // Unmount restores original tab title and cleans up banner/toast/timers
+  env.api.unmount()
+  assert.equal(env.document.title, 'sample_channel - Twitch')
 })
