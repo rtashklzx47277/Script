@@ -228,7 +228,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     fixVodEmoteOffsets, installVodEmoteFetchFix, installIrcMembershipHook,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
     recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
-    dismissWatchToast, syncWatchDocumentTitle, triggerWatchButtonPulse,
+    syncWatchDocumentTitle, triggerWatchButtonPulse,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
@@ -4910,7 +4910,7 @@ test('Twitch community watch: IRC membership hook requests CAP once, strips othe
   env.api.unmount()
 })
 
-test('Twitch community watch alerts: badge count, pulse, top banner, accessible toast, tab title, sound mute/test, and desktop notifications', async () => {
+test('Twitch community watch alerts: green funnel, pulse, non-clickable top banner, tab title, sound mute/test, and desktop notifications', async () => {
   let chimeCount = 0
   let focusCalls = 0
   const desktopNotes = []
@@ -4974,7 +4974,7 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   assert.equal(env.document.title, 'sample_channel - Twitch')
   assert.equal(state.watchBanner, undefined)
 
-  // 1. Alice joins via IRC -> green funnel active, pulse active, banner visible, toast shown, tab title prefixed
+  // 1. Alice joins via IRC -> green funnel active, pulse active, banner visible, no toast, tab title prefixed
   const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
   const joinAlice = new env.MessageEvent('message', {
     data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
@@ -4997,34 +4997,20 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   pulseTimer[1].fn()
   assert.equal(state.button.getAttribute('data-watch-pulse'), null)
 
-  // Top banner visible with clickable chip for alice
+  // Top banner visible with non-clickable pill for alice (no tooltip/click-to-search)
   assert.ok(state.watchBanner)
   assert.equal(state.watchBanner.hidden, false)
   assert.equal(state.watchBannerList.children.length, 1)
-  assert.match(state.watchBannerList.children[0].textContent, /在線.*alice/)
+  const aliceBannerPill = state.watchBannerList.children[0]
+  assert.equal(aliceBannerPill.tagName.toLowerCase(), 'span')
+  assert.equal(aliceBannerPill.listeners.has('click'), false)
+  assert.equal(aliceBannerPill.getAttribute('title'), null)
+  assert.match(aliceBannerPill.textContent, /在線.*alice/)
 
-  // Toast accessible markup + source label + hover/focus pause
-  const toast = state.watchToast
-  assert.ok(toast)
-  assert.equal(toast.getAttribute('popover'), 'manual')
-  assert.match(toast.textContent, /監控上線：在線 alice（IRC 進房）/)
-  let toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
-  assert.ok(toastTimer, 'toast must schedule 7s auto-dismiss')
-
-  // Hovering toast pauses auto-dismiss; leaving resumes
-  toast.listeners.get('mouseenter')()
-  assert.equal(env.timers.has(toastTimer[0]), false)
-  toast.listeners.get('mouseleave')()
-  toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
-  assert.ok(toastTimer, 'mouseleave must reschedule toast dismiss')
-  toast.listeners.get('focusin')()
-  assert.equal(env.timers.has(toastTimer[0]), false)
-  toast.listeners.get('focusout')({})
-  toastTimer = [...env.timers.entries()].find(([, t]) => t.delay === 7000)
-  assert.ok(toastTimer, 'focusout must reschedule toast dismiss')
-  env.timers.delete(toastTimer[0])
-  toastTimer[1].fn()
-  assert.equal(state.watchToast, null)
+  // Floating toast popup is completely removed
+  assert.equal(state.watchToast, undefined)
+  assert.equal(env.document.querySelector('.ttc-watch-toast-region'), null)
+  assert.equal([...env.timers.values()].some(t => t.delay === 7000), false)
 
   // Dismissing top banner hides it until a new user comes online
   state.watchBanner.querySelector('.ttc-watch-banner-close').listeners.get('click')()
@@ -5074,23 +5060,17 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   assert.equal(focusCalls, 1)
   assert.equal(desktopNotes[0].closed, true)
 
-  // Clicking toast "查看" action opens filter panel and hides top banner
-  state.watchToast.querySelector('.ttc-watch-toast-action').listeners.get('click')()
+  // Opening filter panel hides top banner; closing filter panel restores top banner without changing search
+  env.api.setEnabled(state, true)
   assert.equal(state.history.enabled, true)
   assert.equal(state.watchBanner.hidden, true, 'banner hides while filter panel is open')
-  assert.equal(state.history.search, 'bob')
+  assert.equal(state.history.search, '')
 
-  // Switching back to native chat restores top banner; clicking banner chip opens filter for alice
   env.api.setEnabled(state, false)
   assert.equal(state.watchBanner.hidden, false)
-  state.watchBannerList.children[0].listeners.get('click')()
-  assert.equal(state.history.enabled, true)
-  assert.equal(state.history.search, 'alice')
+  assert.equal(state.watchToast, undefined)
 
-  // Explicit close button on toast dismisses it cleanly
-  env.api.dismissWatchToast(state)
-
-  // Unmount restores original tab title and cleans up banner/toast/timers
+  // Unmount restores original tab title and cleans up banner/timers
   env.api.unmount()
   assert.equal(env.document.title, 'sample_channel - Twitch')
 })

@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.5
+// @version     0.14.6
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -31,7 +31,6 @@
   const COMMUNITY_POLL_INTERVAL_MS = 60000
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
-  const WATCH_TOAST_DURATION_MS = 7000
   const WATCH_PULSE_DURATION_MS = 3200
   const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
@@ -1951,7 +1950,7 @@
   }
 
   const collectMessageLines = (node, lines, stopAt = null) => {
-    if (node.nodeType !== 1 || node.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-watch-toast-region')) return
+    if (node.nodeType !== 1 || node.closest?.('.ttc-panel, .ttc-watch-banner')) return
     const line = rootMessageLine(node, stopAt)
     if (line) lines.add(line)
     else for (const child of $$(MESSAGE_SELECTOR, node)) {
@@ -1979,7 +1978,7 @@
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes || []) collectMessageLines(node, lines, stopAt)
       const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-      if (target?.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-watch-toast-region')) continue
+      if (target?.closest?.('.ttc-panel, .ttc-watch-banner')) continue
       const line = rootMessageLine(target, stopAt)
       if (line) lines.add(line)
     }
@@ -2950,7 +2949,6 @@
   }
 
   let triggerWatchButtonPulse = () => {}
-  let showWatchToast = () => {}
   let sendWatchDesktopNotification = () => {}
 
   const notifyNewOnlineUsers = (watchState, state = mounted) => {
@@ -2963,7 +2961,6 @@
     if (activeState) {
       activeState.watchBannerDismissed = false
       triggerWatchButtonPulse(activeState)
-      showWatchToast(activeState, newlyOnline)
     }
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
     if (activeSettings?.watchDesktopNotify === true) {
@@ -3194,19 +3191,6 @@
     }
   }
 
-  const openFilterForWatchUser = (state, login = '') => {
-    if (!state?.history) return
-    if (login) {
-      state.history.search = login
-      if (state.messageSearch) state.messageSearch.value = login
-      state.readerScrollIntent = false
-      state.history.follow = true
-    }
-    if (!state.history.enabled) setEnabled(state, true)
-    else if (login) renderMessages(state, true)
-    renderCommunityWatchBadge(state)
-  }
-
   const ensureWatchBanner = state => {
     if (!state?.host) return null
     if (state.watchBanner) return state.watchBanner
@@ -3257,153 +3241,15 @@
     if (!banner || !state.watchBannerList) return
     state.watchBannerList.replaceChildren()
     for (const item of online) {
-      const chip = element('button', {
-        type: 'button',
-        class: 'ttc-watch-chip',
-        title: `開啟篩選並搜尋 ${item.login}（${formatWatchSourceLabel(item.source) || formatWatchRoleLabel(item.role)}）`,
+      const chip = element('span', {
+        class: 'ttc-watch-chip ttc-watch-banner-chip',
       }, [
         element('span', { class: 'ttc-watch-role', 'data-role': item.role.toLowerCase() }, [formatWatchRoleLabel(item.role)]),
         element('span', { class: 'ttc-watch-name' }, [item.login]),
       ])
-      chip.addEventListener('click', () => openFilterForWatchUser(state, item.login))
       state.watchBannerList.appendChild(chip)
     }
     banner.hidden = false
-  }
-
-  const ensureWatchToastRegion = state => {
-    if (state.watchToastRegion?.isConnected) return state.watchToastRegion
-    const live = element('div', { class: 'ttc-visually-hidden ttc-watch-live', 'aria-live': 'polite' })
-    const region = element('div', {
-      class: 'ttc-watch-toast-region',
-      role: 'region',
-      'aria-label': '社群監控通知',
-    }, [live])
-    ;(document.body || document.documentElement)?.appendChild(region)
-    state.watchToastRegion = region
-    state.watchLiveRegion = live
-    return region
-  }
-
-  const positionWatchToast = (state, toast = state?.watchToast) => {
-    if (!toast) return
-    const rect = state.host?.getBoundingClientRect?.() || state.header?.getBoundingClientRect?.()
-    if (rect && rect.width > 0) {
-      const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
-        ? window.innerWidth : (document.documentElement?.clientWidth || 0)
-      const viewportHeight = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
-        ? window.innerHeight : (document.documentElement?.clientHeight || 0)
-      const right = viewportWidth > 0 ? Math.max(8, Math.round(viewportWidth - rect.right + 8)) : 12
-      const top = Math.max(8, Math.round(rect.top + 8))
-      toast.style.top = viewportHeight > 0 ? `${Math.min(top, Math.max(8, viewportHeight - 64))}px` : `${top}px`
-      toast.style.right = `${right}px`
-      toast.style.maxWidth = `${Math.max(200, Math.floor(rect.width - 16))}px`
-    } else {
-      toast.style.top = '56px'
-      toast.style.right = '16px'
-      toast.style.maxWidth = ''
-    }
-  }
-
-  const clearWatchToastTimer = state => {
-    if (!state?.watchToastTimer) return
-    clearTimeout(state.watchToastTimer)
-    state.watchToastTimer = 0
-  }
-
-  const dismissWatchToast = (state, { restoreFocus = false } = {}) => {
-    if (!state) return
-    clearWatchToastTimer(state)
-    const toast = state.watchToast
-    if (!toast) return
-    const focusedInside = Boolean(typeof document !== 'undefined' && document.activeElement && toast.contains?.(document.activeElement))
-    state.watchToast = null
-    try { toast.hidePopover?.() } catch (_) {}
-    toast.remove()
-    if (restoreFocus && focusedInside) {
-      const target = state.watchToastPrevFocus && state.watchToastPrevFocus.isConnected
-        ? state.watchToastPrevFocus
-        : state.button
-      try { target?.focus?.() } catch (_) {}
-    }
-    state.watchToastPrevFocus = null
-  }
-
-  const scheduleWatchToastDismiss = state => {
-    clearWatchToastTimer(state)
-    if (!state?.watchToast || state.watchToastPaused) return
-    state.watchToastTimer = setTimeout(() => {
-      state.watchToastTimer = 0
-      dismissWatchToast(state)
-    }, WATCH_TOAST_DURATION_MS)
-  }
-
-  showWatchToast = (state, newlyOnline) => {
-    if (!state?.history || state.history.channel.startsWith('vod:') || !newlyOnline?.length) return
-    dismissWatchToast(state)
-    const region = ensureWatchToastRegion(state)
-    if (!region) return
-    const itemsText = newlyOnline.slice(0, 3).map(formatWatchNoticeItem).join('、')
-    const suffix = newlyOnline.length > 3 ? ` 等 ${newlyOnline.length} 人` : ''
-    const visibleText = `監控上線：${itemsText}${suffix}`
-    const viewBtn = element('button', {
-      type: 'button',
-      class: 'ttc-watch-toast-action',
-    }, ['查看'])
-    viewBtn.addEventListener('click', () => {
-      const targetLogin = newlyOnline.length === 1 ? newlyOnline[0].login : ''
-      dismissWatchToast(state)
-      openFilterForWatchUser(state, targetLogin)
-    })
-    const closeBtn = element('button', {
-      type: 'button',
-      class: 'ttc-watch-toast-close',
-      popovertargetaction: 'hide',
-      'aria-label': '關閉通知',
-    }, ['×'])
-    closeBtn.addEventListener('click', () => dismissWatchToast(state, { restoreFocus: true }))
-    const toast = element('div', {
-      class: 'ttc-watch-toast',
-      popover: 'manual',
-      'data-visible': 'true',
-    }, [
-      element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
-      element('span', { class: 'ttc-watch-toast-text' }, [visibleText]),
-      viewBtn,
-      closeBtn,
-    ])
-    state.watchToastPrevFocus = typeof document !== 'undefined' ? (document.activeElement || null) : null
-    state.watchToastPaused = false
-    state.watchToast = toast
-    const pause = () => {
-      state.watchToastPaused = true
-      clearWatchToastTimer(state)
-    }
-    const resume = () => {
-      if (state.watchToastFocusInside || state.watchToastHover) return
-      state.watchToastPaused = false
-      scheduleWatchToastDismiss(state)
-    }
-    toast.addEventListener('mouseenter', () => { state.watchToastHover = true; pause() })
-    toast.addEventListener('mouseleave', () => { state.watchToastHover = false; resume() })
-    toast.addEventListener('focusin', () => { state.watchToastFocusInside = true; pause() })
-    toast.addEventListener('focusout', event => {
-      const next = event?.relatedTarget
-      if (next && toast.contains?.(next)) return
-      state.watchToastFocusInside = false
-      resume()
-    })
-    state.watchToastHover = false
-    state.watchToastFocusInside = false
-    region.appendChild(toast)
-    positionWatchToast(state, toast)
-    try { toast.showPopover?.() } catch (_) {}
-    if (typeof document.ariaNotify === 'function') {
-      try { document.ariaNotify(`${visibleText}，有可用操作`) } catch (_) {}
-    } else if (state.watchLiveRegion) {
-      state.watchLiveRegion.textContent = visibleText
-    }
-    scheduleWatchToastDismiss(state)
   }
 
   const syncWatchBarActive = state => {
@@ -3431,7 +3277,6 @@
         clearWatchPulseTimer(state)
         state.button.setAttribute('aria-label', '切換指定用戶聊天室')
         state.watchBannerDismissed = false
-        dismissWatchToast(state)
       }
       if (state.tooltipOpen && state.tooltip) {
         state.tooltip.textContent = getToggleTooltipText(state)
@@ -3709,14 +3554,13 @@
     })
   }
   const schedulePanelPosition = () => {
-    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen && !mounted?.watchToast) || panelFramePending) return
+    if ((!mounted?.inTopLayer && !mounted?.tooltipOpen) || panelFramePending) return
     panelFramePending = true
     requestAnimationFrame(() => {
       panelFramePending = false
       if (!mounted) return
       if (mounted.inTopLayer) positionFilterPanel(mounted)
       if (mounted.tooltipOpen) positionTooltip(mounted)
-      if (mounted.watchToast) positionWatchToast(mounted, mounted.watchToast)
     })
   }
   const setPanelLayer = (state, enabled) => {
@@ -4231,8 +4075,6 @@
     if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
       Promise.resolve(watchAudioContext.suspend()).catch(() => {})
     }
-    dismissWatchToast(mounted)
-    mounted.watchToastRegion?.remove()
     mounted.watchBanner?.remove()
     releaseMessageViews(mounted)
     mounted.openReplyThreads?.clear()
@@ -4453,7 +4295,7 @@
       .ttc-watch-meta { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .ttc-watch-refresh { flex-shrink: 0; min-block-size: 24px; padding: 2px 8px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
       .ttc-watch-refresh[aria-disabled="true"] { opacity: 0.6; cursor: default; }
-      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible, .ttc-watch-toast button:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
@@ -4461,12 +4303,8 @@
       .ttc-watch-banner-label { flex-shrink: 0; font-weight: 700; color: #4ade80; }
       .ttc-watch-banner-list { display: flex; align-items: center; gap: 4px; flex: 1; min-inline-size: 0; flex-wrap: wrap; }
       .ttc-watch-banner-close { flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 20px; text-align: center; cursor: pointer; }
-      .ttc-watch-toast-region { position: fixed; inset: 0; z-index: 2147483647; pointer-events: none; }
-      .ttc-watch-toast { position: fixed; inset: auto; z-index: 2147483647; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; box-sizing: border-box; max-inline-size: min(340px, calc(100vw - 16px)); margin: 0; padding: 8px 10px; border: 1px solid rgba(34, 197, 94, 0.55); border-radius: 8px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48); font-family: inherit; font-size: 12px; line-height: 1.4; pointer-events: auto; }
-      .ttc-watch-toast-text { flex: 1 1 auto; min-inline-size: 0; overflow-wrap: anywhere; font-weight: 600; }
-      .ttc-watch-toast-action { flex-shrink: 0; min-block-size: 24px; padding: 2px 8px; border: 0; border-radius: 4px; color: #fff; background: #9147ff; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
-      .ttc-watch-toast-close { flex-shrink: 0; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 15px; line-height: 22px; text-align: center; cursor: pointer; }
       .ttc-watch-chip { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; min-block-size: 24px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.14); font: inherit; font-size: 11px; line-height: 1.3; cursor: pointer; }
+      .ttc-watch-banner-chip { cursor: default; }
       .ttc-watch-chip[aria-pressed="true"] { border-color: #9147ff; background: rgba(145, 71, 255, 0.24); }
       .ttc-watch-role { flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 1.4; letter-spacing: 0.02em; }
       .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
@@ -4474,23 +4312,21 @@
       .ttc-watch-role[data-role="live"] { color: #38bdf8; background: rgba(56, 189, 248, 0.18); }
       .ttc-watch-name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       @media (hover: hover) {
-        .ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
-        .ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
-        .ttc-watch-refresh:not([aria-disabled="true"]):hover, .ttc-watch-sound-test:hover, .ttc-watch-banner-close:hover, .ttc-watch-toast-close:hover { background: var(--color-background-button-text-active, #ffffff33); color: var(--color-text-base, #efeff1); }
-        .ttc-watch-toast-action:hover { background: #772ce8; }
+        button.ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
+        button.ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
+        .ttc-watch-refresh:not([aria-disabled="true"]):hover, .ttc-watch-sound-test:hover, .ttc-watch-banner-close:hover { background: var(--color-background-button-text-active, #ffffff33); color: var(--color-text-base, #efeff1); }
       }
       @media (prefers-reduced-motion: no-preference) {
         .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
-        .ttc-watch-toast { transition: opacity 0.18s ease, transform 0.18s ease, display 0.18s, overlay 0.18s; transition-behavior: allow-discrete; }
       }
       @media (prefers-contrast: more) {
         .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-toast { border-color: currentColor; }
-        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible, .ttc-watch-toast button:focus-visible { outline: 2px solid currentColor; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner { border-color: currentColor; }
+        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-toast { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
@@ -4516,7 +4352,7 @@
       if (event.key === STORAGE_KEY || event.key === null) syncSettings()
     })
     const handleViewportScroll = event => {
-      if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen && !mounted.watchToast)) return
+      if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
       if (target && target.nodeType === 1 && (
         mounted.panel?.contains?.(target) ||
@@ -4533,7 +4369,7 @@
         mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
       if (mutations.some(mutation => {
         const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-watch-toast-region, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
+        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
       })) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
