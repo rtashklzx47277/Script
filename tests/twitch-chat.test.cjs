@@ -4970,11 +4970,11 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   env.api.refresh()
   const state = env.api.mounted
   await env.api.getCommunityWatchState('sample_channel').inflight
-  assert.equal(state.buttonBadge.hidden, true)
+  assert.equal(state.button.querySelector('.ttc-toggle-badge'), null)
   assert.equal(env.document.title, 'sample_channel - Twitch')
   assert.equal(state.watchBanner, undefined)
 
-  // 1. Alice joins via IRC -> count badge "1", pulse active, banner visible, toast shown, tab title prefixed
+  // 1. Alice joins via IRC -> green funnel active, pulse active, banner visible, toast shown, tab title prefixed
   const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
   const joinAlice = new env.MessageEvent('message', {
     data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
@@ -4985,9 +4985,8 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
   assert.equal(state.button.getAttribute('data-watch-count'), '1')
   assert.equal(state.button.getAttribute('data-watch-pulse'), 'true')
-  assert.equal(state.buttonBadge.hidden, false)
-  assert.equal(state.buttonBadge.textContent, '1')
-  assert.equal(env.document.title, '🟢(1) sample_channel - Twitch')
+  assert.equal(state.button.querySelector('.ttc-toggle-badge'), null)
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
   assert.equal(chimeCount, 1)
   assert.equal(desktopNotes.length, 0)
 
@@ -5057,15 +5056,16 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   assert.equal(state.history.settings.watchDesktopNotify, true)
 
   // Bob joins via IRC while sound muted & desktop notify enabled:
-  // banner un-dismisses, count badge -> "2", title -> "🟢(2) ...", no auto chime, desktop notification fires!
+  // banner un-dismisses, watch count -> "2", title -> "🟢 ...", no auto chime, desktop notification fires!
   const joinBob = new env.MessageEvent('message', {
     data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
   })
   void joinBob.data
   assert.equal(chimeCount, 2, 'muted watchSound suppresses automatic chime')
-  assert.equal(state.buttonBadge.textContent, '2')
-  assert.equal(env.document.title, '🟢(2) sample_channel - Twitch')
+  assert.equal(state.button.getAttribute('data-watch-count'), '2')
+  assert.equal(state.button.querySelector('.ttc-toggle-badge'), null)
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
   assert.equal(state.watchBanner.hidden, false, 'new online user brings banner back')
   assert.equal(desktopNotes.length, 1)
   assert.match(desktopNotes[0].title, /sample_channel/)

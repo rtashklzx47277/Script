@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.4
+// @version     0.14.5
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠與人數角標脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -33,7 +33,7 @@
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const WATCH_TOAST_DURATION_MS = 7000
   const WATCH_PULSE_DURATION_MS = 3200
-  const WATCH_TITLE_PREFIX_RE = /^🟢\(\d+\)\s+/
+  const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
   const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
@@ -3162,7 +3162,7 @@
       if (currentTitle !== baseTitle) document.title = baseTitle
       return
     }
-    const nextTitle = `🟢(${online.length}) ${baseTitle}`
+    const nextTitle = `🟢 ${baseTitle}`
     if (currentTitle !== nextTitle) document.title = nextTitle
     const titleEl = $('title', document.head || document)
     if (titleEl && !watchTitleObserver && typeof MutationObserver === 'function') {
@@ -3424,20 +3424,12 @@
         state.button.setAttribute('data-watch-online', 'true')
         state.button.setAttribute('data-watch-count', String(online.length))
         state.button.setAttribute('aria-label', `切換指定用戶聊天室（社群監控在線 ${online.length} 人：${summaryNames}）`)
-        if (state.buttonBadge) {
-          state.buttonBadge.textContent = online.length > 99 ? '99+' : String(online.length)
-          state.buttonBadge.hidden = false
-        }
       } else {
         state.button.removeAttribute('data-watch-online')
         state.button.removeAttribute('data-watch-count')
         state.button.removeAttribute('data-watch-pulse')
         clearWatchPulseTimer(state)
         state.button.setAttribute('aria-label', '切換指定用戶聊天室')
-        if (state.buttonBadge) {
-          state.buttonBadge.textContent = ''
-          state.buttonBadge.hidden = true
-        }
         state.watchBannerDismissed = false
         dismissWatchToast(state)
       }
@@ -4276,7 +4268,6 @@
     const state = { history: getHistory(channel), stream, header, scroller, host }
     state.host.classList.add('ttc-host')
     scroller.classList.add('ttc-source')
-    const buttonBadge = element('span', { class: 'ttc-toggle-badge', 'aria-hidden': 'true', hidden: '' })
     const button = element('button', {
       type: 'button',
       class: 'ttc-toggle',
@@ -4285,11 +4276,9 @@
       svgElement('svg', { width: '20', height: '20', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
         svgElement('path', { fill: 'currentColor', d: 'M3 3h18v2l-7 8v6l-4 2v-8L3 5V3zm3 2 6 7 6-7H6z' }),
       ]),
-      buttonBadge,
     ])
     button.type = 'button'
     state.button = button
-    state.buttonBadge = buttonBadge
     const community = $('[data-test-selector="chat-viewer-list"]', header)
     const actions = community?.parentElement?.parentElement
     if (actions && header.contains(actions)) actions.insertBefore(button, community.parentElement)
@@ -4363,8 +4352,6 @@
       .ttc-toggle:active { background: var(--color-background-button-text-active, #ffffff33); }
       .ttc-toggle[aria-pressed="true"] { color: var(--color-text-link, #bf94ff); background: var(--color-background-button-text-hover, #ffffff22); }
       .ttc-toggle[data-watch-online="true"], .ttc-toggle[aria-pressed="true"][data-watch-online="true"] { color: #22c55e; background: rgba(34, 197, 94, 0.2); box-shadow: inset 0 0 0 1px rgba(34, 197, 94, 0.55); }
-      .ttc-toggle-badge { position: absolute; top: 1px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; box-sizing: border-box; border: 1.5px solid var(--color-background-base, #18181b); border-radius: 999px; color: #052e16; background: #22c55e; font-size: 9px; font-weight: 800; line-height: 12px; text-align: center; pointer-events: none; }
-      .ttc-toggle-badge[hidden] { display: none !important; }
       @keyframes ttc-watch-pulse {
         0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.72), inset 0 0 0 1px rgba(34, 197, 94, 0.7); }
         70% { box-shadow: 0 0 0 8px rgba(34, 197, 94, 0), inset 0 0 0 1px rgba(34, 197, 94, 0.55); }
@@ -4503,7 +4490,6 @@
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
-        .ttc-toggle-badge { border-color: ButtonFace; color: HighlightText; background: Highlight; forced-color-adjust: none; }
         .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-toast { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
