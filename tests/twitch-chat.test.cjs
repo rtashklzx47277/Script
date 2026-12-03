@@ -5262,3 +5262,119 @@ test('Twitch perf: debounced archive writes, audio suspend, scroll filter, off-w
 
   env.api.unmount()
 })
+
+test('Twitch memory: hashed fingerprints, shared record prototype, legacy fingerprint migration, and live-channel GQL fetch bypass', async () => {
+  const database = fakeIndexedDB()
+  const nowTime = Date.now()
+  const env = boot({ database, now: () => nowTime })
+  const history = env.api.getHistory('sample_channel')
+  await history.restorePromise
+
+  const modMsg = env.message('mod_a', '<span class="raw-marker">hello</span>', 'Moderator', 'hash-1')
+  assert.equal(env.api.captureLine(modMsg.line, history), true)
+  const liveRecord = history.messages[0]
+  assert.equal(liveRecord.fingerprint.startsWith('h:'), true)
+  assert.equal(liveRecord.fingerprint.includes('raw-marker'), false)
+  assert.equal(Object.getOwnPropertyDescriptor(liveRecord, 'view'), undefined, 'view accessor must live on shared prototype')
+
+  // Repeated identical capture is deduplicated; edited content produces a new short hash
+  assert.equal(env.api.captureLine(modMsg.line, history), false)
+  modMsg.body.innerHTML = '<span class="raw-marker">edited</span>'
+  modMsg.body.textContent = 'edited'
+  assert.equal(env.api.captureLine(modMsg.line, history), true)
+  assert.equal(history.messages.length, 1)
+
+  await env.api.flushHistory(history)
+
+  // Inject a legacy multi-line raw-HTML fingerprint record directly into IndexedDB
+  const legacyRawFp = `mod_b\ntrue\nfalse\nfalse\n\n顯示名稱\n<span class="legacy-html">legacy body</span>`
+  database.records.set(JSON.stringify(['sample_channel', 'legacy-fp-1']), {
+    scope: 'sample_channel',
+    storageId: 'legacy-fp-1',
+    id: 'legacy-fp-1',
+    user: 'mod_b',
+    createdAt: nowTime,
+    order: 99,
+    expiresAt: nowTime + 7 * 86400000,
+    moderator: true,
+    broadcaster: false,
+    vip: false,
+    reply: null,
+    fingerprint: legacyRawFp,
+    tree: {
+      tag: 'div',
+      attributes: [['class', 'ttc-message']],
+      children: [
+        { tag: 'time', attributes: [['class', 'ttc-time']], children: [{ text: '12:00:00' }] },
+        { tag: 'strong', children: [{ text: '顯示名稱' }] },
+        { tag: 'span', children: [{ text: 'legacy body' }] },
+      ],
+    },
+  })
+
+  const reloaded = boot({ database, now: () => nowTime })
+  const restoredHistory = reloaded.api.getHistory('sample_channel')
+  await restoredHistory.restorePromise
+  const restoredModern = restoredHistory.ids.get('hash-1')
+  const restoredLegacy = restoredHistory.ids.get('legacy-fp-1')
+  assert.ok(restoredModern && restoredLegacy)
+  assert.equal(Object.getOwnPropertyDescriptor(restoredModern, 'view'), undefined)
+  assert.equal(Object.getPrototypeOf(restoredModern), Object.getPrototypeOf(restoredLegacy))
+  assert.equal(restoredLegacy.fingerprint.startsWith('h:'), true, 'legacy multi-line fingerprint converts to short hash on restore')
+  assert.equal(restoredLegacy.fingerprint.includes('legacy-html'), false)
+
+  // Matching live capture with same raw HTML deduplicates against converted legacy fingerprint
+  const legacyLine = reloaded.message('mod_b', '<span class="legacy-html">legacy body</span>', 'Moderator', 'legacy-fp-1')
+  assert.equal(reloaded.api.captureLine(legacyLine.line, restoredHistory), false)
+
+  // installVodEmoteFetchFix on live channel must NOT clone GQL Response bodies (even for Request inputs)
+  let gqlClones = 0
+  let integrityClones = 0
+  const fetchEnvSource = fs.readFileSync(path.join(__dirname, '..', 'TwitchLiveChatTweaks.user.js'), 'utf8')
+  const baseFetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url
+    if (url.includes('/integrity')) {
+      return {
+        ok: true,
+        status: 200,
+        clone() {
+          integrityClones++
+          return { text: async () => JSON.stringify({ token: 'tok-live', expiration: Date.now() + 60000 }) }
+        },
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      clone() {
+        gqlClones++
+        return { text: async () => JSON.stringify([{ data: { video: { comments: { edges: [] } } } }]) }
+      },
+    }
+  }
+  const liveVm = {
+    document: { readyState: 'loading', body: null, head: null, addEventListener() {} },
+    location: { pathname: '/sample_channel', href: 'https://www.twitch.tv/sample_channel' },
+    console, URL, Response, Headers, fetch: baseFetch,
+    setTimeout() {}, clearTimeout() {}, setInterval() {},
+    requestAnimationFrame() {}, cancelAnimationFrame() {},
+    MutationObserver: class { observe() {}; disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+  }
+  liveVm.window = liveVm
+  vm.createContext(liveVm)
+  vm.runInContext(fetchEnvSource.replace(/\}\)\(\)\s*$/, 'globalThis.__testGqlHeaders = gqlSessionHeaders; })()'), liveVm)
+
+  await liveVm.fetch({ url: 'https://gql.twitch.tv/integrity', headers: { 'Client-ID': 'cid-live' } })
+  assert.equal(integrityClones, 1, 'integrity token capture remains active on live channels')
+  assert.equal(liveVm.__testGqlHeaders.integrity, 'tok-live')
+
+  await liveVm.fetch({ url: 'https://gql.twitch.tv/gql', headers: { Authorization: 'OAuth abc' } })
+  assert.equal(gqlClones, 0, 'live channel GQL responses must pass through without cloning')
+  assert.equal(liveVm.__testGqlHeaders.authorization, 'OAuth abc', 'GQL header capture remains active')
+
+  // Switching to a VOD path re-enables GQL response cloning/patching
+  liveVm.location.pathname = '/videos/2940219955'
+  await liveVm.fetch({ url: 'https://gql.twitch.tv/gql', headers: {} })
+  assert.equal(gqlClones, 1)
+})

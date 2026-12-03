@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.1
+// @version     0.14.2
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠與人數角標脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -241,6 +241,10 @@
       }
       const reqBody = args[1] && typeof args[1].body === 'string' ? args[1].body : null
       if (reqBody !== null && !reqBody.includes('VideoCommentsByOffsetOrCursor')) {
+        return origFetch.apply(this, args)
+      }
+      const pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : ''
+      if (!/^\/(?:videos\/\d+|[^/]+\/video\/\d+)(?:\/|$)/i.test(pathname)) {
         return origFetch.apply(this, args)
       }
       return Promise.resolve(origFetch.apply(this, args)).then(async response => {
@@ -1068,42 +1072,49 @@
     }
     return row
   }
-  const installLazyView = (record, history = null) => {
-    if (history) record._history = history
-    if (Object.getOwnPropertyDescriptor(record, 'view')?.get) return record
-    Object.defineProperty(record, 'view', {
-      configurable: true,
-      enumerable: true,
-      get() {
-        if (this._hydratedView) return this._hydratedView
-        const view = restoreTree(this._savedTree) || document.createElement('div')
-        view.className = this.reply ? 'ttc-message ttc-has-reply' : 'ttc-message'
-        if (this.reply && !$('.ttc-reply', view)) view.insertBefore(makeReplyView(this.reply), view.firstChild || null)
-        else if (!this.reply) $('.ttc-reply', view)?.remove()
-        const authorNode = [...view.children].find(child => child.tagName?.toLowerCase() === 'strong')
-        if (authorNode) authorNode.textContent = formatAuthorLabel(authorNode.textContent, this.user)
-        if (this.reply) {
-          const replyLabel = formatAuthorLabel(this.reply.parentDisplayName, this.reply.parentUser)
-          const replyAuthor = $('.ttc-reply-author', view)
-          if (replyAuthor && replyLabel) replyAuthor.textContent = `@${replyLabel}`
-        }
-        this._hydratedView = view
-        this._hasView = true
-        this._savedTree = null
-        syncRecordTime(this, this._history)
-        return view
-      },
-      set(next) {
-        this._hydratedView = next
-        this._hasView = Boolean(next)
-        this._savedTree = null
-      },
-    })
-    return record
+  const hashFingerprint = raw => {
+    const text = String(raw || '')
+    let h1 = 0x811c9dc5
+    let h2 = 0x01000193
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i)
+      h1 = Math.imul(h1 ^ ch, 0x01000193)
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b)
+    }
+    return `h:${text.length.toString(36)}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
   }
+  const ChatRecordProto = Object.defineProperty({}, 'view', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (this._hydratedView) return this._hydratedView
+      const view = restoreTree(this._savedTree) || document.createElement('div')
+      view.className = this.reply ? 'ttc-message ttc-has-reply' : 'ttc-message'
+      if (this.reply && !$('.ttc-reply', view)) view.insertBefore(makeReplyView(this.reply), view.firstChild || null)
+      else if (!this.reply) $('.ttc-reply', view)?.remove()
+      const authorNode = [...view.children].find(child => child.tagName?.toLowerCase() === 'strong')
+      if (authorNode) authorNode.textContent = formatAuthorLabel(authorNode.textContent, this.user)
+      if (this.reply) {
+        const replyLabel = formatAuthorLabel(this.reply.parentDisplayName, this.reply.parentUser)
+        const replyAuthor = $('.ttc-reply-author', view)
+        if (replyAuthor && replyLabel) replyAuthor.textContent = `@${replyLabel}`
+      }
+      this._hydratedView = view
+      this._hasView = true
+      this._savedTree = null
+      syncRecordTime(this, this._history)
+      return view
+    },
+    set(next) {
+      this._hydratedView = next
+      this._hasView = Boolean(next)
+      this._savedTree = null
+    },
+  })
   const dehydrateRecord = (record, history = null) => {
     if (!record || record.renderedView || record._hasView === false) return false
-    const currentView = record._hydratedView || Object.getOwnPropertyDescriptor(record, 'view')?.value || null
+    const ownViewDesc = Object.getOwnPropertyDescriptor(record, 'view')
+    const currentView = record._hydratedView || (ownViewDesc && 'value' in ownViewDesc ? ownViewDesc.value : null)
     if (!currentView) return false
     const tree = record._savedTree || archiveTree(currentView)
     if (!tree) return false
@@ -1112,11 +1123,12 @@
     if (!record._authorColor && authorNode) record._authorColor = authorNode.style?.color || ''
     viewDates.delete(currentView)
     rowAnchorKeys.delete(currentView)
+    if (ownViewDesc) delete record.view
+    if (Object.getPrototypeOf(record) !== ChatRecordProto) Object.setPrototypeOf(record, ChatRecordProto)
     record._savedTree = tree
     record._hydratedView = null
     record._hasView = false
     record._history = history || record._history || null
-    installLazyView(record, record._history)
     return true
   }
   const restoreRecord = (saved, history = null) => {
@@ -1127,15 +1139,19 @@
     const vodOffset = hasVodOffset(saved) ? Math.floor(saved.vodOffset) : null
     const broadcastAt = Number.isFinite(saved.broadcastAt) ? saved.broadcastAt : null
     const authorMeta = treeAuthorMeta(savedTree)
-    const record = { id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
+    const fingerprint = typeof saved.fingerprint === 'string' && !saved.fingerprint.startsWith('h:') && saved.fingerprint.includes('\n')
+      ? hashFingerprint(saved.fingerprint)
+      : saved.fingerprint
+    return Object.assign(Object.create(ChatRecordProto), {
+      id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
       vodOffset, broadcastAt,
       order: Number.isSafeInteger(saved.order) ? saved.order : 0,
       moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
       reply,
-      fingerprint: saved.fingerprint, retained: true,
+      fingerprint, retained: true,
       _savedTree: savedTree, _hydratedView: null, _hasView: false,
-      _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history }
-    return installLazyView(record, history)
+      _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history,
+    })
   }
   const updateArchiveStatus = history => {
     if (mounted?.history !== history || !mounted.panel) return
@@ -1222,12 +1238,15 @@
         request.onsuccess = () => resolve(request.result)
         request.onerror = () => reject(request.error)
       })
-      const [saved] = await Promise.all([read, done])
+      let [saved] = await Promise.all([read, done])
       const records = saved.filter(item => validArchiveRecord(item, history.scope)).sort(compareRecords)
+      saved = null
       const restored = []
       const isVod = history.channel.startsWith('vod:')
       let deadline = nowMs() + 50
-      for (const item of records) {
+      for (let i = 0; i < records.length; i++) {
+        const item = records[i]
+        records[i] = null
         if (isVod && item.reply) {
           const isRoleOrTarget = item.moderator === true || item.broadcaster === true || item.vip === true ||
             matchesTarget(item, history.settings)
@@ -1272,6 +1291,7 @@
           deadline = nowMs() + 50
         }
       }
+      records.length = 0
       history.messages.unshift(...restored)
       history.messages.sort(compareRecords)
       const owner = isVod ? getVodOwner() : history.channel
@@ -1832,8 +1852,12 @@
     const replyKey = message.reply
       ? `${message.reply.parentId}\n${message.reply.parentUser}\n${message.reply.parentDisplayName}\n${message.reply.parentText}\n${message.reply.parentDeleted}\n${message.reply.parentModerator}\n${message.reply.parentBroadcaster}\n${message.reply.parentVip}`
       : ''
-    const fingerprint = `${message.user}\n${message.moderator}\n${message.broadcaster}\n${message.vip}\n${replyKey}\n${message.author.textContent}\n${message.body.innerHTML}`
-    if (previous?.fingerprint === fingerprint) { history.nodes.set(line, previous); return false }
+    const rawFingerprint = `${message.user}\n${message.moderator}\n${message.broadcaster}\n${message.vip}\n${replyKey}\n${message.author.textContent}\n${message.body.innerHTML}`
+    const fingerprint = hashFingerprint(rawFingerprint)
+    if (previous && (previous.fingerprint === fingerprint || previous.fingerprint === rawFingerprint)) {
+      history.nodes.set(line, previous)
+      return false
+    }
     const createdAt = previous && previous.user === message.user && previous.retained ? previous.createdAt : Date.now()
     const vodOffset = previous && previous.user === message.user && previous.retained && hasVodOffset(previous)
       ? previous.vodOffset
@@ -1855,10 +1879,14 @@
       record = Object.assign(previous, { moderator: message.moderator,
         broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt, _searchText: '', view, fingerprint })
     } else {
-      record = { id: message.id, user: message.user, moderator: message.moderator,
-        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt, _searchText: '', view, fingerprint, retained: true,
+      record = Object.assign(Object.create(ChatRecordProto), {
+        id: message.id, user: message.user, moderator: message.moderator,
+        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt,
+        _searchText: '', _savedTree: null, _hydratedView: view, _hasView: true, _history: history,
+        fingerprint, retained: true,
         storageId: message.id || `${pageKey}-${++anonymousMessage}`,
-        createdAt, order: ++messageOrder }
+        createdAt, order: ++messageOrder,
+      })
       const tail = history.messages.at(-1)
       history.messages.push(record)
       if (hasVodOffset(record) && tail && compareRecords(record, tail) < 0) history.messages.sort(compareRecords)
