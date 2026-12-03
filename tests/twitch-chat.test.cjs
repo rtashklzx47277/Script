@@ -1037,7 +1037,6 @@ test('Twitch accessibility, visibilitychange merge, and restoreHistory 50ms sche
   await seedB.api.flushHistory(shB)
 
   envB.api.refresh()
-  const restoringB = envB.api.mounted.history.restorePromise
   let fallbackTimers = 0
   for (let step = 0; step < 20; step++) {
     await new Promise(resolve => setTimeout(resolve, 5))
@@ -1052,7 +1051,7 @@ test('Twitch accessibility, visibilitychange merge, and restoreHistory 50ms sche
       timer.fn()
     }
   }
-  await restoringB
+  await envB.api.mounted.history.restorePromise
   assert.ok(fallbackTimers > 0, 'Twitch restoreHistory should fall back to setTimeout(0)')
   assert.equal(envB.api.mounted.history.messages.length, 4)
 
@@ -5380,7 +5379,7 @@ test('Twitch memory: hashed fingerprints, shared record prototype, legacy finger
   assert.equal(gqlClones, 1)
 })
 
-test('Twitch memory Plan B: compact archiveTree, packed _savedTree strings, lazy IDB load on panel open, live tail cap, and idle eviction', async () => {
+test('Twitch compact archiveTree and packed _savedTree strings with eager restore', async () => {
   const database = fakeIndexedDB()
   const nowTime = Date.now()
 
@@ -5408,7 +5407,7 @@ test('Twitch memory Plan B: compact archiveTree, packed _savedTree strings, lazy
   assert.equal('attributes' in compacted.children[0], false)
   assert.equal('styles' in compacted.children[0], false)
 
-  // Fresh tab startup does NOT eagerly read IndexedDB into RAM
+  // Fresh tab startup eagerly restores IndexedDB history on refresh
   const env = boot({ database, now: () => nowTime })
   const stream = env.document.body.appendChild(new env.Element('div'))
   stream.className = 'stream-chat'
@@ -5420,53 +5419,32 @@ test('Twitch memory Plan B: compact archiveTree, packed _savedTree strings, lazy
 
   env.api.refresh()
   const state = env.api.mounted
-  await Promise.resolve()
-  assert.equal(state.history.archiveReady, false, 'startup must defer IDB load until panel opens')
-  assert.equal(state.history.messages.length, 0)
+  await state.history.restorePromise
+  assert.equal(state.history.archiveReady, true, 'startup eagerly restores IDB archive')
+  assert.equal(state.history.messages.length, 160)
   assert.equal(state.panel.querySelector('.ttc-history-status').hidden, true)
 
-  // Live background collection while panel stays closed saves to IDB and trims live tail to 50
+  // Live background collection while panel stays closed keeps all records without live-idle trimming
   for (let i = 0; i < 65; i++) {
     env.api.captureLine(env.message('mod_a', `live-${i}`, 'Moderator', `live-${i}`).line, state.history)
   }
   await env.api.flushHistory(state.history)
   assert.equal(database.records.size, 225)
-  assert.equal(state.history.messages.length, 50, 'unopened panel keeps only bounded 50-message live tail in RAM')
-  assert.equal(state.history.messages[0].id, 'live-15')
-
-  // Opening filter panel triggers lazy restore, merges all 225 messages, and packs off-window _savedTree as strings
-  env.api.setEnabled(state, true)
-  await state.history.restorePromise
-  assert.equal(state.history.archiveReady, true)
   assert.equal(state.history.messages.length, 225)
-  assert.equal(state.count.textContent, '225 則')
+
+  // Off-window archived record keeps packed _savedTree string and rehydrates cleanly on .view access
   const archivedRec = state.history.ids.get('arc-0')
   assert.equal(typeof archivedRec._savedTree, 'string', 'unhydrated _savedTree stays packed as a compact string')
   assert.equal(archivedRec._hasView, false)
   assert.equal(archivedRec.view.children.at(-1).textContent, 'archived-0')
 
-  // Closing panel schedules 30s idle eviction; immediate reopen stays warm without re-reading IDB
-  env.api.setEnabled(state, false)
-  const evictTimers = [...env.timers.entries()].filter(([, t]) => t.delay === 30000)
-  assert.equal(evictTimers.length, 1)
+  // Opening and closing filter panel shows all 225 records and schedules no 30s idle eviction
   env.api.setEnabled(state, true)
-  assert.equal(env.timers.has(evictTimers[0][0]), false, 'reopening cancels eviction timer')
-  assert.equal(state.history.messages.length, 225)
-
-  // Closing and firing 30s eviction releases archived records from RAM; next open reloads cleanly from IDB
-  env.api.setEnabled(state, false)
-  const evictTimers2 = [...env.timers.entries()].filter(([, t]) => t.delay === 30000)
-  assert.equal(evictTimers2.length, 1)
-  env.timers.delete(evictTimers2[0][0])
-  await evictTimers2[0][1].fn()
-  await Promise.resolve()
-  assert.equal(state.history.messages.length, 0)
-  assert.equal(state.history.archiveReady, false)
-
-  env.api.setEnabled(state, true)
-  await state.history.restorePromise
-  assert.equal(state.history.messages.length, 225)
   assert.equal(state.count.textContent, '225 則')
+  env.api.setEnabled(state, false)
+  const evictTimers = [...env.timers.values()].filter(t => t.delay === 30000)
+  assert.equal(evictTimers.length, 0)
+  assert.equal(state.history.messages.length, 225)
 
   env.api.unmount()
 })
