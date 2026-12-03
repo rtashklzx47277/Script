@@ -4797,7 +4797,7 @@ test('Twitch community watch: live chat speech triggers online detection with 5-
   env.api.unmount()
 })
 
-test('Twitch community watch: IRC JOIN triggers online, excludes channel owner, ignores PART, and exits via chatters or 5m bridge TTL', async () => {
+test('Twitch community watch: IRC JOIN/PART triggers online/offline, excludes channel owner, and exits via chatters or 5m bridge TTL', async () => {
   let chimeCount = 0
   let gqlMods = []
   let nowTime = 1_000_000
@@ -4905,7 +4905,7 @@ test('Twitch community watch: IRC JOIN triggers online, excludes channel owner, 
   assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-role').getAttribute('data-role'), 'mod')
   assert.equal(chimeCount, 1)
 
-  // Bob joins via IRC -> 2 online; IRC PART is stripped from native chat and does NOT remove online presence
+  // Leaving GQL chatters immediately clears alice (including her prior ircOnline) without waiting for 5m TTL
   const evJoinBob = new env.MessageEvent('message', {
     data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
@@ -4915,21 +4915,27 @@ test('Twitch community watch: IRC JOIN triggers online, excludes channel owner, 
   assert.equal(state.watchBar.children.length, 2)
   assert.equal(chimeCount, 2)
 
-  const evPartBoth = new env.MessageEvent('message', {
-    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n:bob!bob@bob.tmi.twitch.tv PART #sample_channel\r\n',
-    target: ircSocket,
-  })
-  assert.equal(evPartBoth.data, '')
-  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
-  assert.equal(state.watchBar.children.length, 2)
-
-  // Leaving GQL chatters immediately clears alice (including her prior ircOnline) without waiting for 5m TTL
   gqlMods = []
   await env.api.pollCommunityWatch(state)
   assert.equal(state.watchBar.children.length, 1)
   assert.equal(state.watchBar.children[0].querySelector('.ttc-watch-name').textContent, 'bob')
 
-  // After 5m bridge TTL expires without appearing in chatters, bob also goes offline
+  // IRC PART immediately removes bob online presence and strips PART from native chat
+  const evPartBob = new env.MessageEvent('message', {
+    data: ':bob!bob@bob.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evPartBob.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  assert.equal(state.watchBar.hidden, true)
+
+  // Re-joining without PART still expires after 5m bridge TTL when not in chatters
+  const evRejoinBob = new env.MessageEvent('message', {
+    data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evRejoinBob.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
   nowTime += 6 * 60 * 1000
   await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), null)
@@ -5024,10 +5030,14 @@ test('Twitch community watch alerts: green funnel, pulse, non-clickable top bann
   pulseTimer[1].fn()
   assert.equal(state.button.getAttribute('data-watch-pulse'), null)
 
-  // Top banner visible with single-row color-dot pill for alice (no text label, no tooltip, no click-to-search)
+  // Docked Style 4 bar inserted directly after header with seamless merged class and NO close/label/dot chrome
   assert.ok(state.watchBanner)
   assert.equal(state.watchBanner.hidden, false)
+  assert.equal(stream.children[1], state.watchBanner)
+  assert.equal(header.classList.contains('ttc-header-merged'), true)
   assert.equal(state.watchBanner.querySelector('.ttc-watch-banner-label'), null)
+  assert.equal(state.watchBanner.querySelector('.ttc-watch-banner-close'), null)
+  assert.equal(state.watchBanner.querySelector('.ttc-watch-dot'), null)
   assert.equal(state.watchBannerList.children.length, 1)
   const aliceBannerPill = state.watchBannerList.children[0]
   assert.equal(aliceBannerPill.tagName.toLowerCase(), 'span')
@@ -5041,15 +5051,12 @@ test('Twitch community watch alerts: green funnel, pulse, non-clickable top bann
   const styleNode = env.document.head.children.find(child => child.tagName === 'style')
   assert.match(styleNode.textContent, /\.ttc-watch-banner-list\s*\{[^}]*flex-wrap:\s*nowrap/)
   assert.match(styleNode.textContent, /\.ttc-watch-role-dot\[data-role="mod"\]/)
+  assert.match(styleNode.textContent, /\.ttc-header-merged\s*\{/)
 
   // Floating toast popup is completely removed
   assert.equal(state.watchToast, undefined)
   assert.equal(env.document.querySelector('.ttc-watch-toast-region'), null)
   assert.equal([...env.timers.values()].some(t => t.delay === 7000), false)
-
-  // Dismissing top banner hides it until a new user comes online
-  state.watchBanner.querySelector('.ttc-watch-banner-close').listeners.get('click')()
-  assert.equal(state.watchBanner.hidden, true)
 
   // Opening & closing watch sound mute + test chime + desktop notification controls
   state.setTargetMode('watch')
@@ -5095,18 +5102,21 @@ test('Twitch community watch alerts: green funnel, pulse, non-clickable top bann
   assert.equal(focusCalls, 1)
   assert.equal(desktopNotes[0].closed, true)
 
-  // Opening filter panel hides top banner; closing filter panel restores top banner without changing search
+  // Opening filter panel hides docked bar and unmerges header; closing filter panel restores both without changing search
   env.api.setEnabled(state, true)
   assert.equal(state.history.enabled, true)
   assert.equal(state.watchBanner.hidden, true, 'banner hides while filter panel is open')
+  assert.equal(header.classList.contains('ttc-header-merged'), false)
   assert.equal(state.history.search, '')
 
   env.api.setEnabled(state, false)
   assert.equal(state.watchBanner.hidden, false)
+  assert.equal(header.classList.contains('ttc-header-merged'), true)
   assert.equal(state.watchToast, undefined)
 
-  // Unmount restores original tab title and cleans up banner/timers
+  // Unmount restores original tab title and cleans up banner/merged header/timers
   env.api.unmount()
+  assert.equal(header.classList.contains('ttc-header-merged'), false)
   assert.equal(env.document.title, 'sample_channel - Twitch')
 })
 

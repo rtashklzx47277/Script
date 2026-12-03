@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.8
+// @version     0.14.9
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進房在線監控（聊天室頂部在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -2962,10 +2962,7 @@
     for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
-    if (activeState) {
-      activeState.watchBannerDismissed = false
-      triggerWatchButtonPulse(activeState)
-    }
+    if (activeState) triggerWatchButtonPulse(activeState)
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
     if (activeSettings?.watchDesktopNotify === true) {
       sendWatchDesktopNotification(watchState.channel, newlyOnline, activeSettings)
@@ -3203,27 +3200,15 @@
   }
 
   const ensureWatchBanner = state => {
-    if (!state?.host) return null
+    if (!state?.header && !state?.host) return null
     if (state.watchBanner) return state.watchBanner
-    const closeBtn = element('button', {
-      type: 'button',
-      class: 'ttc-watch-banner-close',
-      'aria-label': '暫時隱藏在線列',
-      title: '暫時隱藏直到下次有人上線',
-    }, ['×'])
-    closeBtn.addEventListener('click', () => {
-      state.watchBannerDismissed = true
-      renderWatchBanner(state)
-    })
     const banner = element('div', {
       class: 'ttc-watch-banner',
       role: 'region',
       'aria-label': '社群監控在線狀態',
       hidden: '',
     }, [
-      element('span', { class: 'ttc-watch-dot', 'aria-hidden': 'true' }),
       element('div', { class: 'ttc-watch-banner-list' }),
-      closeBtn,
     ])
     const list = $('.ttc-watch-banner-list', banner)
     list?.addEventListener('wheel', event => {
@@ -3234,7 +3219,17 @@
     }, { passive: false })
     state.watchBanner = banner
     state.watchBannerList = list
-    state.host.appendChild(banner)
+    const headerParent = state.header?.parentElement
+    if (headerParent) {
+      let nextSibling = state.header.nextElementSibling || state.header.nextSibling || null
+      if (!nextSibling && Array.isArray(headerParent.children)) {
+        const index = headerParent.children.indexOf(state.header)
+        if (index !== -1) nextSibling = headerParent.children[index + 1] || null
+      }
+      headerParent.insertBefore(banner, nextSibling)
+    } else {
+      state.host.appendChild(banner)
+    }
     return banner
   }
 
@@ -3244,10 +3239,10 @@
     const show = Boolean(
       !state.history.channel.startsWith('vod:') &&
       online.length > 0 &&
-      !state.history.enabled &&
-      !state.watchBannerDismissed
+      !state.history.enabled
     )
     if (!show) {
+      state.header?.classList?.remove('ttc-header-merged')
       if (state.watchBanner) {
         state.watchBanner.hidden = true
         state.watchBannerList?.replaceChildren()
@@ -3270,6 +3265,7 @@
       ])
       state.watchBannerList.appendChild(chip)
     }
+    state.header?.classList?.add('ttc-header-merged')
     banner.hidden = false
   }
 
@@ -3297,7 +3293,6 @@
         state.button.removeAttribute('data-watch-pulse')
         clearWatchPulseTimer(state)
         state.button.setAttribute('aria-label', '切換指定用戶聊天室')
-        state.watchBannerDismissed = false
       }
       if (state.tooltipOpen && state.tooltip) {
         state.tooltip.textContent = getToggleTooltipText(state)
@@ -3366,16 +3361,26 @@
   }
 
   onIrcMembershipEvent = (channel, login, verb) => {
-    if (!channel || channel.startsWith('vod:') || !login || login === channel || verb !== 'JOIN') return
+    if (!channel || channel.startsWith('vod:') || !login || login === channel) return
     const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
     const watchSet = getLoginSet(activeSettings?.watchUsers)
-    if (!watchSet.has(login)) return
     const watchState = getCommunityWatchState(channel)
     if (!watchState) return
-    watchState.ircOnline.set(login, Date.now())
+    if (verb === 'JOIN') {
+      if (!watchSet.has(login)) return
+      watchState.ircOnline.set(login, Date.now())
+    } else if (verb === 'PART') {
+      const removedIrc = watchState.ircOnline.delete(login)
+      const removedChat = watchState.chatSeen.delete(login)
+      const removedMod = watchState.moderators.delete(login)
+      const removedVip = watchState.vips.delete(login)
+      if (!removedIrc && !removedChat && !removedMod && !removedVip) return
+    } else {
+      return
+    }
     recomputeWatchMatches(watchState, activeSettings)
     if (mounted?.history?.channel === channel) {
-      notifyNewOnlineUsers(watchState)
+      if (verb === 'JOIN') notifyNewOnlineUsers(watchState)
       renderCommunityWatchBadge(mounted)
       if (mounted.targetMode === 'watch') renderTargets(mounted)
     }
@@ -4100,7 +4105,7 @@
     mounted.button.remove()
     mounted.tooltip?.remove()
     mounted.panel.remove()
-    mounted.header.classList.remove('ttc-vod-header')
+    mounted.header.classList.remove('ttc-vod-header', 'ttc-header-merged')
     mounted.host.classList.remove('ttc-host', 'ttc-active')
     mounted.scroller.classList.remove('ttc-source')
     clearVodMentionHighlights(mounted.scroller)
@@ -4310,15 +4315,15 @@
       .ttc-watch-meta { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .ttc-watch-refresh { flex-shrink: 0; min-block-size: 24px; padding: 2px 8px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
       .ttc-watch-refresh[aria-disabled="true"] { opacity: 0.6; cursor: default; }
-      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
-      .ttc-watch-banner { position: absolute; top: 6px; inset-inline: 8px; z-index: 20; display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 3px 6px 3px 8px; border: 1px solid rgba(34, 197, 94, 0.42); border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42); font-size: 11px; line-height: 1.3; pointer-events: auto; }
-      .ttc-watch-banner-list { display: flex; align-items: center; gap: 4px; flex: 1; min-inline-size: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+      .ttc-header-merged { border-bottom-color: transparent !important; box-shadow: none !important; }
+      .ttc-watch-banner { display: flex; align-items: center; justify-content: center; flex-shrink: 0; box-sizing: border-box; width: 100%; min-inline-size: 0; padding: 0 10px 6px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.1)); color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); font-size: 11px; line-height: 1.3; }
+      .ttc-watch-banner-list { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; max-width: 100%; min-inline-size: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
       .ttc-watch-banner-list::-webkit-scrollbar { display: none; }
-      .ttc-watch-banner-close { flex-shrink: 0; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 18px; text-align: center; cursor: pointer; }
-      .ttc-watch-banner-item { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 1px 6px; border: 1px solid transparent; border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 11px; line-height: 1.3; white-space: nowrap; cursor: default; }
+      .ttc-watch-banner-item { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 2px 7px; border: 1px solid transparent; border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); font-size: 11px; line-height: 1.3; white-space: nowrap; cursor: default; }
       .ttc-watch-role-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #38bdf8; }
       .ttc-watch-role-dot[data-role="mod"] { background: #22c55e; }
       .ttc-watch-role-dot[data-role="vip"] { background: #e879f9; }
@@ -4333,19 +4338,21 @@
       @media (hover: hover) {
         button.ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
         button.ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
-        .ttc-watch-refresh:not([aria-disabled="true"]):hover, .ttc-watch-sound-test:hover, .ttc-watch-banner-close:hover { background: var(--color-background-button-text-active, #ffffff33); color: var(--color-text-base, #efeff1); }
+        .ttc-watch-refresh:not([aria-disabled="true"]):hover, .ttc-watch-sound-test:hover { background: var(--color-background-button-text-active, #ffffff33); color: var(--color-text-base, #efeff1); }
       }
       @media (prefers-reduced-motion: no-preference) {
         .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
       }
       @media (prefers-contrast: more) {
         .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-banner-item { border-color: currentColor; }
-        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible, .ttc-watch-banner-close:focus-visible { outline: 2px solid currentColor; }
+        .ttc-watch-banner { border-bottom-color: currentColor; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner-item { border-color: currentColor; }
+        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-banner { border-bottom-color: ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
