@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.4.0
+// @version     0.4.1
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益，隱藏剪輯按鈕及互動擴充。
@@ -48,7 +48,6 @@
   let screenshotWorkerAvailable = true
   let screenshotWorkerJobId = 0
   let screenshotInFlight = false
-  let screenshotWarmupScheduled = false
 
   const $ = (selector, root = document) => root.querySelector(selector)
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)]
@@ -142,13 +141,12 @@
     }
   `)
 
-  const setNativeInputValue = (input, value) => {
-    const setter = Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      'value'
-    )?.set
+  const nativeInputValueSetter = typeof HTMLInputElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    : null
 
-    setter?.call(input, value)
+  const setNativeInputValue = (input, value) => {
+    nativeInputValueSetter?.call(input, value)
   }
 
   // Class instead of id: multiple players (squad / mini player) each get
@@ -228,8 +226,12 @@
 
       playerStates.set(player, state)
     } else {
-      state.volumeBar = getVolumeBar(player)
-      state.tooltip = getTooltip(player)
+      if (!state.volumeBar?.isConnected || state.volumeBar.parentElement !== player) {
+        state.volumeBar = getVolumeBar(player)
+      }
+      if (!state.tooltip?.isConnected || state.tooltip.parentElement !== player) {
+        state.tooltip = getTooltip(player)
+      }
     }
 
     const video = $('video', player)
@@ -275,6 +277,12 @@
     const AudioContextClass = window.AudioContext || window.webkitAudioContext
     if (!AudioContextClass) return
     let graph = volumeSources.get(video)
+    if (graph?.connected && volumeAudioContext?.state === 'running') {
+      const targetGain = MAX_VOLUME_GAIN * clamp(video.volume, 0, 1)
+      if (graph.gain && graph.gain.gain.value !== targetGain) graph.gain.gain.value = targetGain
+      activeVolumeVideos.add(video)
+      return
+    }
     let source
     let gain
     try {
@@ -535,6 +543,9 @@
           self.postMessage({ id, blob })
         } catch (error) {
           self.postMessage({ id, error: error?.message || 'PNG encode failed' })
+        } finally {
+          canvas = null
+          context = null
         }
       }
     `
@@ -634,23 +645,22 @@
     } finally {
       // The main-thread fallback draws before its PNG promise is returned.
       frame?.close()
+      releaseScreenshotWorker(true)
     }
   }
 
-  const scheduleScreenshotWorkerWarmup = () => {
-    if (screenshotWarmupScheduled) return
-    screenshotWarmupScheduled = true
+  const warmScreenshotWorker = () => {
+    try {
+      getScreenshotWorker()
+    } catch (_) {}
+  }
 
-    const warm = () => {
-      try {
-        getScreenshotWorker()
-      } catch (_) {}
+  const releaseScreenshotWorker = (force = false) => {
+    if (!screenshotWorker || screenshotWorkerJobs.size > 0 || (!force && screenshotInFlight)) {
+      return
     }
-    if (typeof requestIdleCallback === 'function') {
-      requestIdleCallback(warm, { timeout: 1000 })
-    } else {
-      setTimeout(warm, 250)
-    }
+    screenshotWorker.terminate()
+    screenshotWorker = null
   }
 
   const takeScreenshot = (player) => {
@@ -729,15 +739,19 @@
 
     button.addEventListener('click', () => takeScreenshot(player))
     button.addEventListener('mouseenter', () => {
+      warmScreenshotWorker()
       showTooltip(player, button, '截圖')
     })
     button.addEventListener('mouseleave', () => {
+      releaseScreenshotWorker()
       scheduleHideTooltip(player)
     })
     button.addEventListener('focus', () => {
+      warmScreenshotWorker()
       showTooltip(player, button, '截圖')
     })
     button.addEventListener('blur', () => {
+      releaseScreenshotWorker()
       hideTooltip(player)
     })
 
@@ -745,6 +759,17 @@
   }
 
   const ensureScreenshotButtons = (player) => {
+    const state = playerStates.get(player)
+    if (
+      state?.screenshotSlot?.isConnected &&
+      state.theaterButton?.isConnected &&
+      state.screenshotSlot.parentElement ===
+        state.theaterButton.parentElement?.parentElement?.parentElement &&
+      player.contains(state.screenshotSlot)
+    ) {
+      return
+    }
+
     for (const theaterButton of $$(THEATER_BUTTON_SELECTOR, player)) {
       const theaterButtonWrapper = theaterButton.parentElement
       const theaterSlot = theaterButtonWrapper?.parentElement
@@ -752,11 +777,14 @@
 
       if (!theaterButtonWrapper || !theaterSlot || !controls) continue
 
-      if (
-        controls.querySelector(
-          ':scope > [data-twitch-player-tweaks-slot="screenshot"]'
-        )
-      ) {
+      const existingSlot = controls.querySelector(
+        ':scope > [data-twitch-player-tweaks-slot="screenshot"]'
+      )
+      if (existingSlot) {
+        if (state) {
+          state.screenshotSlot = existingSlot
+          state.theaterButton = theaterButton
+        }
         continue
       }
 
@@ -771,7 +799,10 @@
       screenshotButtonWrapper.appendChild(screenshotButton)
       screenshotSlot.appendChild(screenshotButtonWrapper)
       controls.insertBefore(screenshotSlot, theaterSlot)
-      scheduleScreenshotWorkerWarmup()
+      if (state) {
+        state.screenshotSlot = screenshotSlot
+        state.theaterButton = theaterButton
+      }
     }
   }
 
@@ -795,6 +826,13 @@
     for (const video of pendingVolumeVideos) {
       if (!video.isConnected) pendingVolumeVideos.delete(video)
     }
+    if (
+      activeVolumeVideos.size === 0 &&
+      volumeAudioContext?.state === 'running' &&
+      typeof volumeAudioContext.suspend === 'function'
+    ) {
+      Promise.resolve(volumeAudioContext.suspend()).catch(() => {})
+    }
   }
 
   // Throttle to ~4/s instead of per-frame, and let the cheap,
@@ -815,6 +853,9 @@
     }, wait)
   }
 
+  const OBSERVER_IGNORED_SELECTOR =
+    '.stream-chat, .video-chat, .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .ttc-watch-toast-region, .ttc-tooltip'
+
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
       if (!mutation.addedNodes.length && !mutation.removedNodes?.length) continue
@@ -822,7 +863,7 @@
         mutation.target?.nodeType === 1
           ? mutation.target
           : mutation.target?.parentElement
-      if (target?.closest?.('.stream-chat')) continue
+      if (target?.closest?.(OBSERVER_IGNORED_SELECTOR)) continue
       scheduleRefresh()
       return
     }

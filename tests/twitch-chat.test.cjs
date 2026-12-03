@@ -5094,3 +5094,171 @@ test('Twitch community watch alerts: badge count, pulse, top banner, accessible 
   env.api.unmount()
   assert.equal(env.document.title, 'sample_channel - Twitch')
 })
+
+test('Twitch perf: non-target localized viewer avoids full-scroller highlight rescan, while target role/name learning backfills', () => {
+  const env = boot({
+    saved: JSON.stringify({ broadcaster: false, moderators: true, vip: true, replies: true, users: ['star_user'] }),
+  })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  // Pre-existing viewer message mentioning @AliceVIP (not yet known as VIP)
+  const mentionMsg = env.message('viewer1', 'hi ', '', 'm-mention')
+  const mentionFrag = mentionMsg.body.appendChild(new env.Element('span'))
+  mentionFrag.className = 'mention-fragment'
+  mentionFrag.setAttribute('data-a-target', 'chat-message-mention')
+  mentionFrag.textContent = '@AliceVIP'
+  scroller.appendChild(mentionMsg.line)
+
+  env.api.refresh()
+  const state = env.api.mounted
+  assert.equal(mentionMsg.line.classList.contains('ttc-vod-mention-line'), false)
+
+  let mentionRescans = 0
+  const origQuerySelector = mentionMsg.line.querySelector.bind(mentionMsg.line)
+  mentionMsg.line.querySelector = selector => {
+    mentionRescans++
+    return origQuerySelector(selector)
+  }
+
+  // Non-target localized viewer should NOT trigger a full-scroller highlight rescan
+  const normalViewer = env.message('random_viewer', 'hello', '', 'm-viewer')
+  normalViewer.line.querySelector('[data-a-target="chat-message-username"]').textContent = '路人甲'
+  scroller.appendChild(normalViewer.line)
+  env.api.captureMutations([{ addedNodes: [normalViewer.line], target: scroller }], state.history)
+  assert.equal(mentionRescans, 0, 'unrelated localized viewer must not trigger full-scroller highlight rescan')
+
+  // Learning a VIP's localized display name DOES rescan and backfill the mention highlight
+  const vipMsg = env.message('vip_alice', '大家好', 'VIP', 'm-vip')
+  vipMsg.line.querySelector('[data-a-target="chat-message-username"]').textContent = 'AliceVIP'
+  scroller.appendChild(vipMsg.line)
+  env.api.captureMutations([{ addedNodes: [vipMsg.line], target: scroller }], state.history)
+  assert.ok(mentionRescans > 0, 'newly learned VIP target must backfill existing scroller highlights')
+  assert.equal(mentionMsg.line.classList.contains('ttc-vod-mention-line'), true)
+
+  env.api.unmount()
+})
+
+test('Twitch perf: debounced archive writes, audio suspend, scroll filter, off-window dehydration, targeted settings update, and debounced large search', async () => {
+  const database = fakeIndexedDB()
+  const audioEvents = []
+  class SuspendAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start() {},
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+    suspend() {
+      this.state = 'suspended'
+      audioEvents.push('suspend')
+      return Promise.resolve()
+    }
+  }
+  const env = boot({ database, AudioContext: SuspendAudioContext })
+
+  // .ttc-watch-banner must avoid backdrop-filter GPU blur over scrolling chat
+  const styleNode = env.document.head.children.find(child => child.tagName === 'style')
+  assert.ok(styleNode)
+  assert.equal(styleNode.textContent.includes('backdrop-filter'), false)
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await state.history.restorePromise
+
+  // 1. saveRecord debounces multiple writes into one 500ms timer and flushes immediately on hidden
+  for (let i = 0; i < 3; i++) {
+    env.api.captureLine(env.message('mod_a', `batch-${i}`, 'Moderator', `id-${i}`).line, state.history)
+  }
+  assert.equal(database.records.size, 0, 'writes are debounced rather than immediate')
+  const saveTimers = [...env.timers.values()].filter(t => t.delay === 500)
+  assert.equal(saveTimers.length, 1)
+  saveTimers[0].fn()
+  await state.history.writePromise
+  assert.equal(database.records.size, 3)
+
+  env.api.captureLine(env.message('mod_a', 'hidden-flush', 'Moderator', 'id-hidden').line, state.history)
+  assert.equal(database.records.size, 3)
+  env.document.hidden = true
+  env.document.listeners.get('visibilitychange')()
+  await state.history.writePromise
+  assert.equal(database.records.size, 4, 'hiding tab flushes pending archive writes immediately')
+  env.document.hidden = false
+  env.document.listeners.get('visibilitychange')()
+
+  // 2. watchAudioContext suspends after chime finishes
+  assert.equal(env.api.playCommunityWatchSound({ force: true }), true)
+  const suspendTimers = [...env.timers.entries()].filter(([, t]) => t.delay === 1500)
+  assert.equal(suspendTimers.length, 1)
+  env.timers.delete(suspendTimers[0][0])
+  suspendTimers[0][1].fn()
+  assert.deepEqual(audioEvents, ['suspend'])
+
+  // 3. Internal scroll events inside panel/scroller do not schedule panel repositioning
+  state.panel.showPopover = () => {}
+  state.panel.hidePopover = () => {}
+  env.api.setEnabled(state, true)
+  env.flushFrames()
+  const scrollListener = env.listeners.get('scroll')
+  scrollListener({ target: state.list })
+  scrollListener({ target: scroller })
+  assert.equal(env.frames.size, 0, 'internal chat/panel scrolls must not schedule panel reposition')
+  scrollListener({ target: env.document })
+  assert.equal(env.frames.size, 1)
+  env.flushFrames()
+
+  // 4. Off-window live messages dehydrate to _savedTree and rehydrate transparently
+  for (let i = 4; i < 205; i++) {
+    env.api.captureLine(env.message('mod_a', `live-${i}`, 'Moderator', `id-${i}`).line, state.history)
+  }
+  assert.equal(state.history.messages[4]._hasView, false)
+  env.api.renderMessages(state, true)
+  assert.equal(state.history.messages[0]._hasView, false)
+  assert.equal(state.history.messages[0].view.children.at(-1).textContent, 'batch-0')
+  assert.equal(state.history.messages[0]._hasView, true)
+
+  // 5. Updating watchSound-only preference skips scroller rescan and list rebuild
+  let scrollerQueries = 0
+  const origScrollerQsa = scroller.querySelectorAll.bind(scroller)
+  scroller.querySelectorAll = sel => { scrollerQueries++; return origScrollerQsa(sel) }
+  let listClears = 0
+  const origReplaceChildren = state.list.replaceChildren.bind(state.list)
+  state.list.replaceChildren = () => { listClears++; origReplaceChildren() }
+  state.updateSettings({ ...state.history.settings, watchSound: false }, '已靜音')
+  assert.equal(scrollerQueries, 0)
+  assert.equal(listClears, 0)
+
+  // 6. Search debounces at 120ms when > 1000 messages are stored
+  for (let i = 205; i < 1005; i++) {
+    env.api.captureLine(env.message('mod_a', `bulk-${i}`, 'Moderator', `id-${i}`).line, state.history)
+  }
+  env.api.renderMessages(state, true)
+  state.messageSearch.value = 'bulk-999'
+  state.messageSearch.listeners.get('input')()
+  assert.equal(state.count.textContent, '1005 則')
+  const searchTimers = [...env.timers.entries()].filter(([, t]) => t.delay === 120)
+  assert.equal(searchTimers.length, 1)
+  env.timers.delete(searchTimers[0][0])
+  searchTimers[0][1].fn()
+  assert.equal(state.count.textContent, '1 則符合')
+
+  env.api.unmount()
+})

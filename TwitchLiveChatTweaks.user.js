@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.0
+// @version     0.14.1
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠與人數角標脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -39,6 +39,8 @@
   const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
   const IRC_WELCOME_LINE = /^:tmi\.twitch\.tv 001 ([a-z0-9_]{1,25})\b/i
   const MAX_VOD_START_CACHE = 50
+  const SAVE_DEBOUNCE_MS = 500
+  const ARCHIVE_PRUNE_INTERVAL_MS = 10 * 60 * 1000
   const ARCHIVE_DB = 'twitch-live-chat-tweaks-history-v1'
   const pageKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`
   const nowMs = () => typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
@@ -46,8 +48,12 @@
     ? scheduler.yield()
     : new Promise(resolve => setTimeout(resolve, 0)))
   let archiveDatabase = null
+  let lastArchivePruneAt = 0
   let messageOrder = 0
   let anonymousMessage = 0
+  let cachedFiberKey = ''
+  let cachedChannelPath = null
+  let cachedChannelValue = ''
   const MODERATOR_BADGE = '3267646d-33f0-4b17-b3df-f923a41db1d0'
   const VIP_BADGE = 'b817aba4-fad8-49e2-b88a-7cc744dfa6ec'
   const BROADCASTER_BADGE = '5527c58c-fb7d-422d-b71b-f309dcb85cc1'
@@ -310,6 +316,7 @@
   const processIrcMessageData = (raw, target) => {
     trackIrcSocket(target)
     requestIrcMembershipCap(target)
+    if (!raw.includes(' 001 ') && !(raw.includes('#') && / (?:JOIN|PART) #/i.test(raw))) return raw
     const hadTrailingCrlf = raw.endsWith('\r\n')
     const lines = raw.split('\r\n')
     if (hadTrailingCrlf && lines.at(-1) === '') lines.pop()
@@ -404,6 +411,16 @@
   const normalizeUsers = (value) => [...new Set(String(value || '')
     .toLowerCase().split(/[\s,，;；]+/).map(name => name.replace(/^@/, ''))
     .filter(name => /^[a-z0-9_]{1,25}$/.test(name)))]
+  const EMPTY_SET = new Set()
+  const settingsSetCache = new WeakMap()
+  const getLoginSet = (list) => {
+    if (!Array.isArray(list) || !list.length) return EMPTY_SET
+    const cached = settingsSetCache.get(list)
+    if (cached && cached.length === list.length) return cached.set
+    const set = new Set(normalizeUsers(list.join(' ')))
+    settingsSetCache.set(list, { length: list.length, set })
+    return set
+  }
 
   const loginFromHref = href => {
     if (!href) return ''
@@ -429,15 +446,20 @@
   }
 
   const getChannel = () => {
-    const parts = location.pathname.toLowerCase().split('/').filter(Boolean)
-    if (parts[0] === 'popout' && parts[2] === 'chat' && /^[a-z0-9_]{1,25}$/.test(parts[1])) return parts[1]
-    if (parts[0] === 'videos' && /^\d+$/.test(parts[1])) return `vod:${parts[1]}`
-    if (parts.length >= 3 && parts[1] === 'video' && /^\d+$/.test(parts[2]) &&
-      /^[a-z0-9_]{1,25}$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) return `vod:${parts[2]}`
-    if (parts.length === 1 && /^[a-z0-9_]+$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) {
-      return parts[0]
+    const pathname = location.pathname
+    if (pathname === cachedChannelPath) return cachedChannelValue
+    const parts = pathname.toLowerCase().split('/').filter(Boolean)
+    let value = ''
+    if (parts[0] === 'popout' && parts[2] === 'chat' && /^[a-z0-9_]{1,25}$/.test(parts[1])) value = parts[1]
+    else if (parts[0] === 'videos' && /^\d+$/.test(parts[1])) value = `vod:${parts[1]}`
+    else if (parts.length >= 3 && parts[1] === 'video' && /^\d+$/.test(parts[2]) &&
+      /^[a-z0-9_]{1,25}$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) value = `vod:${parts[2]}`
+    else if (parts.length === 1 && /^[a-z0-9_]+$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) {
+      value = parts[0]
     }
-    return ''
+    cachedChannelPath = pathname
+    cachedChannelValue = value
+    return value
   }
 
   const readSavedSettings = () => {
@@ -565,6 +587,7 @@
     transaction.onerror = transaction.onabort = () => reject(transaction.error || new Error('History transaction failed'))
   })
   const pruneArchive = async () => {
+    lastArchivePruneAt = Date.now()
     if (typeof indexedDB === 'undefined') return
     const database = await openArchive()
     const transaction = database.transaction('messages', 'readwrite')
@@ -712,10 +735,11 @@
     if (cleaned.toLowerCase().endsWith(suffix)) return cleaned.slice(0, -suffix.length).trim()
     return cleaned
   }
-  const rememberUser = (history, user, displayName, { moderator = false, broadcaster = false, vip = false, color = '' } = {}) => {
+  const rememberUser = (history, user, displayName, { moderator = false, broadcaster = false, vip = false, color = '' } = {}, settings = null) => {
     const login = normalizeLogin(user)
     if (!history || !login) return false
-    let changed = false
+    let roleChanged = false
+    let nameChanged = false
     if (history.knownRoles) {
       const prev = history.knownRoles.get(login)
       const nextColor = color || prev?.color || ''
@@ -729,7 +753,7 @@
         if (Boolean(prev?.moderator) !== nextRole.moderator ||
           Boolean(prev?.broadcaster) !== nextRole.broadcaster ||
           Boolean(prev?.vip) !== nextRole.vip) {
-          changed = true
+          roleChanged = true
         }
         history.knownRoles.delete(login)
         history.knownRoles.set(login, nextRole)
@@ -742,7 +766,7 @@
           }
         }
       } else {
-        if (prev && (prev.moderator || prev.broadcaster || prev.vip)) changed = true
+        if (prev && (prev.moderator || prev.broadcaster || prev.vip)) roleChanged = true
         history.knownRoles.delete(login)
       }
     }
@@ -750,7 +774,7 @@
       const cleanName = stripLoginSuffix(displayName, login)
       const lower = cleanName.toLowerCase()
       if (cleanName && lower !== login) {
-        if (history.displayNames.get(lower) !== login) changed = true
+        if (history.displayNames.get(lower) !== login) nameChanged = true
         history.displayNames.delete(lower)
         history.displayNames.set(lower, login)
         if (history.displayNames.size > MAX_DISPLAY_NAMES) {
@@ -758,7 +782,13 @@
         }
       }
     }
-    return changed
+    if (!settings) return roleChanged || nameChanged
+    return roleChanged || (nameChanged && matchesTarget({
+      user: login,
+      moderator: Boolean(moderator),
+      broadcaster: Boolean(broadcaster),
+      vip: Boolean(vip),
+    }, settings))
   }
   const archiveRecord = (history, record) => ({
     scope: history.scope, storageId: record.storageId, id: record.id, user: record.user,
@@ -1038,22 +1068,9 @@
     }
     return row
   }
-  const restoreRecord = (saved, history = null) => {
-    if (saved.tree?.tag !== 'div' || !treeHasTime(saved.tree)) return null
-    const stripReply = Boolean(history?.channel?.startsWith('vod:') || saved.reply?.inferred === true)
-    const reply = stripReply ? null : sanitizeReply(saved.reply)
-    const savedTree = stripReply && saved.reply ? stripReplyFromTree(saved.tree) : saved.tree
-    const vodOffset = hasVodOffset(saved) ? Math.floor(saved.vodOffset) : null
-    const broadcastAt = Number.isFinite(saved.broadcastAt) ? saved.broadcastAt : null
-    const authorMeta = treeAuthorMeta(savedTree)
-    const record = { id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
-      vodOffset, broadcastAt,
-      order: Number.isSafeInteger(saved.order) ? saved.order : 0,
-      moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
-      reply,
-      fingerprint: saved.fingerprint, retained: true,
-      _savedTree: savedTree, _hydratedView: null, _hasView: false,
-      _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history }
+  const installLazyView = (record, history = null) => {
+    if (history) record._history = history
+    if (Object.getOwnPropertyDescriptor(record, 'view')?.get) return record
     Object.defineProperty(record, 'view', {
       configurable: true,
       enumerable: true,
@@ -1084,6 +1101,42 @@
     })
     return record
   }
+  const dehydrateRecord = (record, history = null) => {
+    if (!record || record.renderedView || record._hasView === false) return false
+    const currentView = record._hydratedView || Object.getOwnPropertyDescriptor(record, 'view')?.value || null
+    if (!currentView) return false
+    const tree = record._savedTree || archiveTree(currentView)
+    if (!tree) return false
+    const authorNode = [...(currentView.children || [])].find(child => child.tagName?.toLowerCase() === 'strong')
+    if (!record._authorName && authorNode) record._authorName = authorNode.textContent || ''
+    if (!record._authorColor && authorNode) record._authorColor = authorNode.style?.color || ''
+    viewDates.delete(currentView)
+    rowAnchorKeys.delete(currentView)
+    record._savedTree = tree
+    record._hydratedView = null
+    record._hasView = false
+    record._history = history || record._history || null
+    installLazyView(record, record._history)
+    return true
+  }
+  const restoreRecord = (saved, history = null) => {
+    if (saved.tree?.tag !== 'div' || !treeHasTime(saved.tree)) return null
+    const stripReply = Boolean(history?.channel?.startsWith('vod:') || saved.reply?.inferred === true)
+    const reply = stripReply ? null : sanitizeReply(saved.reply)
+    const savedTree = stripReply && saved.reply ? stripReplyFromTree(saved.tree) : saved.tree
+    const vodOffset = hasVodOffset(saved) ? Math.floor(saved.vodOffset) : null
+    const broadcastAt = Number.isFinite(saved.broadcastAt) ? saved.broadcastAt : null
+    const authorMeta = treeAuthorMeta(savedTree)
+    const record = { id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
+      vodOffset, broadcastAt,
+      order: Number.isSafeInteger(saved.order) ? saved.order : 0,
+      moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
+      reply,
+      fingerprint: saved.fingerprint, retained: true,
+      _savedTree: savedTree, _hydratedView: null, _hasView: false,
+      _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history }
+    return installLazyView(record, history)
+  }
   const updateArchiveStatus = history => {
     if (mounted?.history !== history || !mounted.panel) return
     const status = $('.ttc-history-status', mounted.panel)
@@ -1096,6 +1149,10 @@
   }
 
   const flushHistory = async history => {
+    if (history.saveTimer) {
+      clearTimeout(history.saveTimer)
+      history.saveTimer = 0
+    }
     if (!history.archiveReady || history.archiveError) return
     if (history.writePromise) {
       try { await history.writePromise } catch (_) {}
@@ -1143,9 +1200,11 @@
     const saved = archiveRecord(history, record)
     history.deleteQueue.delete(record.storageId)
     history.saveQueue.set(record.storageId, saved)
-    if (history.saveScheduled) return
-    history.saveScheduled = true
-    Promise.resolve().then(() => { history.saveScheduled = false; return flushHistory(history) })
+    if (history.saveTimer) return
+    history.saveTimer = setTimeout(() => {
+      history.saveTimer = 0
+      flushHistory(history)
+    }, SAVE_DEBOUNCE_MS)
   }
   const restoreHistory = async history => {
     if (typeof indexedDB === 'undefined') {
@@ -1287,7 +1346,9 @@
       if (history.messages.length !== before) changed = true
     }
     if (changed && mounted?.history.enabled) renderMessages(mounted)
-    pruneArchive().catch(() => {})
+    if (changed || !lastArchivePruneAt || Date.now() - lastArchivePruneAt >= ARCHIVE_PRUNE_INTERVAL_MS) {
+      pruneArchive().catch(() => {})
+    }
   }
 
   const ensureVodStartTime = async history => {
@@ -1308,7 +1369,7 @@
       history = {
         channel, settings: loadSettings(channel), vodStartTime: null, messages: [], nodes: new WeakMap(),
         scope: channel, ids: new Map(), byStorageId: new Map(), knownRoles: new Map(), displayNames: new Map(),
-        saveQueue: new Map(), deleteQueue: new Set(),
+        saveQueue: new Map(), deleteQueue: new Set(), saveTimer: 0,
         archiveReady: false, archiveError: false,
         enabled: false, follow: true, search: '', dirty: new Set(), removed: new Set(),
       }
@@ -1328,11 +1389,22 @@
     return history
   }
 
-  const readFiberMessage = (line, expectedUser = '') => {
+  const getReactFiber = line => {
+    if (!line || typeof line !== 'object') return null
+    if (cachedFiberKey && line[cachedFiberKey]) return line[cachedFiberKey]
+    for (const key of Object.keys(line)) {
+      if (key.startsWith('__reactFiber') || key.startsWith('__reactInternalInstance')) {
+        cachedFiberKey = key
+        return line[key]
+      }
+    }
+    return null
+  }
+
+  const readFiberMessage = (line, expectedUser = '', fiber = getReactFiber(line)) => {
     try {
-      const key = Object.keys(line).find(name => name.startsWith('__reactFiber') || name.startsWith('__reactInternalInstance'))
-      if (!key) return null
-      let current = line[key]
+      if (!fiber) return null
+      let current = fiber
       for (let step = 0; step < 20 && current; step++) {
         const message = current.memoizedProps?.message || current.memoizedProps?.msg
         if (message && typeof message === 'object') {
@@ -1350,6 +1422,17 @@
   }
 
   const readDomReply = (line, authorContainer, body) => {
+    const hasReplyAttr = Boolean(
+      line.getAttribute?.('data-reply-parent-id') ||
+      line.getAttribute?.('data-parent-msg-id') ||
+      line.getAttribute?.('data-reply-parent-user') ||
+      line.getAttribute?.('data-parent-user-login') ||
+      line.getAttribute?.('data-reply-parent-display-name') ||
+      line.getAttribute?.('data-reply-parent-text')
+    )
+    if (!hasReplyAttr && !$('[data-a-target="chat-line-reply"], [data-test-selector="chat-reply-quote"], .chat-line__reply, .reply-line, p', line)) {
+      return null
+    }
     const ignored = node => Boolean(
       !node ||
       authorContainer?.contains?.(node) ||
@@ -1446,14 +1529,13 @@
     return mentions
   }
 
-  const readVodMeta = (line, expectedUser = '') => {
+  const readVodMeta = (line, expectedUser = '', fiber = getReactFiber(line)) => {
     let id = ''
     let vodOffset = null
     let broadcastAt = null
     let mentions = []
     try {
-      const key = Object.keys(line).find(name => name.startsWith('__reactFiber') || name.startsWith('__reactInternalInstance'))
-      let current = key ? line[key] : null
+      let current = fiber || null
       for (let step = 0; step < 20 && current; step++, current = current.return) {
         const props = current.memoizedProps
         if (!props || typeof props !== 'object') continue
@@ -1539,15 +1621,16 @@
       (badge.getAttribute('src') || '').includes(VIP_BADGE) ||
       (badge.getAttribute('srcset') || '').includes(VIP_BADGE) ||
       /^(vip|vip\s*(?:徽章|バッジ))$/i.test((badge.getAttribute('alt') || '').trim()))
-    const fiberMsg = readFiberMessage(line, user)
-    const vodLine = Boolean(isVod || line.matches?.('.vod-message') || line.closest?.('.video-chat'))
-    const vodMeta = vodLine ? readVodMeta(line, user) : null
+    const fiber = getReactFiber(line)
+    const fiberMsg = readFiberMessage(line, user, fiber)
+    const vodLine = Boolean(isVod || line.matches?.('.vod-message') || (!(history?.channel && !history.channel.startsWith('vod:')) && line.closest?.('.video-chat')))
+    const vodMeta = vodLine ? readVodMeta(line, user, fiber) : null
     const id = line.getAttribute('data-id') || line.getAttribute('data-message-id') || line.getAttribute('data-a-id') || line.id ||
       (typeof fiberMsg?.id === 'string' ? fiberMsg.id : '') ||
       vodMeta?.id ||
       ''
     const rawReply = fiberMsg?.reply && typeof fiberMsg.reply === 'object' ? fiberMsg.reply : null
-    const domReply = readDomReply(line, authorContainer, body)
+    const domReply = vodLine ? null : readDomReply(line, authorContainer, body)
     let reply = null
     if (!vodLine && (rawReply || domReply)) {
       const parentId = String(rawReply?.parentMsgId || domReply?.parentId || '').trim()
@@ -1590,8 +1673,8 @@
     return history?.displayNames?.get(clean.toLowerCase()) || normalizeLogin(clean) || ''
   }
 
-  const isVodNativeLine = (line, history) => {
-    if (!history?.channel || !line || line.closest?.('.ttc-panel')) return false
+  const isVodNativeLine = (line, history, skipPanelCheck = false) => {
+    if (!history?.channel || !line || (!skipPanelCheck && line.closest?.('.ttc-panel'))) return false
     if (history.channel.startsWith('vod:')) {
       return Boolean(line.matches?.('.vod-message') || line.closest?.('.video-chat'))
     }
@@ -1612,11 +1695,11 @@
 
   const VOD_HIGHLIGHT_CLASSES = ['ttc-vod-target-line', 'ttc-vod-mention-line']
 
-  const applyVodMentionHighlight = (line, message, owner, history) => {
+  const applyVodMentionHighlight = (line, message, owner, history, skipPanelCheck = false) => {
     if (!line?.classList) return false
-    const nativeLine = isVodNativeLine(line, history) && Boolean(history?.settings)
+    const nativeLine = isVodNativeLine(line, history, skipPanelCheck) && Boolean(history?.settings)
     const isTarget = Boolean(nativeLine && message && matchesTarget(message, history.settings))
-    const notExcluded = Boolean(message && !(history.settings.excludedUsers || []).includes(message.user))
+    const notExcluded = Boolean(message && !getLoginSet(history.settings.excludedUsers).has(message.user))
     const mentionsTarget = Boolean(
       message?.mentions?.length &&
       message.mentions.some(mentionText => matchesVodMentionTarget(mentionText, message.user, owner, history))
@@ -1636,10 +1719,10 @@
     const isVod = history.channel.startsWith('vod:')
     const owner = isVod ? getVodOwner() : history.channel
     const lines = new Set()
-    collectMessageLines(root, lines)
+    collectMessageLines(root, lines, root.parentElement || null)
     for (const line of lines) {
       const message = readMessage(line, owner, history, isVod)
-      if (message) applyVodMentionHighlight(line, message, owner, history)
+      if (message) applyVodMentionHighlight(line, message, owner, history, true)
       else for (const cls of VOD_HIGHLIGHT_CLASSES) line.classList?.remove(cls)
     }
   }
@@ -1654,11 +1737,11 @@
 
   const matchesTarget = (target, settings) =>
     Boolean(target?.user) &&
-    !(settings.excludedUsers || []).includes(target.user) && Boolean(
+    !getLoginSet(settings.excludedUsers).has(target.user) && Boolean(
       (settings.moderators && target.moderator) ||
       (settings.broadcaster && target.broadcaster) ||
       (settings.vip && target.vip) ||
-      (settings.users || []).includes(target.user)
+      getLoginSet(settings.users).has(target.user)
     )
 
   const isReplyToActiveTarget = (reply, settings) =>
@@ -1673,7 +1756,7 @@
     settings.replies !== false && isReplyToActiveTarget(reply, settings)
 
   const matchesFilter = (message, settings) =>
-    !(settings.excludedUsers || []).includes(message.user) &&
+    !getLoginSet(settings.excludedUsers).has(message.user) &&
     (matchesTarget(message, settings) || matchesReplyTarget(message.reply, settings))
 
   const makeMessageView = (message, createdAt = Date.now(), vodOffset = message.vodOffset ?? null, history = null, broadcastAt = message.broadcastAt ?? null) => {
@@ -1691,7 +1774,7 @@
       else applyVodTime(time, row, vodOffset)
     } else {
       const date = new Date(createdAt)
-      time.textContent = date.toLocaleTimeString('zh-TW', { hour12: false })
+      time.textContent = formatClockTime(createdAt)
       time.setAttribute('datetime', date.toISOString())
       time.setAttribute('title', `${formatDateKey(createdAt)} ${time.textContent}`)
       viewDates.set(row, formatDateKey(createdAt))
@@ -1735,8 +1818,8 @@
       broadcaster: message.broadcaster,
       vip: message.vip,
       color: message.author.style?.color || '',
-    })
-    applyVodMentionHighlight(line, message, owner, history)
+    }, history.settings)
+    applyVodMentionHighlight(line, message, owner, history, true)
     if (learned) {
       if (deferResync) history.mentionResyncNeeded = true
       else syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
@@ -1779,6 +1862,10 @@
       const tail = history.messages.at(-1)
       history.messages.push(record)
       if (hasVodOffset(record) && tail && compareRecords(record, tail) < 0) history.messages.sort(compareRecords)
+      if (mounted?.history === history && history.messages.length > RENDER_BATCH_SIZE) {
+        const old = history.messages[history.messages.length - RENDER_BATCH_SIZE - 1]
+        if (old && !old.renderedView) dehydrateRecord(old, history)
+      }
     }
     history.nodes.set(line, record)
     if (message.id) history.ids.set(message.id, record)
@@ -1798,29 +1885,29 @@
     if (record.renderedView) history.removed.add(record)
   }
 
-  const rootMessageLine = node => {
-    let current = node?.closest?.(MESSAGE_SELECTOR)
-    while (current?.parentElement) {
-      const upper = current.parentElement.closest?.(MESSAGE_SELECTOR)
-      if (!upper) break
-      current = upper
+  const rootMessageLine = (node, stopAt = null) => {
+    let found = null
+    let anc = node
+    while (anc && anc !== stopAt && anc.nodeType === 1) {
+      if (anc.matches?.(MESSAGE_SELECTOR)) found = anc
+      anc = anc.parentElement
     }
-    return current || null
+    return found
   }
 
-  const collectMessageLines = (node, lines) => {
+  const collectMessageLines = (node, lines, stopAt = null) => {
     if (node.nodeType !== 1 || node.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-watch-toast-region')) return
-    const line = rootMessageLine(node)
+    const line = rootMessageLine(node, stopAt)
     if (line) lines.add(line)
     else for (const child of $$(MESSAGE_SELECTOR, node)) {
-      const root = rootMessageLine(child)
+      const root = rootMessageLine(child, stopAt)
       if (root) lines.add(root)
     }
   }
 
   const captureTree = (node, history) => {
     const lines = new Set()
-    collectMessageLines(node, lines)
+    collectMessageLines(node, lines, node?.parentElement || null)
     history.mentionResyncNeeded = false
     let changed = false
     for (const line of lines) changed = captureLine(line, history, true, false) || changed
@@ -1833,11 +1920,12 @@
 
   const captureMutations = (mutations, history) => {
     const lines = new Set()
+    const stopAt = mounted?.history === history ? mounted.scroller : null
     for (const mutation of mutations) {
-      for (const node of mutation.addedNodes || []) collectMessageLines(node, lines)
+      for (const node of mutation.addedNodes || []) collectMessageLines(node, lines, stopAt)
       const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
       if (target?.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-watch-toast-region')) continue
-      const line = rootMessageLine(target)
+      const line = rootMessageLine(target, stopAt)
       if (line) lines.add(line)
     }
     // Snapshot data now, even in background tabs: native renderers may be
@@ -2356,6 +2444,10 @@
       }
       const start = Math.max(0, matching.length - state.renderLimit)
       renderRecords = start > 0 ? matching.slice(start) : matching
+      const shownSet = new Set(renderRecords)
+      for (const record of history.messages) {
+        if (!shownSet.has(record)) dehydrateRecord(record, history)
+      }
       state.totalVisibleCount = matching.length
       state.renderedCount = renderRecords.length
       state.visibleCount = matching.length
@@ -2616,6 +2708,7 @@
       record.orphanParentKey = ''
       record.targetReplyRefId = ''
       if (record._hasView !== false) record.view?.classList?.remove('ttc-has-replies')
+      if (!state.history.enabled) dehydrateRecord(record, state.history)
     }
     state.targetReplyRefs?.clear()
     state.inSearchMode = false
@@ -2649,6 +2742,7 @@
   let openTooltipState = null
   let tooltipDismissBound = false
   let watchAudioContext = null
+  let watchAudioSuspendTimer = 0
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -2658,6 +2752,23 @@
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && openTooltipState) hideTooltip(openTooltipState)
     })
+  }
+
+  const clearWatchAudioSuspendTimer = () => {
+    if (!watchAudioSuspendTimer) return
+    clearTimeout(watchAudioSuspendTimer)
+    watchAudioSuspendTimer = 0
+  }
+
+  const scheduleWatchAudioSuspend = ctx => {
+    clearWatchAudioSuspendTimer()
+    if (!ctx || typeof ctx.suspend !== 'function') return
+    watchAudioSuspendTimer = setTimeout(() => {
+      watchAudioSuspendTimer = 0
+      if (watchAudioContext === ctx && ctx.state === 'running') {
+        Promise.resolve(ctx.suspend()).catch(() => {})
+      }
+    }, 1500)
   }
 
   const scheduleWatchChime = ctx => {
@@ -2677,11 +2788,13 @@
       osc.start(now + offset)
       osc.stop(now + offset + duration + 0.01)
     }
+    scheduleWatchAudioSuspend(ctx)
   }
 
   const playCommunityWatchSound = ({ force = false } = {}) => {
     if (!force && (mounted?.history?.settings || globalSettings)?.watchSound === false) return false
     try {
+      clearWatchAudioSuspendTimer()
       const AudioCtx = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) ||
         (typeof globalThis !== 'undefined' && (globalThis.AudioContext || globalThis.webkitAudioContext)) || null
       if (typeof AudioCtx !== 'function') return false
@@ -2743,8 +2856,7 @@
 
   const recomputeWatchMatches = (watchState, settings) => {
     if (!watchState) return []
-    const watchUsers = normalizeUsers((settings?.watchUsers || []).join(' '))
-    const watchSet = new Set(watchUsers)
+    const watchSet = getLoginSet(settings?.watchUsers)
     const now = Date.now()
     for (const login of [...watchState.notifiedOnline]) {
       if (!watchSet.has(login)) watchState.notifiedOnline.delete(login)
@@ -2757,12 +2869,12 @@
     for (const login of [...watchState.ircOnline]) {
       if (!watchSet.has(login)) watchState.ircOnline.delete(login)
     }
-    if (!watchUsers.length) {
+    if (!watchSet.size) {
       watchState.online = []
       return watchState.online
     }
     const matches = []
-    for (const login of watchUsers) {
+    for (const login of watchSet) {
       const seen = watchState.chatSeen.get(login)
       const isMod = watchState.moderators.has(login)
       const isVip = watchState.vips.has(login)
@@ -3238,6 +3350,15 @@
     scheduleWatchToastDismiss(state)
   }
 
+  const syncWatchBarActive = state => {
+    if (!state?.watchBar) return
+    const currentSearch = normalizeSearch(state.history?.search)
+    for (const chip of state.watchBar.children || []) {
+      const login = chip.getAttribute?.('data-watch-login') || ''
+      if (login) chip.setAttribute('aria-pressed', String(currentSearch === login))
+    }
+  }
+
   const renderCommunityWatchBadge = state => {
     if (!state?.history) return
     const online = getWatchOnlineList(state)
@@ -3281,6 +3402,7 @@
         const chip = element('button', {
           type: 'button',
           class: 'ttc-watch-chip',
+          'data-watch-login': item.login,
           'aria-pressed': String(active),
           title: `搜尋 ${item.login} 的發言`,
         }, [
@@ -3304,14 +3426,13 @@
 
   hasActiveWatchUsers = () => {
     const activeSettings = mounted?.history?.settings || globalSettings
-    return normalizeUsers((activeSettings?.watchUsers || []).join(' ')).length > 0
+    return getLoginSet(activeSettings?.watchUsers).size > 0
   }
 
   noteWatchChatSpeech = (message, history) => {
     const channel = history?.channel || ''
     if (!message?.user || !channel || channel.startsWith('vod:')) return
-    const watchUsers = normalizeUsers((history.settings?.watchUsers || []).join(' '))
-    if (!watchUsers.includes(message.user)) return
+    if (!getLoginSet(history.settings?.watchUsers).has(message.user)) return
     const watchState = getCommunityWatchState(channel)
     if (!watchState) return
     const now = Date.now()
@@ -3333,11 +3454,11 @@
   onIrcMembershipEvent = (channel, login, verb) => {
     if (!channel || channel.startsWith('vod:') || !login) return
     const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
-    const watchUsers = normalizeUsers((activeSettings?.watchUsers || []).join(' '))
+    const watchSet = getLoginSet(activeSettings?.watchUsers)
     const watchState = getCommunityWatchState(channel)
     if (!watchState) return
     if (verb === 'JOIN') {
-      if (!watchUsers.includes(login)) return
+      if (!watchSet.has(login)) return
       watchState.ircOnline.add(login)
     } else if (verb === 'PART') {
       if (!watchState.ircOnline.delete(login)) return
@@ -3509,7 +3630,10 @@
     if (!rect) return
     const rectBottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.top + rect.height
     const header = state.header?.getBoundingClientRect?.()
-    const input = state.stream && $('.chat-input', state.stream)?.getBoundingClientRect?.()
+    if (state.stream && (!state.chatInput || state.chatInput.isConnected === false || !state.chatInput.parentElement)) {
+      state.chatInput = $('.chat-input', state.stream)
+    }
+    const input = state.chatInput?.getBoundingClientRect?.()
     const hostBottom = hostRect && hostRect.height > 0
       ? (Number.isFinite(hostRect.bottom) ? hostRect.bottom : hostRect.top + hostRect.height)
       : 0
@@ -3519,7 +3643,10 @@
       : (hostBottom >= top ? Math.min(rectBottom, hostBottom) : rectBottom)
     const width = Math.max(0, rect.width)
     const height = Math.max(0, bottom - top)
-    if (width === 0 || height === 0) {
+    const boxKey = width === 0 || height === 0 ? 'hidden' : `${rect.left}|${top}|${width}|${height}`
+    if (state._panelBoxKey === boxKey) return
+    state._panelBoxKey = boxKey
+    if (boxKey === 'hidden') {
       Object.assign(state.panel.style, {
         position: 'fixed', inset: 'auto', margin: '0',
         left: '0px', top: '0px', width: '0px', height: '0px',
@@ -3549,6 +3676,7 @@
     if (!enabled) {
       if (state.inTopLayer) { try { panel.hidePopover() } catch (_) {} }
       state.inTopLayer = false
+      state._panelBoxKey = ''
       state.layerObserver?.disconnect()
       state.layerObserver = null
       state.layoutObserver?.disconnect()
@@ -3843,8 +3971,13 @@
       state.history.search = state.messageSearch.value
       state.readerScrollIntent = false
       state.history.follow = true
-      renderCommunityWatchBadge(state)
-      if (state.history.enabled) renderMessages(state, true)
+      syncWatchBarActive(state)
+      clearTimeout(state.searchTimer)
+      state.searchTimer = 0
+      if (!state.history.enabled) return
+      const run = () => renderMessages(state, true)
+      if (!state.history.search.trim() || state.history.messages.length <= 1000) run()
+      else state.searchTimer = setTimeout(() => { state.searchTimer = 0; if (mounted === state && state.history.enabled) run() }, 120)
     })
     const moderators = $('[name="moderators"]', panel)
     const broadcaster = $('[name="broadcaster"]', panel)
@@ -3857,20 +3990,32 @@
     replies.checked = state.history.settings.replies
     state.status = $('.ttc-target-status', panel)
     state.targetMode = 'include'
+    const listEqual = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]))
     state.updateSettings = (settings, message = '') => {
+      const prev = state.history.settings || {}
+      const vodModeChanged = normalizeVodTimeMode(prev.vodTimeMode) !== normalizeVodTimeMode(settings.vodTimeMode)
+      const filterChanged = Boolean(prev.moderators) !== Boolean(settings.moderators) ||
+        Boolean(prev.broadcaster) !== Boolean(settings.broadcaster) ||
+        Boolean(prev.vip) !== Boolean(settings.vip) ||
+        (prev.replies !== false) !== (settings.replies !== false) ||
+        !listEqual(prev.users, settings.users) ||
+        !listEqual(prev.excludedUsers, settings.excludedUsers)
+      const watchUsersChanged = !listEqual(prev.watchUsers, settings.watchUsers)
       state.history.settings = settings
       const saved = saveSettings(state.history)
-      for (const item of histories.values()) syncHistoryTimes(item)
+      if (vodModeChanged) for (const item of histories.values()) syncHistoryTimes(item)
       showTargetStatus(state, saved ? message : '此瀏覽器無法儲存設定；設定僅保留至本次頁面結束。')
       renderTargets(state)
       renderVodTimeMode(state)
-      syncCommunityWatch(state)
+      if (watchUsersChanged) syncCommunityWatch(state)
       if (normalizeVodTimeMode(settings.vodTimeMode) === 'broadcast' &&
         state.history.channel.startsWith('vod:') && !Number.isFinite(state.history.vodStartTime)) {
         ensureVodStartTime(state.history)
       }
-      captureTree(state.scroller, state.history)
-      if (state.history.enabled) renderMessages(state, true)
+      if (filterChanged || vodModeChanged) {
+        captureTree(state.scroller, state.history)
+        if (state.history.enabled) renderMessages(state, true)
+      }
     }
     const setVodTimeMode = mode => {
       const nextMode = normalizeVodTimeMode(mode)
@@ -4034,6 +4179,10 @@
     hideTooltip(mounted)
     stopCommunityWatchTimer(mounted)
     clearWatchPulseTimer(mounted)
+    clearWatchAudioSuspendTimer()
+    if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
+      Promise.resolve(watchAudioContext.suspend()).catch(() => {})
+    }
     dismissWatchToast(mounted)
     mounted.watchToastRegion?.remove()
     mounted.watchBanner?.remove()
@@ -4041,6 +4190,7 @@
     mounted.openReplyThreads?.clear()
     setPanelLayer(mounted, false)
     clearTimeout(mounted.statusTimer)
+    clearTimeout(mounted.searchTimer)
     mounted.observer.disconnect()
     mounted.button.remove()
     mounted.tooltip?.remove()
@@ -4264,7 +4414,7 @@
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
-      .ttc-watch-banner { position: absolute; top: 6px; inset-inline: 8px; z-index: 20; display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 4px 8px; border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 8px; color: var(--color-text-base, #efeff1); background: rgba(24, 24, 27, 0.92); backdrop-filter: blur(6px); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); font-size: 11px; line-height: 1.3; pointer-events: auto; }
+      .ttc-watch-banner { position: absolute; top: 6px; inset-inline: 8px; z-index: 20; display: flex; align-items: center; gap: 6px; min-inline-size: 0; padding: 4px 8px; border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 8px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); font-size: 11px; line-height: 1.3; pointer-events: auto; }
       .ttc-watch-banner-label { flex-shrink: 0; font-weight: 700; color: #4ade80; }
       .ttc-watch-banner-list { display: flex; align-items: center; gap: 4px; flex: 1; min-inline-size: 0; flex-wrap: wrap; }
       .ttc-watch-banner-close { flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 20px; text-align: center; cursor: pointer; }
@@ -4323,8 +4473,18 @@
     window.addEventListener('storage', event => {
       if (event.key === STORAGE_KEY || event.key === null) syncSettings()
     })
+    const handleViewportScroll = event => {
+      if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen && !mounted.watchToast)) return
+      const target = event?.target
+      if (target && target.nodeType === 1 && (
+        mounted.panel?.contains?.(target) ||
+        mounted.scroller?.contains?.(target) ||
+        mounted.stream?.contains?.(target)
+      )) return
+      schedulePanelPosition()
+    }
     window.addEventListener('resize', schedulePanelPosition)
-    window.addEventListener('scroll', schedulePanelPosition, true)
+    window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
     document.addEventListener('fullscreenchange', schedulePanelPosition)
     const observer = new MutationObserver(mutations => {
       if (mounted?.button.isConnected && mounted.panel.isConnected &&
@@ -4336,21 +4496,42 @@
     })
     observer.observe(document.body, { childList: true, subtree: true })
     window.addEventListener('popstate', scheduleRefresh)
+    try {
+      const hist = window.history || (typeof history !== 'undefined' ? history : null)
+      if (hist && typeof hist.pushState === 'function' && !hist.pushState.__ttcNavHook) {
+        const wrapNav = orig => {
+          const wrapped = function (...args) {
+            const ret = orig.apply(this, args)
+            scheduleRefresh()
+            return ret
+          }
+          wrapped.__ttcNavHook = true
+          return wrapped
+        }
+        hist.pushState = wrapNav(hist.pushState)
+        if (typeof hist.replaceState === 'function' && !hist.replaceState.__ttcNavHook) {
+          hist.replaceState = wrapNav(hist.replaceState)
+        }
+      }
+    } catch (_) {}
     document.addEventListener('visibilitychange', () => {
       handleMessageVisibility()
       if (document.hidden) {
         if (mounted) stopCommunityWatchTimer(mounted)
+        for (const history of histories.values()) {
+          if (history.saveQueue?.size || history.deleteQueue?.size) flushHistory(history).catch(() => {})
+        }
       } else {
         pruneHistories()
         if (mounted) syncCommunityWatch(mounted)
       }
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
-    setInterval(pruneHistories, 60000)
+    setInterval(() => { if (!document.hidden) pruneHistories() }, 60000)
     // Twitch's SPA can reuse the same chat nodes on pushState without adding DOM.
     let lastPath = location.pathname
     setInterval(() => {
-      if (lastPath === location.pathname) return
+      if (document.hidden || lastPath === location.pathname) return
       lastPath = location.pathname
       scheduleRefresh()
     }, 1000)

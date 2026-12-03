@@ -2376,3 +2376,106 @@ test('YouTube Music: classic ytmusic-player-bar fallback updates playerApi_, sli
   assert.equal(badge.textContent, '35%')
   assert.equal(badge.style.display, 'block')
 })
+
+test('Twitch: lazy screenshot worker lifecycle, connected button fast-path, VOD chat observer skip, and AudioContext suspend', async () => {
+  const env = boot(scripts[1])
+  let suspends = 0
+  let resumes = 0
+  let contextState = 'running'
+  const sources = []
+  env.window.AudioContext = class {
+    constructor() { this.destination = {}; this.state = contextState }
+    suspend() { suspends++; contextState = 'suspended'; this.state = 'suspended'; return Promise.resolve() }
+    resume() { resumes++; contextState = 'running'; this.state = 'running'; return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createMediaElementSource(video) {
+      const source = { video, connect() {}, disconnect() {} }
+      sources.push(source)
+      return source
+    }
+  }
+
+  const player = new env.Element()
+  player.setAttribute('data-a-target', 'video-player')
+  const video = player.appendChild(new env.Element('video'))
+  Object.assign(video, { volume: 0.5, currentSrc: 'blob:https://www.twitch.tv/live-1', muted: false, isConnected: true })
+  video.closest = () => player
+  const controls = player.appendChild(new env.Element())
+  const slot = controls.appendChild(new env.Element())
+  const wrapper = slot.appendChild(new env.Element())
+  const theater = wrapper.appendChild(new env.Element('button'))
+  theater.setAttribute('data-a-target', 'player-theatre-mode-button')
+  player.queries.set('video', video)
+  env.selectors.set('[data-a-target="video-player"]', [player])
+
+  let theaterQueries = 0
+  const origQsa = player.querySelectorAll.bind(player)
+  player.querySelectorAll = selector => {
+    if (selector.includes('player-theatre-mode-button')) theaterQueries++
+    return origQsa(selector)
+  }
+
+  // Injecting button must NOT spawn a background screenshot worker eagerly
+  env.api.refresh()
+  assert.equal(env.worker(), undefined)
+  assert.equal(env.timers.size, 0)
+  assert.equal(theaterQueries, 1)
+
+  // Subsequent refresh skips re-querying theater button while screenshot slot stays connected
+  env.api.refresh()
+  assert.equal(theaterQueries, 1)
+
+  const screenshotBtn = controls.children[0].children[0].children[0]
+  assert.equal(screenshotBtn.dataset.twitchPlayerTweaks, 'screenshot')
+
+  // Hovering warms worker; leaving terminates it
+  screenshotBtn.dispatchEvent({ type: 'mouseenter' })
+  const hoveredWorker = env.worker()
+  assert.ok(hoveredWorker && !hoveredWorker.terminated)
+  screenshotBtn.dispatchEvent({ type: 'mouseleave' })
+  assert.equal(hoveredWorker.terminated, true)
+
+  // Focusing warms worker; blurring terminates it
+  screenshotBtn.dispatchEvent({ type: 'focus' })
+  const focusedWorker = env.worker()
+  assert.ok(focusedWorker && focusedWorker !== hoveredWorker && !focusedWorker.terminated)
+  screenshotBtn.dispatchEvent({ type: 'blur' })
+  assert.equal(focusedWorker.terminated, true)
+
+  // Encoding uses worker, terminates it upon completion, and leaves zero timers; second encode works too
+  const blob1 = await env.api.encode({ videoWidth: 1920, videoHeight: 1080 })
+  assert.ok(blob1.workerPng)
+  assert.equal(env.worker().terminated, true)
+  assert.equal(env.timers.size, 0)
+
+  const blob2 = await env.api.encode({ videoWidth: 1920, videoHeight: 1080 })
+  assert.ok(blob2.workerPng)
+  assert.equal(env.worker().terminated, true)
+  assert.equal(env.timers.size, 0)
+
+  // body MutationObserver ignores .video-chat (VOD chat) subtree churn
+  const vodChat = Object.assign(new env.Element('div'), { className: 'video-chat', nodeType: 1 })
+  const vodLine = vodChat.appendChild(Object.assign(new env.Element('div'), { nodeType: 1 }))
+  const vodSpan = Object.assign(new env.Element('span'), { nodeType: 1 })
+  env.observers[0].callback([{ type: 'childList', target: vodLine, addedNodes: [vodSpan], removedNodes: [] }])
+  assert.equal(env.timers.size, 0)
+
+  // Disconnecting all active players suspends AudioContext; new player resumes it
+  env.api.changeVolume({ deltaY: -1, ctrlKey: false, preventDefault() {}, stopPropagation() {} }, player)
+  assert.equal(sources.length, 1)
+  assert.equal(suspends, 0)
+  env.selectors.set('[data-a-target="video-player"]', [])
+  env.api.refresh()
+  assert.equal(suspends, 1)
+  assert.equal(contextState, 'suspended')
+
+  const nextPlayer = new env.Element()
+  const nextVideo = nextPlayer.appendChild(new env.Element('video'))
+  Object.assign(nextVideo, { volume: 0.4, currentSrc: 'blob:https://www.twitch.tv/live-2', muted: false, isConnected: true })
+  nextVideo.closest = () => nextPlayer
+  nextPlayer.queries.set('video', nextVideo)
+  env.selectors.set('[data-a-target="video-player"]', [nextPlayer])
+  env.api.refresh()
+  assert.ok(resumes >= 1)
+  assert.equal(contextState, 'running')
+})
