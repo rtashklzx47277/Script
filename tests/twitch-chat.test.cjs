@@ -1037,6 +1037,7 @@ test('Twitch accessibility, visibilitychange merge, and restoreHistory 50ms sche
   await seedB.api.flushHistory(shB)
 
   envB.api.refresh()
+  const restoringB = envB.api.mounted.history.restorePromise
   let fallbackTimers = 0
   for (let step = 0; step < 20; step++) {
     await new Promise(resolve => setTimeout(resolve, 5))
@@ -1051,7 +1052,7 @@ test('Twitch accessibility, visibilitychange merge, and restoreHistory 50ms sche
       timer.fn()
     }
   }
-  await envB.api.mounted.history.restorePromise
+  await restoringB
   assert.ok(fallbackTimers > 0, 'Twitch restoreHistory should fall back to setTimeout(0)')
   assert.equal(envB.api.mounted.history.messages.length, 4)
 
@@ -5377,4 +5378,95 @@ test('Twitch memory: hashed fingerprints, shared record prototype, legacy finger
   liveVm.location.pathname = '/videos/2940219955'
   await liveVm.fetch({ url: 'https://gql.twitch.tv/gql', headers: {} })
   assert.equal(gqlClones, 1)
+})
+
+test('Twitch memory Plan B: compact archiveTree, packed _savedTree strings, lazy IDB load on panel open, live tail cap, and idle eviction', async () => {
+  const database = fakeIndexedDB()
+  const nowTime = Date.now()
+
+  // Seed 160 archived messages before opening a fresh Twitch tab
+  const seed = boot({ database, now: () => nowTime })
+  const seedHistory = seed.api.getHistory('sample_channel')
+  await seedHistory.restorePromise
+  for (let i = 0; i < 160; i++) {
+    const msg = seed.message('mod_a', `archived-${i}`, 'Moderator', `arc-${i}`)
+    msg.body.className = 'Layout-sc-1xcs4mc-0 chat-image'
+    seed.api.captureLine(msg.line, seedHistory)
+  }
+  await seed.api.flushHistory(seedHistory)
+  assert.equal(database.records.size, 160)
+
+  // Verify compact archiveTree omits empty attributes/styles/children and strips Twitch hashed sc classes
+  const sampleNode = new seed.Element('span')
+  sampleNode.className = 'InjectLayout-sc-1i43xsx-0 chat-image'
+  const emptySpan = sampleNode.appendChild(new seed.Element('span'))
+  emptySpan.className = 'CoreText-sc-1txzju1-0'
+  emptySpan.textContent = 'hi'
+  const compacted = seed.api.archiveTree(sampleNode)
+  assert.equal(JSON.stringify(compacted.attributes), JSON.stringify([['class', 'chat-image']]))
+  assert.equal('styles' in compacted, false)
+  assert.equal('attributes' in compacted.children[0], false)
+  assert.equal('styles' in compacted.children[0], false)
+
+  // Fresh tab startup does NOT eagerly read IndexedDB into RAM
+  const env = boot({ database, now: () => nowTime })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await Promise.resolve()
+  assert.equal(state.history.archiveReady, false, 'startup must defer IDB load until panel opens')
+  assert.equal(state.history.messages.length, 0)
+  assert.equal(state.panel.querySelector('.ttc-history-status').hidden, true)
+
+  // Live background collection while panel stays closed saves to IDB and trims live tail to 50
+  for (let i = 0; i < 65; i++) {
+    env.api.captureLine(env.message('mod_a', `live-${i}`, 'Moderator', `live-${i}`).line, state.history)
+  }
+  await env.api.flushHistory(state.history)
+  assert.equal(database.records.size, 225)
+  assert.equal(state.history.messages.length, 50, 'unopened panel keeps only bounded 50-message live tail in RAM')
+  assert.equal(state.history.messages[0].id, 'live-15')
+
+  // Opening filter panel triggers lazy restore, merges all 225 messages, and packs off-window _savedTree as strings
+  env.api.setEnabled(state, true)
+  await state.history.restorePromise
+  assert.equal(state.history.archiveReady, true)
+  assert.equal(state.history.messages.length, 225)
+  assert.equal(state.count.textContent, '225 則')
+  const archivedRec = state.history.ids.get('arc-0')
+  assert.equal(typeof archivedRec._savedTree, 'string', 'unhydrated _savedTree stays packed as a compact string')
+  assert.equal(archivedRec._hasView, false)
+  assert.equal(archivedRec.view.children.at(-1).textContent, 'archived-0')
+
+  // Closing panel schedules 30s idle eviction; immediate reopen stays warm without re-reading IDB
+  env.api.setEnabled(state, false)
+  const evictTimers = [...env.timers.entries()].filter(([, t]) => t.delay === 30000)
+  assert.equal(evictTimers.length, 1)
+  env.api.setEnabled(state, true)
+  assert.equal(env.timers.has(evictTimers[0][0]), false, 'reopening cancels eviction timer')
+  assert.equal(state.history.messages.length, 225)
+
+  // Closing and firing 30s eviction releases archived records from RAM; next open reloads cleanly from IDB
+  env.api.setEnabled(state, false)
+  const evictTimers2 = [...env.timers.entries()].filter(([, t]) => t.delay === 30000)
+  assert.equal(evictTimers2.length, 1)
+  env.timers.delete(evictTimers2[0][0])
+  await evictTimers2[0][1].fn()
+  await Promise.resolve()
+  assert.equal(state.history.messages.length, 0)
+  assert.equal(state.history.archiveReady, false)
+
+  env.api.setEnabled(state, true)
+  await state.history.restorePromise
+  assert.equal(state.history.messages.length, 225)
+  assert.equal(state.count.textContent, '225 則')
+
+  env.api.unmount()
 })

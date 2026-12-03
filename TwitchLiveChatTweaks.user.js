@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.2
+// @version     0.14.3
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室頂部在線列／上線 Toast、漏斗變綠與人數角標脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -41,6 +41,8 @@
   const MAX_VOD_START_CACHE = 50
   const SAVE_DEBOUNCE_MS = 500
   const ARCHIVE_PRUNE_INTERVAL_MS = 10 * 60 * 1000
+  const ARCHIVE_EVICT_IDLE_MS = 30000
+  const LIVE_IDLE_CAP = 50
   const ARCHIVE_DB = 'twitch-live-chat-tweaks-history-v1'
   const pageKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`
   const nowMs = () => typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
@@ -614,16 +616,42 @@
   const ARCHIVE_ATTRIBUTES = new Set(['class', 'src', 'srcset', 'alt', 'href', 'aria-label', 'width', 'height', 'type', 'dir'])
   const ARCHIVE_STYLES = ['color', 'fontWeight', 'fontStyle', 'textDecoration', 'width', 'height',
     'maxWidth', 'maxHeight', 'display', 'position', 'top', 'right', 'bottom', 'left', 'verticalAlign', 'transform']
+  const TWITCH_HASHED_CLASS_RE = /^[A-Za-z0-9]+-sc-[a-z0-9]+-\d+$/
+  const cleanArchiveClass = value => String(value || '')
+    .split(/\s+/)
+    .filter(cls => cls && !TWITCH_HASHED_CLASS_RE.test(cls))
+    .join(' ')
   const archiveTree = (node, depth = 0) => {
     if (depth > 20) return null
     if (node.nodeType === 3 || node.tagName === '#text') return { text: node.textContent }
     if (node.nodeType !== 1) return null
     const tag = (node.localName || node.tagName).toLowerCase()
     if (['script', 'style', 'iframe', 'object', 'embed', 'input'].includes(tag)) return null
-    return { tag: ARCHIVE_TAGS.has(tag) ? tag : 'span',
-      attributes: [...node.attributes].filter(attr => ARCHIVE_ATTRIBUTES.has(attr.name)).map(attr => [attr.name, attr.value]),
-      styles: ARCHIVE_STYLES.filter(name => node.style[name]).map(name => [name, node.style[name]]),
-      children: [...node.childNodes].map(child => archiveTree(child, depth + 1)).filter(Boolean) }
+    const attributes = []
+    for (const attr of node.attributes) {
+      if (!ARCHIVE_ATTRIBUTES.has(attr.name)) continue
+      if (attr.name === 'class') {
+        const cleaned = cleanArchiveClass(attr.value)
+        if (cleaned) attributes.push(['class', cleaned])
+      } else {
+        attributes.push([attr.name, attr.value])
+      }
+    }
+    const styles = ARCHIVE_STYLES.filter(name => node.style[name]).map(name => [name, node.style[name]])
+    const children = [...node.childNodes].map(child => archiveTree(child, depth + 1)).filter(Boolean)
+    const entry = { tag: ARCHIVE_TAGS.has(tag) ? tag : 'span' }
+    if (attributes.length) entry.attributes = attributes
+    if (styles.length) entry.styles = styles
+    if (children.length) entry.children = children
+    return entry
+  }
+  const packSavedTree = tree => (typeof tree === 'string' ? tree : (tree ? JSON.stringify(tree) : null))
+  const unpackSavedTree = raw => {
+    if (!raw) return null
+    if (typeof raw === 'string') {
+      try { return JSON.parse(raw) } catch (_) { return null }
+    }
+    return raw
   }
   const safeArchiveUrl = value => {
     const trimmed = typeof value === 'string' ? value.trim() : ''
@@ -801,7 +829,7 @@
     broadcastAt: Number.isFinite(record.broadcastAt) ? record.broadcastAt : null,
     moderator: record.moderator, broadcaster: record.broadcaster, vip: record.vip,
     reply: sanitizeReply(record.reply),
-    fingerprint: record.fingerprint, tree: record._hasView === false && record._savedTree ? record._savedTree : archiveTree(record.view),
+    fingerprint: record.fingerprint, tree: record._hasView === false && record._savedTree ? unpackSavedTree(record._savedTree) : archiveTree(record.view),
   })
   const validArchiveRecord = (saved, scope) => saved && saved.scope === scope &&
     typeof saved.storageId === 'string' && typeof saved.id === 'string' &&
@@ -1088,7 +1116,7 @@
     enumerable: true,
     get() {
       if (this._hydratedView) return this._hydratedView
-      const view = restoreTree(this._savedTree) || document.createElement('div')
+      const view = restoreTree(unpackSavedTree(this._savedTree)) || document.createElement('div')
       view.className = this.reply ? 'ttc-message ttc-has-reply' : 'ttc-message'
       if (this.reply && !$('.ttc-reply', view)) view.insertBefore(makeReplyView(this.reply), view.firstChild || null)
       else if (!this.reply) $('.ttc-reply', view)?.remove()
@@ -1125,7 +1153,7 @@
     rowAnchorKeys.delete(currentView)
     if (ownViewDesc) delete record.view
     if (Object.getPrototypeOf(record) !== ChatRecordProto) Object.setPrototypeOf(record, ChatRecordProto)
-    record._savedTree = tree
+    record._savedTree = packSavedTree(tree)
     record._hydratedView = null
     record._hasView = false
     record._history = history || record._history || null
@@ -1149,7 +1177,7 @@
       moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
       reply,
       fingerprint, retained: true,
-      _savedTree: savedTree, _hydratedView: null, _hasView: false,
+      _savedTree: packSavedTree(savedTree), _hydratedView: null, _hasView: false,
       _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history,
     })
   }
@@ -1159,9 +1187,43 @@
     if (!status) return
     if (history.archiveError) status.setAttribute('role', 'status')
     else status.removeAttribute('role')
-    status.hidden = history.archiveReady && !history.archiveError
+    status.hidden = !history.archiveError && !history.archiveLoading
     status.textContent = history.archiveError ? '此瀏覽器無法保存紀錄；目前僅暫存於本次頁面。'
-      : history.archiveReady ? '' : '正在載入已保存的紀錄…'
+      : history.archiveLoading ? '正在載入已保存的紀錄…' : ''
+  }
+
+  const clearHistoryEvictTimer = history => {
+    if (!history?.evictTimer) return
+    clearTimeout(history.evictTimer)
+    history.evictTimer = 0
+  }
+
+  const trimFlushedLiveHistory = history => {
+    if (!history || history.enabled || history.archiveReady || history.archiveLoading || history.archiveError ||
+      history.saveQueue.size || history.deleteQueue.size || history.messages.length <= LIVE_IDLE_CAP) return
+    const dropCount = history.messages.length - LIVE_IDLE_CAP
+    const dropped = history.messages.splice(0, dropCount)
+    for (const record of dropped) {
+      history.dirty.delete(record)
+      history.removed.delete(record)
+      if (record.id && history.ids?.get(record.id) === record) history.ids.delete(record.id)
+      if (record.storageId && history.byStorageId?.get(record.storageId) === record) history.byStorageId.delete(record.storageId)
+      if (record._hydratedView) {
+        viewDates.delete(record._hydratedView)
+        rowAnchorKeys.delete(record._hydratedView)
+      }
+    }
+  }
+
+  const ensureHistoryRestored = history => {
+    if (!history) return Promise.resolve()
+    clearHistoryEvictTimer(history)
+    if (history._restorePromise) return history._restorePromise
+    if (history.archiveReady) return Promise.resolve()
+    history.archiveLoading = true
+    updateArchiveStatus(history)
+    history._restorePromise = restoreHistory(history)
+    return history._restorePromise
   }
 
   const flushHistory = async history => {
@@ -1169,12 +1231,20 @@
       clearTimeout(history.saveTimer)
       history.saveTimer = 0
     }
-    if (!history.archiveReady || history.archiveError) return
+    if (history.archiveLoading || history.archiveError) return
+    if (typeof indexedDB === 'undefined') {
+      history.archiveError = true
+      updateArchiveStatus(history)
+      return
+    }
     if (history.writePromise) {
       try { await history.writePromise } catch (_) {}
       return flushHistory(history)
     }
-    if (!history.saveQueue.size && !history.deleteQueue.size) return
+    if (!history.saveQueue.size && !history.deleteQueue.size) {
+      trimFlushedLiveHistory(history)
+      return
+    }
     const batch = [...history.saveQueue.values()]
     const deletes = [...history.deleteQueue].filter(id => !history.saveQueue.has(id))
     history.saveQueue.clear()
@@ -1210,6 +1280,7 @@
       history.archiveError = true
       updateArchiveStatus(history)
     } finally { history.writePromise = null }
+    if (!history.archiveError) trimFlushedLiveHistory(history)
   }
   const saveRecord = (history, record) => {
     if (history.archiveError) return
@@ -1223,9 +1294,12 @@
     }, SAVE_DEBOUNCE_MS)
   }
   const restoreHistory = async history => {
+    history.archiveLoading = true
     if (typeof indexedDB === 'undefined') {
+      history.archiveLoading = false
       history.archiveReady = true
       history.archiveError = true
+      updateArchiveStatus(history)
       return
     }
     try {
@@ -1345,11 +1419,55 @@
         }
       }
       if (mounted?.history === history && mounted.scroller) captureTree(mounted.scroller, history)
+      history.archiveLoading = false
       history.archiveReady = true
       await flushHistory(history)
-      if (mounted?.history === history && history.enabled) renderMessages(mounted, true)
-    } catch (_) { history.archiveReady = true; history.archiveError = true }
+      if (mounted?.history === history && history.enabled) {
+        const savedAnchor = !history.follow ? mounted.savedReaderAnchor : null
+        mounted.savedReaderAnchor = null
+        renderMessages(mounted, true, savedAnchor)
+      }
+    } catch (_) {
+      history.archiveLoading = false
+      history.archiveReady = true
+      history.archiveError = true
+    }
     updateArchiveStatus(history)
+  }
+
+  const evictArchivedHistory = async history => {
+    clearHistoryEvictTimer(history)
+    if (!history || history.enabled || history.archiveLoading || history.archiveError || typeof indexedDB === 'undefined') return
+    if (!history.archiveReady && history.messages.length <= LIVE_IDLE_CAP) return
+    if (history.saveQueue.size || history.deleteQueue.size || history.writePromise) {
+      try { await flushHistory(history) } catch (_) {}
+    }
+    if (history.enabled || history.archiveLoading || history.archiveError ||
+      history.saveQueue.size || history.deleteQueue.size) return
+    for (const record of history.messages) {
+      if (record._hydratedView) {
+        viewDates.delete(record._hydratedView)
+        rowAnchorKeys.delete(record._hydratedView)
+      }
+    }
+    history.messages = []
+    history.ids.clear()
+    history.byStorageId?.clear()
+    history.dirty.clear()
+    history.removed.clear()
+    history.nodes = new WeakMap()
+    history.archiveReady = false
+    history._restorePromise = null
+  }
+
+  const scheduleHistoryEviction = history => {
+    clearHistoryEvictTimer(history)
+    if (!history || history.enabled || history.archiveError || typeof indexedDB === 'undefined') return
+    if (!history.archiveReady && history.messages.length <= LIVE_IDLE_CAP) return
+    history.evictTimer = setTimeout(() => {
+      history.evictTimer = 0
+      evictArchivedHistory(history).catch(() => {})
+    }, ARCHIVE_EVICT_IDLE_MS)
   }
   const pruneHistories = () => {
     const cutoff = Date.now() - RETENTION_MS
@@ -1389,11 +1507,15 @@
       history = {
         channel, settings: loadSettings(channel), vodStartTime: null, messages: [], nodes: new WeakMap(),
         scope: channel, ids: new Map(), byStorageId: new Map(), knownRoles: new Map(), displayNames: new Map(),
-        saveQueue: new Map(), deleteQueue: new Set(), saveTimer: 0,
-        archiveReady: false, archiveError: false,
+        saveQueue: new Map(), deleteQueue: new Set(), saveTimer: 0, evictTimer: 0,
+        archiveReady: false, archiveLoading: false, archiveError: false, _restorePromise: null,
         enabled: false, follow: true, search: '', dirty: new Set(), removed: new Set(),
       }
-      history.restorePromise = restoreHistory(history)
+      Object.defineProperty(history, 'restorePromise', {
+        configurable: true,
+        enumerable: false,
+        get() { return ensureHistoryRestored(this) },
+      })
       if (channel.startsWith('vod:')) history.vodStartPromise = ensureVodStartTime(history)
     }
     histories.delete(channel)
@@ -1402,8 +1524,9 @@
       const oldest = histories.keys().next().value
       const evicted = histories.get(oldest)
       histories.delete(oldest)
+      clearHistoryEvictTimer(evicted)
       if (evicted?.saveQueue?.size || evicted?.deleteQueue?.size) {
-        Promise.resolve(evicted.restorePromise).then(() => flushHistory(evicted)).catch(() => {})
+        Promise.resolve(evicted._restorePromise).then(() => flushHistory(evicted)).catch(() => {})
       }
     }
     return history
@@ -2015,7 +2138,8 @@
     if (record._searchText) return record._searchText
     const parts = [record.user]
     if (record._hasView === false && record._savedTree) {
-      for (const child of Array.isArray(record._savedTree.children) ? record._savedTree.children : []) {
+      const savedTree = unpackSavedTree(record._savedTree)
+      for (const child of Array.isArray(savedTree?.children) ? savedTree.children : []) {
         if (hasClassInTree(child, 'ttc-time') || hasClassInTree(child, 'ttc-reply')) continue
         if (String(child.tag || '').toLowerCase() === 'strong') {
           parts.push(formatAuthorLabel(treeText(child), record.user))
@@ -3771,14 +3895,21 @@
       collapseReplyDrawers(state)
     }
     if (enabled) {
+      clearHistoryEvictTimer(state.history)
+      if (!state.history.archiveReady && !state.history.archiveError && typeof indexedDB !== 'undefined') {
+        ensureHistoryRestored(state.history)
+      }
       if (state.messageSearch) state.messageSearch.value = state.history.search || ''
-      const savedAnchor = !state.history.follow ? state.savedReaderAnchor : null
-      state.savedReaderAnchor = null
+      const waitingRestore = state.history.archiveLoading
+      const savedAnchor = !waitingRestore && !state.history.follow ? state.savedReaderAnchor : null
+      if (!waitingRestore) state.savedReaderAnchor = null
       if (state.history.follow) {
         state.renderLimit = RENDER_BATCH_SIZE
         state.searchRenderLimit = RENDER_BATCH_SIZE
       }
       renderMessages(state, true, savedAnchor)
+    } else {
+      scheduleHistoryEviction(state.history)
     }
     renderWatchBanner(state)
   }
@@ -4227,7 +4358,9 @@
     mounted.host.classList.remove('ttc-host', 'ttc-active')
     mounted.scroller.classList.remove('ttc-source')
     clearVodMentionHighlights(mounted.scroller)
+    const prevHistory = mounted.history
     mounted = null
+    if (prevHistory && !prevHistory.enabled) scheduleHistoryEviction(prevHistory)
     syncWatchDocumentTitle(null)
   }
 
