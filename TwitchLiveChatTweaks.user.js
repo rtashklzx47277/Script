@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.10
+// @version     0.14.11
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -31,6 +31,7 @@
   const COMMUNITY_POLL_INTERVAL_MS = 60000
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
+  const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
   const WATCH_PULSE_DURATION_MS = 3200
   const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
@@ -2882,6 +2883,7 @@
         vips: new Set(),
         ircOnline: new Map(),
         chatSeen: new Map(),
+        partedAt: new Map(),
         online: [],
         notifiedOnline: new Set(),
         lastCheckedAt: 0,
@@ -2914,9 +2916,6 @@
     const watchSet = getLoginSet(settings?.watchUsers)
     const channelOwner = watchState.channel || ''
     const now = Date.now()
-    for (const login of [...watchState.notifiedOnline]) {
-      if (!watchSet.has(login) || login === channelOwner) watchState.notifiedOnline.delete(login)
-    }
     for (const [login, entry] of [...watchState.chatSeen.entries()]) {
       if (!watchSet.has(login) || login === channelOwner || !entry || now - entry.seenAt > COMMUNITY_CHAT_SEEN_TTL_MS) {
         watchState.chatSeen.delete(login)
@@ -2927,8 +2926,15 @@
         watchState.ircOnline.delete(login)
       }
     }
+    for (const [login, partedAt] of [...watchState.partedAt.entries()]) {
+      if (!watchSet.has(login) || login === channelOwner || !Number.isFinite(partedAt) || now - partedAt > COMMUNITY_PART_GRACE_MS) {
+        watchState.partedAt.delete(login)
+      }
+    }
     if (!watchSet.size) {
       watchState.online = []
+      watchState.notifiedOnline.clear()
+      watchState.partedAt.clear()
       return watchState.online
     }
     const matches = []
@@ -2948,6 +2954,10 @@
       }
     }
     matches.sort((a, b) => a.login.localeCompare(b.login))
+    const onlineLogins = new Set(matches.map(item => item.login))
+    for (const login of [...watchState.notifiedOnline]) {
+      if (!onlineLogins.has(login)) watchState.notifiedOnline.delete(login)
+    }
     watchState.online = matches
     return matches
   }
@@ -3016,16 +3026,24 @@
           return null
         }
         const prevChatters = new Set([...watchState.moderators, ...watchState.vips])
-        const nextMods = new Set()
+        const now = Date.now()
+        const rawMods = new Set()
         for (const entry of Array.isArray(chatters.moderators) ? chatters.moderators : []) {
           const login = normalizeLogin(entry?.login)
-          if (login) nextMods.add(login)
+          if (login) rawMods.add(login)
         }
-        const nextVips = new Set()
+        const rawVips = new Set()
         for (const entry of Array.isArray(chatters.vips) ? chatters.vips : []) {
           const login = normalizeLogin(entry?.login)
-          if (login) nextVips.add(login)
+          if (login) rawVips.add(login)
         }
+        for (const [login, partedAt] of [...watchState.partedAt.entries()]) {
+          if (now - partedAt > COMMUNITY_PART_GRACE_MS || (!rawMods.has(login) && !rawVips.has(login))) {
+            watchState.partedAt.delete(login)
+          }
+        }
+        const nextMods = new Set([...rawMods].filter(login => !watchState.partedAt.has(login)))
+        const nextVips = new Set([...rawVips].filter(login => !watchState.partedAt.has(login)))
         watchState.moderators = nextMods
         watchState.vips = nextVips
         for (const login of prevChatters) {
@@ -3034,7 +3052,7 @@
             watchState.chatSeen.delete(login)
           }
         }
-        watchState.lastCheckedAt = Date.now()
+        watchState.lastCheckedAt = now
         watchState.lastError = ''
         watchState.needsIntegrity = false
         const activeSettings = mounted?.history?.channel === channel ? mounted.history.settings : globalSettings
@@ -3351,6 +3369,7 @@
       (WATCH_ROLE_RANK[prev.role] || 0) > WATCH_ROLE_RANK[nextRole]
       ? prev.role
       : nextRole
+    watchState.partedAt.delete(message.user)
     watchState.chatSeen.set(message.user, { role: resolvedRole, seenAt: now })
     recomputeWatchMatches(watchState, history.settings)
     if (mounted?.history === history) {
@@ -3368,6 +3387,7 @@
     if (!watchState) return
     if (verb === 'JOIN') {
       if (!watchSet.has(login)) return
+      watchState.partedAt.delete(login)
       watchState.ircOnline.set(login, Date.now())
     } else if (verb === 'PART') {
       const removedIrc = watchState.ircOnline.delete(login)
@@ -3375,6 +3395,7 @@
       const removedMod = watchState.moderators.delete(login)
       const removedVip = watchState.vips.delete(login)
       if (!removedIrc && !removedChat && !removedMod && !removedVip) return
+      watchState.partedAt.set(login, Date.now())
     } else {
       return
     }

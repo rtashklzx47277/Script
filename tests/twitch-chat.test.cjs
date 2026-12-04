@@ -4929,17 +4929,45 @@ test('Twitch community watch: IRC JOIN/PART triggers online/offline, excludes ch
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
 
-  // Re-joining without PART still expires after 5m bridge TTL when not in chatters
+  // Re-joining without PART chimes again and still expires after 5m bridge TTL when not in chatters
   const evRejoinBob = new env.MessageEvent('message', {
     data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
   })
   assert.equal(evRejoinBob.data, '')
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 3, 're-entering after PART must chime again')
   nowTime += 6 * 60 * 1000
   await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
+
+  // Re-entering via GQL chatters (alice as MOD) chimes again; IRC PART suppresses stale GQL cache for 3m without false re-chime
+  gqlMods = [{ login: 'alice' }]
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 4, 'MOD returning to chatters after being offline must chime again')
+
+  const evPartAlice = new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evPartAlice.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+
+  nowTime += 30 * 1000
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), null, 'stale chatters cache within 3m after PART must not bounce alice back online')
+  assert.equal(chimeCount, 4)
+
+  // Explicit IRC JOIN while still in grace clears PART suppression and chimes again
+  const evRejoinAlice = new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  })
+  assert.equal(evRejoinAlice.data, '')
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 5, 'explicit JOIN after PART clears suppression and chimes again')
   env.api.unmount()
 })
 
