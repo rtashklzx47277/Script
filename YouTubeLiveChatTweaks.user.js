@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        YouTube Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.8.20
+// @version     0.8.21
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
-// @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、原生聊天室篩選目標底色高亮、表情複製、重新載入、斷線自動恢復與自動跟隨。
+// @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、原生聊天室篩選目標不透明底色高亮並固定於頂部、表情複製、重新載入、斷線自動恢復與自動跟隨。
 // @author      Derek
 // @match       *://www.youtube.com/live_chat*
 // @match       *://www.youtube.com/live_chat_replay*
@@ -2623,6 +2623,22 @@
       )
 
     const TARGET_HIGHLIGHT_CLASS = 'ytcf-target-line'
+    const TARGET_STUCK_CLASS = 'ytcf-target-stuck'
+    const TARGET_UNSTICKY_CLASS = 'ytcf-target-unsticky'
+    const ZERO_TRANSFORM_RE = /^(?:none|translateY\(\s*0(?:px)?\s*\)|translate3d\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\))$/i
+    const setCssVar = (node, name, value) => {
+      if (!node?.style) return
+      if (typeof node.style.setProperty === 'function') {
+        if (node.style.getPropertyValue?.(name) !== value) node.style.setProperty(name, value)
+      } else {
+        node.style[name] = value
+      }
+    }
+    const removeCssVar = (node, name) => {
+      if (!node?.style) return
+      if (typeof node.style.removeProperty === 'function') node.style.removeProperty(name)
+      else delete node.style[name]
+    }
 
     const applyNativeTargetHighlight = (line, candidate, settings) => {
       if (!line?.classList) return false
@@ -2630,7 +2646,78 @@
       if (line.classList.contains?.(TARGET_HIGHLIGHT_CLASS) !== active) {
         line.classList.toggle(TARGET_HIGHLIGHT_CLASS, active)
       }
+      if (!active) {
+        line.classList.remove(TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
+      }
       return active
+    }
+
+    const cancelNativeStickySync = state => {
+      if (!state?.stickyFrame) return
+      cancelAnimationFrame(state.stickyFrame)
+      state.stickyFrame = 0
+    }
+
+    const syncNativeStickyTarget = state => {
+      if (!state?.scroller?.isConnected || !state?.items?.isConnected || state.history?.enabled) return
+      const targets = $$(`.${TARGET_HIGHLIGHT_CLASS}`, state.items)
+      if (!targets.length) {
+        state.hasNativeTargets = false
+        state.stickyTransformTicks = 0
+        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        return
+      }
+      state.hasNativeTargets = true
+      const scrollerRect = state.scroller.getBoundingClientRect()
+      const scrollerHeight = scrollerRect.height || state.scroller.clientHeight || 0
+      if (!(scrollerHeight > 0)) {
+        for (const line of targets) line.classList.remove(TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
+        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        state.stickyTransformTicks = 0
+        return
+      }
+      const scrollerTop = scrollerRect.top
+      const scrollTop = Number(state.scroller.scrollTop) || 0
+      const rects = targets.map(line => line.getBoundingClientRect())
+      let lastAtTopIndex = -1
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i].top <= scrollerTop + 1) lastAtTopIndex = i
+      }
+      const stuckIndex = scrollTop > 1 ? lastAtTopIndex : -1
+      for (let i = 0; i < targets.length; i++) {
+        const line = targets[i]
+        const unsticky = lastAtTopIndex > i
+        const stuck = i === stuckIndex
+        if (line.classList.contains(TARGET_UNSTICKY_CLASS) !== unsticky) {
+          line.classList.toggle(TARGET_UNSTICKY_CLASS, unsticky)
+        }
+        if (line.classList.contains(TARGET_STUCK_CLASS) !== stuck) {
+          line.classList.toggle(TARGET_STUCK_CLASS, stuck)
+        }
+      }
+      if (stuckIndex >= 0) {
+        const stuckHeight = Math.ceil(rects[stuckIndex].height)
+        if (stuckHeight > 0) setCssVar(state.scroller, '--ytcf-sticky-offset', `${stuckHeight}px`)
+        else removeCssVar(state.scroller, '--ytcf-sticky-offset')
+      } else {
+        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+      }
+      const transform = String(state.items.style?.transform || '').trim()
+      if (transform && !ZERO_TRANSFORM_RE.test(transform) && (state.stickyTransformTicks || 0) < 30) {
+        state.stickyTransformTicks = (state.stickyTransformTicks || 0) + 1
+        scheduleNativeStickySync(state)
+      } else {
+        state.stickyTransformTicks = 0
+      }
+    }
+
+    const scheduleNativeStickySync = state => {
+      if (!state || mounted !== state || state.history?.enabled || document.hidden || state.stickyFrame) return
+      if (!state.hasNativeTargets && (!state.items || !$(`.${TARGET_HIGHLIGHT_CLASS}`, state.items))) return
+      state.stickyFrame = requestAnimationFrame(() => {
+        state.stickyFrame = 0
+        if (mounted === state && !state.history?.enabled && !document.hidden) syncNativeStickyTarget(state)
+      })
     }
 
     const syncNativeTargetHighlights = (root, history) => {
@@ -2645,14 +2732,16 @@
         })
         applyNativeTargetHighlight(line, candidate, history.settings)
       }
+      if (mounted?.scroller === root && !mounted.history.enabled) syncNativeStickyTarget(mounted)
     }
 
     const clearNativeTargetHighlights = root => {
       if (!root) return
-      root.classList?.remove(TARGET_HIGHLIGHT_CLASS)
-      for (const line of $$(`.${TARGET_HIGHLIGHT_CLASS}`, root)) {
-        line.classList.remove(TARGET_HIGHLIGHT_CLASS)
+      root.classList?.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
+      for (const line of $$(`.${TARGET_HIGHLIGHT_CLASS}, .${TARGET_STUCK_CLASS}, .${TARGET_UNSTICKY_CLASS}`, root)) {
+        line.classList.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
       }
+      removeCssVar(root, '--ytcf-sticky-offset')
     }
 
     const clonePresentation = source => {
@@ -3150,10 +3239,11 @@
 
     const handleMessageVisibility = () => {
       if (!mounted) return
-      if (document.hidden) { cancelMessageRender(mounted); cancelListFollow(mounted) }
+      if (document.hidden) { cancelMessageRender(mounted); cancelListFollow(mounted); cancelNativeStickySync(mounted) }
       else {
         if (mounted.history.dirty.size || mounted.history.removed.size || mounted.history.supportSearch) scheduleMessageRender(mounted)
         scheduleListFollow(mounted)
+        if (!mounted.history.enabled) scheduleNativeStickySync(mounted)
       }
     }
 
@@ -3271,6 +3361,7 @@
       state.authorObserver?.disconnect()
       state.messageResizeObserver?.disconnect()
       cancelListFollow(state)
+      cancelNativeStickySync(state)
       state.readerScrollIntent = false
       cancelMessageRender(state)
       closeAuthorCard()
@@ -3283,6 +3374,8 @@
         // chat at the live edge so incoming target messages keep arriving.
         followLatest = true
         keepFollowingLatest()
+      } else {
+        scheduleNativeStickySync(state)
       }
       state.panel.hidden = !enabled
       updateArchiveStatus(state.history)
@@ -3596,6 +3689,7 @@
         showTargetStatus(state, saved ? message : '此瀏覽器無法儲存設定；設定僅保留至本次頁面結束。')
         renderTargets(state)
         captureTree(state.scroller, state.history)
+        if (!state.history.enabled) syncNativeStickyTarget(state)
         if (state.history.enabled) renderMessages(state, true)
       }
       const applyRoles = () => state.updateSettings({ ...state.history.settings,
@@ -3674,10 +3768,13 @@
       if (!mounted) return
       rememberReaderPosition(mounted)
       releaseMessageViews(mounted)
+      cancelNativeStickySync(mounted)
       closeAuthorCard()
       setPanelLayer(mounted, false)
       clearTimeout(mounted.statusTimer)
       mounted.observer.disconnect()
+      mounted.stickyController?.abort()
+      mounted.stickyResizeObserver?.disconnect()
       mounted.button.remove()
       mounted.scButton.remove()
       mounted.panel.remove()
@@ -3746,14 +3843,38 @@
       scButton.addEventListener('click', () => setEnabled(state, !state.history.enabled || !state.history.supportOnly, true))
       createPanel(state)
       captureTree(sourceItems, state.history)
+      state.stickyController = new AbortController()
+      scroller.addEventListener('scroll', () => {
+        if (mounted === state) {
+          state.stickyTransformTicks = 0
+          scheduleNativeStickySync(state)
+        }
+      }, { passive: true, signal: state.stickyController.signal })
+      sourceItems.addEventListener('transitionend', () => {
+        if (mounted === state) {
+          state.stickyTransformTicks = 0
+          scheduleNativeStickySync(state)
+        }
+      }, { passive: true, signal: state.stickyController.signal })
+      if (typeof ResizeObserver === 'function') {
+        state.stickyResizeObserver = new ResizeObserver(() => {
+          if (mounted === state) scheduleNativeStickySync(state)
+        })
+        state.stickyResizeObserver.observe(scroller)
+      }
       state.observer = new MutationObserver(mutations => {
         if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
         if (captureMutations(mutations, state.history)) scheduleMessageRender(state)
+        if (!state.history.enabled && (state.hasNativeTargets || $(`.${TARGET_HIGHLIGHT_CLASS}`, sourceItems))) {
+          state.stickyTransformTicks = 0
+          scheduleNativeStickySync(state)
+        }
       })
       state.observer.observe(sourceItems, { childList: true, subtree: true, characterData: true,
         attributes: true, attributeFilter: ['author-type', 'type', 'is-deleted', 'author-external-channel-id', 'style', 'src', 'alt'] })
       mounted = state
       setEnabled(state, state.history.enabled, state.history.supportOnly)
+      if (!state.history.enabled) syncNativeStickyTarget(state)
       updateArchiveStatus(state.history)
     }
 
@@ -3786,6 +3907,7 @@
       renderTargets(mounted)
       if (!$('.ytcf-targets', panel)?.hidden) resolveMissingTargets(mounted)
       captureTree(mounted.scroller, history)
+      if (!history.enabled) syncNativeStickyTarget(mounted)
       if (history.enabled) renderMessages(mounted, true)
     }
 
@@ -3846,21 +3968,49 @@
       .ytcf-empty { padding: 16px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); }
       .ytcf-history-status { margin: 0; padding: 8px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 12px; }
       .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: color-mix(in srgb, var(--yt-live-chat-primary-text-color, #0f0f0f) 42%, transparent); --ytcf-scrollbar-track: transparent; scrollbar-color: var(--ytcf-scrollbar-thumb) var(--ytcf-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
+      #item-scroller {
+        isolation: isolate;
+      }
+      #item-scroller:has(#items > .ytcf-target-line) {
+        scroll-padding-top: var(--ytcf-sticky-offset, 48px);
+      }
+      #item-scroller #item-offset {
+        overflow: visible !important;
+        overflow: clip !important;
+      }
+      #item-scroller #items {
+        overflow: visible !important;
+      }
       #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
         --ytcf-target-highlight-accent: var(--ytcf-target-highlight-color, #f59e0b);
-        --ytcf-target-highlight-accent: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 70%, var(--yt-live-chat-primary-text-color, #0f0f0f));
+        --ytcf-target-highlight-accent: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 72%, var(--yt-live-chat-primary-text-color, #0f0f0f));
         --ytcf-target-highlight-bar: 3px;
-        background-color: rgba(245, 158, 11, 0.16);
-        background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 16%, transparent);
-        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent);
+        --ytcf-target-bg-mix: 20%;
+        --ytcf-target-top-divider: 0 0 0 0 transparent;
+        --ytcf-target-stuck-shadow: 0 0 0 0 transparent;
+        position: sticky !important;
+        top: 0 !important;
+        z-index: 2;
+        background-color: var(--yt-live-chat-background-color, #fff);
+        background-color: color-mix(in srgb, var(--ytcf-target-highlight-color, #f59e0b) var(--ytcf-target-bg-mix), var(--yt-live-chat-background-color, #fff));
+        background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) var(--ytcf-target-bg-mix), var(--yt-live-chat-background-color, #fff));
+        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent), var(--ytcf-target-top-divider), var(--ytcf-target-stuck-shadow);
+      }
+      #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line.ytcf-target-unsticky {
+        position: relative !important;
+        top: auto !important;
+        z-index: auto;
       }
       #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line + :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
-        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent), inset 0 1px 0 rgba(245, 158, 11, 0.22);
-        box-shadow: inset var(--ytcf-target-highlight-bar) 0 0 var(--ytcf-target-highlight-accent), inset 0 1px 0 color-mix(in oklab, var(--ytcf-target-highlight-accent) 26%, transparent);
+        --ytcf-target-top-divider: inset 0 1px 0 rgba(245, 158, 11, 0.28);
+        --ytcf-target-top-divider: inset 0 1px 0 color-mix(in oklab, var(--ytcf-target-highlight-accent) 28%, transparent);
+      }
+      #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line.ytcf-target-stuck {
+        --ytcf-target-stuck-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 -1px 0 rgba(245, 158, 11, 0.42);
+        --ytcf-target-stuck-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 -1px 0 color-mix(in oklab, var(--ytcf-target-highlight-accent) 45%, transparent);
       }
       #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line:hover {
-        background-color: rgba(245, 158, 11, 0.24);
-        background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 24%, transparent);
+        --ytcf-target-bg-mix: 28%;
       }
       @media (prefers-contrast: more) {
         .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: var(--yt-live-chat-primary-text-color, #0f0f0f); --ytcf-scrollbar-track: var(--yt-live-chat-background-color, #fff); }
@@ -3868,18 +4018,17 @@
         .ytcf-sc-swatch { border-color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
         #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
           --ytcf-target-highlight-bar: 4px;
-          background-color: rgba(245, 158, 11, 0.24);
-          background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 24%, transparent);
+          --ytcf-target-bg-mix: 28%;
           outline: 2px solid currentColor;
           outline-offset: -2px;
         }
         #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line:hover {
-          background-color: rgba(245, 158, 11, 0.32);
-          background-color: color-mix(in oklab, var(--ytcf-target-highlight-color, #f59e0b) 32%, transparent);
+          --ytcf-target-bg-mix: 34%;
         }
       }
       @media (forced-colors: active) {
         #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
+          background-color: Canvas;
           border-inline-start: 4px solid Highlight;
           outline: 1px solid Highlight;
           outline-offset: -1px;
