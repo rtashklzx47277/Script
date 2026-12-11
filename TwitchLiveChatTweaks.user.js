@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.15.1
+// @version     0.16.0
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示與上線閃爍提醒、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供右鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示與上線閃爍提醒、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區，支援左側追蹤清單「★」釘選實況主置頂與聊天室上方即時直播延遲顯示，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -22,6 +22,9 @@
   const FAVORITE_EMOTES_KEY = 'twitch-live-chat-tweaks-favorite-emotes-v1'
   const MAX_FAVORITE_EMOTES = 200
   const EMOTE_PICKER_SELECTOR = '[data-a-target="emote-picker"], .emote-picker'
+  const PINNED_STREAMERS_KEY = 'twitch-live-chat-tweaks-pinned-streamers-v1'
+  const MAX_PINNED_STREAMERS = 200
+  const STREAM_DELAY_POLL_MS = 2000
   const MAX_CHANNELS = 5
   const MAX_DISPLAY_NAMES = 500
   const MAX_DELETED_CACHE = 500
@@ -4110,7 +4113,7 @@
           element('span', { class: 'ttc-fav-title' }, ['★ 我的最愛']),
           element('span', { class: 'ttc-fav-status', 'aria-live': 'polite' }),
         ]),
-        element('p', { class: 'ttc-fav-empty' }, ['右鍵點選下方貼圖可加入最愛，已加入可拖曳排序']),
+        element('p', { class: 'ttc-fav-empty' }, ['按住 Alt + 左鍵點選下方貼圖可加入最愛，已加入可拖曳排序']),
         element('div', { class: 'ttc-fav-grid' }),
       ])
     }
@@ -4134,7 +4137,7 @@
     const grid = $('.ttc-fav-grid', section)
     if (empty) {
       if (favorites.length === 0) {
-        empty.textContent = '右鍵點選下方貼圖可加入最愛，已加入可拖曳排序'
+        empty.textContent = '按住 Alt + 左鍵點選下方貼圖可加入最愛，已加入可拖曳排序'
         empty.hidden = false
         empty.removeAttribute('hidden')
       } else if (filtered.length === 0) {
@@ -4165,12 +4168,15 @@
           class: 'ttc-fav-emote-btn',
           draggable: 'true',
           'data-emote-code': emote.code,
-          'aria-label': `${emote.code}（右鍵移除最愛，可拖曳或 Alt+方向鍵排序）`,
-          title: `${emote.code}（左鍵插入／右鍵移除／拖曳排序）`,
+          'aria-label': `${emote.code}（Alt+左鍵移除最愛，可拖曳或 Alt+方向鍵排序）`,
+          title: `${emote.code}（左鍵插入／Alt+左鍵移除／拖曳排序）`,
         }, [
           element('img', imgAttrs),
         ])
-        btn.addEventListener('click', event => insertEmoteIntoChatInput(emote.code, picker, event))
+        btn.addEventListener('click', event => {
+          if (event?.altKey) return
+          insertEmoteIntoChatInput(emote.code, picker, event)
+        })
         btn.addEventListener('dragstart', event => {
           draggedFavEmoteCode = emote.code
           btn.setAttribute('data-dragging', 'true')
@@ -4244,14 +4250,19 @@
     })
   }
 
-  const handleEmoteContextMenu = event => {
-    const target = event?.target
+  const handleEmoteFavoriteClick = event => {
+    if (!event?.altKey) return
+    if (typeof event.button === 'number' && event.button !== 0) return
+    const rawTarget = event.target
+    const target = rawTarget?.nodeType === 1 ? rawTarget : rawTarget?.parentElement
     if (!target || target.nodeType !== 1) return
     const favBtn = target.closest?.('.ttc-fav-emote-btn')
     if (favBtn) {
       const code = String(favBtn.getAttribute?.('data-emote-code') || '').trim()
       if (!code) return
       event.preventDefault?.()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation?.()
       const picker = favBtn.closest?.(EMOTE_PICKER_SELECTOR)
       toggleFavoriteEmote(code)
       showFavoriteStatus(`已移除 ${code}`)
@@ -4264,9 +4275,343 @@
     const emote = extractEmoteFromElement(target)
     if (!emote) return
     event.preventDefault?.()
+    event.stopPropagation?.()
+    event.stopImmediatePropagation?.()
     const result = toggleFavoriteEmote(emote)
     showFavoriteStatus(result.added ? `已加入 ${emote.code}` : `已移除 ${emote.code}`)
     renderFavoritesSection(picker, true)
+  }
+
+  let pinnedStreamersCache = null
+  let pinnedStreamersRevision = 0
+  let pinnedSidebarSyncFrame = 0
+
+  const loadPinnedStreamers = () => {
+    if (pinnedStreamersCache) return [...pinnedStreamersCache]
+    try {
+      const parsed = JSON.parse(localStorage.getItem(PINNED_STREAMERS_KEY) || '[]')
+      if (!Array.isArray(parsed)) {
+        pinnedStreamersCache = []
+        return []
+      }
+      const clean = normalizeUsers(parsed.join(' ')).slice(0, MAX_PINNED_STREAMERS)
+      pinnedStreamersCache = clean
+      return [...clean]
+    } catch (_) {
+      pinnedStreamersCache = pinnedStreamersCache || []
+      return [...pinnedStreamersCache]
+    }
+  }
+
+  const savePinnedStreamers = list => {
+    const clean = normalizeUsers((Array.isArray(list) ? list : []).join(' ')).slice(0, MAX_PINNED_STREAMERS)
+    pinnedStreamersCache = clean
+    pinnedStreamersRevision++
+    try {
+      localStorage.setItem(PINNED_STREAMERS_KEY, JSON.stringify(clean))
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  const togglePinnedStreamer = login => {
+    const clean = normalizeLogin(login)
+    const current = loadPinnedStreamers()
+    if (!clean) return { pinned: false, list: current }
+    const exists = current.includes(clean)
+    const next = exists
+      ? current.filter(item => item !== clean)
+      : [...current.slice(-(MAX_PINNED_STREAMERS - 1)), clean]
+    savePinnedStreamers(next)
+    return { pinned: !exists, list: next }
+  }
+
+  const findFollowedChannelSections = () => {
+    const navs = [...new Set([
+      ...$$('.side-nav, nav'),
+      ...$$('[data-a-target="side-nav-bar"]'),
+    ])]
+    const roots = navs.length ? navs : [document]
+    const candidates = []
+    for (const root of roots) {
+      for (const sec of $$('[data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"], .side-nav-section, [role="group"]', root)) {
+        if (sec.matches?.('[data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]')) {
+          candidates.push(sec)
+          continue
+        }
+        if ($('[data-test-selector="followed-channel"]', sec)) {
+          candidates.push(sec)
+          continue
+        }
+        const label = String(sec.getAttribute?.('aria-label') || $('h2, h3, h4, p', sec)?.textContent || '').trim()
+        if (/followed|追隨|关注|フォロー|팔로우/i.test(label) && !/recommended|推薦|おすすめ|추천/i.test(label)) {
+          candidates.push(sec)
+        }
+      }
+    }
+    const unique = [...new Set(candidates)]
+    return unique.filter(sec => !unique.some(other => other !== sec && sec.contains?.(other)))
+  }
+
+  const isSideNavCardLive = card => {
+    if (!card) return false
+    if ($('.side-nav-card__avatar--offline', card)) return false
+    const statusEl = $('[data-a-target="side-nav-live-status"], .side-nav-card__live-status', card)
+    if (statusEl) {
+      const txt = String(statusEl.textContent || '').trim()
+      if (/^(?:offline|離線|离线|オフライン|오프라인)$/i.test(txt)) return false
+      if (txt) return true
+    }
+    if ($('.tw-channel-status-indicator', card)) return true
+    return false
+  }
+
+  const findCardsCommonParent = (cards, boundary) => {
+    if (!cards.length) return null
+    if (cards.length === 1) return cards[0].parentElement || boundary
+    const ancestorsOfFirst = []
+    let cur = cards[0].parentElement
+    while (cur) {
+      ancestorsOfFirst.push(cur)
+      if (cur === boundary) break
+      cur = cur.parentElement
+    }
+    for (const anc of ancestorsOfFirst) {
+      if (cards.every(card => anc.contains?.(card))) return anc
+    }
+    return boundary
+  }
+
+  const syncPinnedStreamers = () => {
+    const sections = findFollowedChannelSections()
+    if (!sections.length) return false
+    const pinned = loadPinnedStreamers()
+    const pinIndex = new Map(pinned.map((login, index) => [login, index]))
+    for (const section of sections) {
+      const entries = []
+      const seenCards = new Set()
+      for (const link of $$('a', section)) {
+        if (link.closest?.('.ttc-pin-streamer-btn')) continue
+        const href = link.getAttribute?.('href') || ''
+        const login = loginFromHref(href)
+        if (!login) continue
+        const card = link.closest?.('.side-nav-card') || link.parentElement
+        if (!card || seenCards.has(card)) continue
+        seenCards.add(card)
+        entries.push({ card, link, login })
+      }
+      if (!entries.length) continue
+      const listContainer = findCardsCommonParent(entries.map(e => e.card), section)
+      if (!listContainer) continue
+      listContainer.classList?.add('ttc-followed-list')
+      const rows = entries.map(entry => {
+        let item = entry.card
+        while (item && item.parentElement !== listContainer) item = item.parentElement
+        return {
+          ...entry,
+          item: item || entry.card,
+          live: isSideNavCardLive(entry.card),
+          pinPos: pinIndex.has(entry.login) ? pinIndex.get(entry.login) : -1,
+        }
+      })
+      const hasPinnedOffline = rows.some(row => row.pinPos !== -1 && !row.live)
+      for (const row of rows) {
+        const isPinned = row.pinPos !== -1
+        if (isPinned && row.live) row.item.style.order = String(-2000 + row.pinPos)
+        else if (!isPinned && row.live) row.item.style.order = ''
+        else if (isPinned && !row.live) row.item.style.order = String(1000 + row.pinPos)
+        else row.item.style.order = hasPinnedOffline ? '2000' : ''
+        row.item.classList?.toggle('ttc-pinned-item', isPinned)
+        row.card.classList?.add('ttc-side-nav-card')
+        let btn = $('.ttc-pin-streamer-btn', row.card)
+        if (!btn) {
+          btn = element('button', {
+            type: 'button',
+            class: 'ttc-pin-streamer-btn',
+          })
+          btn.addEventListener('click', event => {
+            event.preventDefault?.()
+            event.stopPropagation?.()
+            const targetLogin = btn.getAttribute?.('data-pin-login') || row.login
+            togglePinnedStreamer(targetLogin)
+            syncPinnedStreamers()
+          })
+          row.card.appendChild(btn)
+        }
+        btn.setAttribute('data-pin-login', row.login)
+        btn.setAttribute('aria-pressed', String(isPinned))
+        btn.setAttribute('aria-label', isPinned ? `已釘選 ${row.login}（點擊取消釘選）` : `釘選 ${row.login} 到追蹤清單頂部`)
+        btn.setAttribute('title', isPinned ? `取消釘選 ${row.login}` : `釘選 ${row.login}`)
+        btn.textContent = isPinned ? '★' : '☆'
+      }
+    }
+    return sections.length > 0
+  }
+
+  const schedulePinnedStreamersSync = () => {
+    if (pinnedSidebarSyncFrame) return
+    if (typeof requestAnimationFrame !== 'function') {
+      syncPinnedStreamers()
+      return
+    }
+    pinnedSidebarSyncFrame = requestAnimationFrame(() => {
+      pinnedSidebarSyncFrame = 0
+      syncPinnedStreamers()
+    })
+  }
+
+  const playerInstanceCache = new WeakMap()
+
+  const isTwitchPlayerInstance = cand => Boolean(
+    cand && typeof cand === 'object' && (
+      typeof cand.getLiveLatency === 'function' ||
+      typeof cand.core?.getLiveLatency === 'function' ||
+      typeof cand.getStats === 'function' ||
+      typeof cand.core?.getStats === 'function'
+    )
+  )
+
+  const extractPlayerCandidateFromFiber = fiber => {
+    if (!fiber || typeof fiber !== 'object') return null
+    for (const cand of [
+      fiber.memoizedProps?.mediaPlayerInstance,
+      fiber.memoizedProps?.player,
+      fiber.memoizedProps?.value?.mediaPlayerInstance,
+      fiber.memoizedProps?.value?.player,
+      fiber.stateNode?.player,
+      fiber.stateNode?.mediaPlayerInstance,
+    ]) {
+      if (isTwitchPlayerInstance(cand)) return cand
+    }
+    return null
+  }
+
+  const findTwitchPlayerInstance = playerEl => {
+    if (!playerEl) return null
+    const cached = playerInstanceCache.get(playerEl)
+    if (cached && isTwitchPlayerInstance(cached)) return cached
+    const seeds = [playerEl]
+    const video = $('video', playerEl)
+    if (video) seeds.push(video)
+    for (const seed of seeds) {
+      const startFiber = getReactFiber(seed)
+      if (!startFiber) continue
+      let up = startFiber
+      for (let step = 0; step < 35 && up; step++, up = up.return) {
+        const hit = extractPlayerCandidateFromFiber(up)
+        if (hit) {
+          playerInstanceCache.set(playerEl, hit)
+          return hit
+        }
+      }
+      const queue = [startFiber]
+      const visited = new Set([startFiber])
+      for (let i = 0; i < queue.length && queue.length < 60; i++) {
+        const cur = queue[i]
+        const hit = extractPlayerCandidateFromFiber(cur)
+        if (hit) {
+          playerInstanceCache.set(playerEl, hit)
+          return hit
+        }
+        for (const next of [cur.child, cur.sibling]) {
+          if (next && !visited.has(next)) {
+            visited.add(next)
+            queue.push(next)
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  const readStreamLatencySeconds = () => {
+    const playerEl = $('[data-a-target="video-player"], .video-player')
+    if (!playerEl) return null
+    const video = $('video', playerEl)
+    if (video?.ended) return null
+    const player = findTwitchPlayerInstance(playerEl)
+    if (!player) return null
+    let raw = null
+    try {
+      if (typeof player.getLiveLatency === 'function') raw = player.getLiveLatency()
+      else if (typeof player.core?.getLiveLatency === 'function') raw = player.core.getLiveLatency()
+    } catch (_) {}
+    if (!Number.isFinite(raw)) {
+      try {
+        const stats = typeof player.getStats === 'function'
+          ? player.getStats()
+          : (typeof player.core?.getStats === 'function' ? player.core.getStats() : null)
+        raw = stats?.hlsLatencyBroadcaster ?? stats?.liveLatency
+      } catch (_) {}
+    }
+    return Number.isFinite(raw) && raw >= 0 && raw < 3600 ? raw : null
+  }
+
+  const formatStreamDelay = seconds => {
+    if (!Number.isFinite(seconds) || seconds < 0) return ''
+    if (seconds < 60) return `${seconds.toFixed(1)}s`
+    const mins = Math.floor(seconds / 60)
+    const secs = Math.floor(seconds % 60)
+    return `${mins}m ${secs}s`
+  }
+
+  const streamDelayLevel = seconds => {
+    if (seconds <= 5) return 'low'
+    if (seconds <= 15) return 'medium'
+    return 'high'
+  }
+
+  const stopStreamDelayPolling = state => {
+    if (!state?.streamDelayTimer) return
+    clearTimeout(state.streamDelayTimer)
+    state.streamDelayTimer = 0
+  }
+
+  const updateStreamDelay = state => {
+    if (!state || mounted !== state || !state.header) return false
+    const channel = state.history?.channel || ''
+    const hideBadge = () => {
+      if (state.streamDelayBadge) {
+        state.streamDelayBadge.hidden = true
+        state.streamDelayBadge.setAttribute('hidden', '')
+      }
+    }
+    if (!channel || channel.startsWith('vod:')) {
+      hideBadge()
+      return false
+    }
+    const seconds = readStreamLatencySeconds()
+    if (seconds === null) {
+      hideBadge()
+      return false
+    }
+    let badge = state.streamDelayBadge || $('.ttc-stream-delay', state.header)
+    if (!badge) {
+      badge = element('span', { class: 'ttc-stream-delay', hidden: '' })
+      state.header.appendChild(badge)
+      state.streamDelayBadge = badge
+    }
+    const label = formatStreamDelay(seconds)
+    badge.textContent = label
+    badge.setAttribute('data-level', streamDelayLevel(seconds))
+    badge.setAttribute('title', `目前直播延遲：${label}`)
+    badge.setAttribute('aria-label', `目前直播延遲 ${label}`)
+    badge.hidden = false
+    badge.removeAttribute('hidden')
+    return true
+  }
+
+  const startStreamDelayPolling = state => {
+    stopStreamDelayPolling(state)
+    const channel = state?.history?.channel || ''
+    if (!state || mounted !== state || !channel || channel.startsWith('vod:') || document.hidden) return
+    state.streamDelayTimer = setTimeout(() => {
+      state.streamDelayTimer = 0
+      if (mounted !== state || state.history?.channel !== channel || document.hidden) return
+      updateStreamDelay(state)
+      startStreamDelayPolling(state)
+    }, STREAM_DELAY_POLL_MS)
   }
 
   const syncCommunityWatch = (state, { immediate = false } = {}) => {
@@ -4973,6 +5318,9 @@
     if (!mounted) return
     hideTooltip(mounted)
     stopCommunityWatchTimer(mounted)
+    stopStreamDelayPolling(mounted)
+    mounted.streamDelayBadge?.remove()
+    mounted.streamDelayBadge = null
     clearWatchPulseTimer(mounted)
     clearWatchAudioSuspendTimer()
     if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
@@ -5050,6 +5398,10 @@
     setEnabled(state, state.history.enabled)
     updateArchiveStatus(state.history)
     syncCommunityWatch(state, { immediate: true })
+    if (!channel.startsWith('vod:')) {
+      updateStreamDelay(state)
+      startStreamDelayPolling(state)
+    }
   }
 
   const scheduleRefresh = () => {
@@ -5270,14 +5622,27 @@
       .ttc-fav-emote-img { max-width: 28px; max-height: 28px; object-fit: contain; pointer-events: none; }
       [data-ttc-fav="true"] { position: relative; }
       [data-ttc-fav="true"]::after { content: '★'; content: '★' / ''; position: absolute; top: 1px; right: 2px; font-size: 9px; line-height: 1; color: #f59e0b; pointer-events: none; }
+      .ttc-followed-list { display: flex !important; flex-direction: column !important; }
+      .ttc-side-nav-card { position: relative; }
+      .ttc-pin-streamer-btn { position: absolute; inset-inline-end: 6px; inset-block-start: 50%; transform: translateY(-50%); z-index: 2; display: inline-flex; align-items: center; justify-content: center; min-inline-size: 24px; min-block-size: 24px; padding: 0; border: 0; border-radius: 4px; background: var(--color-background-base, rgba(24, 24, 27, 0.85)); color: var(--color-text-alt-2, #adadb8); font-size: 13px; line-height: 1; cursor: pointer; opacity: 0; }
+      .ttc-side-nav-card:hover .ttc-pin-streamer-btn, .ttc-side-nav-card:focus-within .ttc-pin-streamer-btn, .ttc-pin-streamer-btn:focus-visible, .ttc-pin-streamer-btn[aria-pressed="true"] { opacity: 1; }
+      .ttc-pin-streamer-btn[aria-pressed="true"] { color: #f59e0b; background: transparent; }
+      .ttc-pin-streamer-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .side-nav--collapsed .ttc-pin-streamer-btn { display: none !important; }
+      .stream-chat-header:has(> .ttc-stream-delay:not([hidden])) { position: relative; }
+      .ttc-stream-delay { position: absolute; inset-inline-start: 42px; inset-block-start: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 999px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); color: var(--color-text-alt-2, #adadb8); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.4; white-space: nowrap; pointer-events: auto; }
+      .ttc-stream-delay[hidden] { display: none !important; }
+      .ttc-stream-delay[data-level="low"] { color: #22c55e; border-color: rgba(34, 197, 94, 0.4); }
+      .ttc-stream-delay[data-level="medium"] { color: #f59e0b; border-color: rgba(245, 158, 11, 0.45); }
+      .ttc-stream-delay[data-level="high"] { color: #ef4444; border-color: rgba(239, 68, 68, 0.5); }
       @media (prefers-contrast: more) {
-        .ttc-deleted-tag, .ttc-fav-emotes { border-color: currentColor; }
-        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"] { outline: 2px solid currentColor; }
+        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-stream-delay { border-color: currentColor; }
+        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
-        .ttc-deleted-tag { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-deleted-tag, .ttc-stream-delay { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-fav-emotes { border-bottom-color: ButtonText; }
-        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"] { outline: 2px solid Highlight; }
+        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid Highlight; }
       }
       .right-column--below .chat-room__content > :has(~ [class*="chat-list--"]),
       .right-column--below .chat-room__notifications,
@@ -5293,8 +5658,13 @@
         favoriteEmotesRevision++
         syncEmotePickers(true)
       }
+      if (event.key === PINNED_STREAMERS_KEY || event.key === null) {
+        pinnedStreamersCache = null
+        pinnedStreamersRevision++
+        syncPinnedStreamers()
+      }
     })
-    document.addEventListener('contextmenu', handleEmoteContextMenu)
+    document.addEventListener('click', handleEmoteFavoriteClick, true)
     const handleViewportScroll = event => {
       if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
@@ -5320,15 +5690,26 @@
       })) {
         scheduleEmotePickerSync()
       }
+      if (mutations.some(mutation => {
+        const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
+        if (el?.closest?.('.ttc-pin-streamer-btn')) return false
+        return Boolean(el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], nav') ||
+          [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 &&
+            (node.matches?.('.side-nav, [data-a-target="side-nav-bar"], .side-nav-card, [data-test-selector="followed-section"], [data-test-selector="followed-channel"]') ||
+              $('.side-nav-card, [data-test-selector="followed-channel"]', node))))
+      })) {
+        schedulePinnedStreamersSync()
+      }
       if (mounted?.button.isConnected && mounted.panel.isConnected &&
         mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
       if (mutations.some(mutation => {
         const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
+        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-stream-delay, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
       })) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
     syncEmotePickers(true)
+    syncPinnedStreamers()
     window.addEventListener('popstate', scheduleRefresh)
     try {
       const hist = window.history || (typeof history !== 'undefined' ? history : null)
@@ -5351,14 +5732,23 @@
     document.addEventListener('visibilitychange', () => {
       handleMessageVisibility()
       if (document.hidden) {
-        if (mounted) stopCommunityWatchTimer(mounted)
+        if (mounted) {
+          stopCommunityWatchTimer(mounted)
+          stopStreamDelayPolling(mounted)
+        }
         for (const history of histories.values()) {
           if (history.saveQueue?.size || history.deleteQueue?.size) flushHistory(history).catch(() => {})
         }
       } else {
         pruneHistories()
         if (watchTitleFlashRemaining === Infinity) stopWatchTitleFlash(true)
-        if (mounted) syncCommunityWatch(mounted)
+        if (mounted) {
+          syncCommunityWatch(mounted)
+          if (!mounted.history.channel.startsWith('vod:')) {
+            updateStreamDelay(mounted)
+            startStreamDelayPolling(mounted)
+          }
+        }
       }
     })
     window.addEventListener('focus', () => {

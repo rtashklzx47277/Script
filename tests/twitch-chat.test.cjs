@@ -232,7 +232,9 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     processIrcMessageData, parseIrcTags, formatDeletedLabel, deletedMessages,
     FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote, reorderFavoriteEmote,
-    extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteContextMenu,
+    extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteFavoriteClick,
+    PINNED_STREAMERS_KEY, loadPinnedStreamers, savePinnedStreamers, togglePinnedStreamer, syncPinnedStreamers,
+    findTwitchPlayerInstance, readStreamLatencySeconds, formatStreamDelay, updateStreamDelay,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
     setMounted: state => { mounted = state }
@@ -5610,8 +5612,11 @@ test('Twitch deleted messages: always-on IRC CLEARMSG/CLEARCHAT retention, nativ
   assert.equal(restoredTo.view.querySelector('.ttc-deleted-tag').textContent, '（已禁言 10 分鐘）')
 })
 
-test('Twitch favorite emotes: right-click toggle, picker injection, search filter, persistence, and input insertion', () => {
+test('Twitch favorite emotes: Alt+left-click toggle, picker injection, search filter, persistence, and input insertion', () => {
   const env = boot({ trustedTypes: true })
+  assert.equal(env.document.listeners.has('contextmenu'), false, 'must not register contextmenu hook')
+  assert.equal(env.document.listeners.has('click'), true, 'registers delegated capture click handler')
+
   const room = env.document.body.appendChild(new env.Element('div'))
   room.className = 'stream-chat'
   const chatInput = room.appendChild(new env.Element('div'))
@@ -5652,22 +5657,49 @@ test('Twitch favorite emotes: right-click toggle, picker injection, search filte
   assert.equal(scrollArea.children[1], section)
   assert.equal(favSection.querySelector('.ttc-fav-empty').hidden, false)
 
-  // Right-click on non-emote element does not preventDefault
-  const nonEmoteBtn = picker.appendChild(new env.Element('button'))
+  // Normal left-click without Alt does NOT toggle favorite or preventDefault
   let defaultPrevented = false
-  env.api.handleEmoteContextMenu({ target: nonEmoteBtn, preventDefault() { defaultPrevented = true } })
+  let stopped = false
+  env.api.handleEmoteFavoriteClick({
+    target: kappa.img,
+    altKey: false,
+    button: 0,
+    preventDefault() { defaultPrevented = true },
+    stopPropagation() { stopped = true },
+    stopImmediatePropagation() { stopped = true },
+  })
+  assert.equal(defaultPrevented, false)
+  assert.equal(stopped, false)
+  assert.equal(env.api.loadFavoriteEmotes().length, 0)
+
+  // Alt+click on non-emote element does not preventDefault
+  const nonEmoteBtn = picker.appendChild(new env.Element('button'))
+  env.api.handleEmoteFavoriteClick({
+    target: nonEmoteBtn,
+    altKey: true,
+    button: 0,
+    preventDefault() { defaultPrevented = true },
+  })
   assert.equal(defaultPrevented, false)
 
-  // Right-click on Kappa img adds it to favorites, prevents default, and marks native button
-  env.api.handleEmoteContextMenu({ target: kappa.img, preventDefault() { defaultPrevented = true } })
+  // Alt+left-click on Kappa img adds it to favorites, prevents default, stops propagation, and marks native button
+  env.api.handleEmoteFavoriteClick({
+    target: kappa.img,
+    altKey: true,
+    button: 0,
+    preventDefault() { defaultPrevented = true },
+    stopPropagation() { stopped = true },
+    stopImmediatePropagation() { stopped = true },
+  })
   assert.equal(defaultPrevented, true)
+  assert.equal(stopped, true)
   assert.equal(kappa.btn.getAttribute('data-ttc-fav'), 'true')
   assert.equal(pog.btn.getAttribute('data-ttc-fav'), null)
   assert.equal(favSection.querySelector('.ttc-fav-title').textContent, '★ 我的最愛（1）')
   assert.equal(favSection.querySelectorAll('.ttc-fav-emote-btn').length, 1)
 
-  // Right-click on PogChamp adds it; picker search filters favorite grid
-  env.api.handleEmoteContextMenu({ target: pog.btn, preventDefault() {} })
+  // Alt+left-click on PogChamp adds it; picker search filters favorite grid
+  env.api.handleEmoteFavoriteClick({ target: pog.btn, altKey: true, button: 0, preventDefault() {}, stopPropagation() {} })
   assert.equal(favSection.querySelectorAll('.ttc-fav-emote-btn').length, 2)
   pickerSearch.value = 'pog'
   pickerSearch.listeners.get('input')()
@@ -5676,10 +5708,12 @@ test('Twitch favorite emotes: right-click toggle, picker injection, search filte
   pickerSearch.value = ''
   pickerSearch.listeners.get('input')()
 
-  // Clicking favorite button delegates to native picker button if present
+  // Clicking favorite button without Alt delegates to native picker button; with Alt it skips insert
   let nativeClicks = 0
   kappa.btn.click = () => { nativeClicks++ }
-  favSection.querySelector('.ttc-fav-emote-btn').listeners.get('click')({})
+  favSection.querySelector('.ttc-fav-emote-btn').listeners.get('click')({ altKey: true })
+  assert.equal(nativeClicks, 0)
+  favSection.querySelector('.ttc-fav-emote-btn').listeners.get('click')({ altKey: false })
   assert.equal(nativeClicks, 1)
 
   // When native button is absent (e.g. virtualized/other tab), fallback inserts into chat input with spacing
@@ -5699,10 +5733,10 @@ test('Twitch favorite emotes: right-click toggle, picker injection, search filte
   assert.equal(env.api.insertEmoteIntoChatInput('LUL', picker), true)
   assert.deepEqual(insertedCalls, [' LUL '])
 
-  // Right-click on favorite button removes emote from favorites
+  // Alt+left-click on favorite button removes emote from favorites
   const favBtn = favSection.querySelector('.ttc-fav-emote-btn')
   let favPrevented = false
-  env.api.handleEmoteContextMenu({ target: favBtn, preventDefault() { favPrevented = true } })
+  env.api.handleEmoteFavoriteClick({ target: favBtn, altKey: true, button: 0, preventDefault() { favPrevented = true }, stopPropagation() {} })
   assert.equal(favPrevented, true)
   assert.equal(env.api.loadFavoriteEmotes().map(e => e.code).join(','), 'PogChamp')
 
@@ -5875,4 +5909,170 @@ test('Twitch favorite emotes: reorder via API, drag-and-drop, and Alt+ArrowLeft/
   assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['PogChamp', 'LUL', 'Kappa'])
   const persisted = JSON.parse(env.storage.get(env.api.FAVORITE_EMOTES_KEY))
   assert.deepEqual(persisted.map(e => e.code), ['PogChamp', 'LUL', 'Kappa'])
+})
+
+test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without moving DOM, persistence, and recommended isolation', () => {
+  const env = boot({ trustedTypes: true })
+  const sideNav = env.document.body.appendChild(new env.Element('nav'))
+  sideNav.className = 'side-nav'
+
+  const followedSection = sideNav.appendChild(new env.Element('div'))
+  followedSection.setAttribute('data-test-selector', 'followed-section')
+  const followedList = followedSection.appendChild(new env.Element('div'))
+
+  const recommendedSection = sideNav.appendChild(new env.Element('div'))
+  recommendedSection.className = 'side-nav-section'
+  recommendedSection.setAttribute('aria-label', '推薦頻道')
+
+  const makeCard = (parent, login, live) => {
+    const item = parent.appendChild(new env.Element('div'))
+    const card = item.appendChild(new env.Element('div'))
+    card.className = 'side-nav-card'
+    const link = card.appendChild(new env.Element('a'))
+    link.className = 'side-nav-card__link'
+    link.setAttribute('href', `/${login}`)
+    if (live) {
+      const status = card.appendChild(new env.Element('span'))
+      status.setAttribute('data-a-target', 'side-nav-live-status')
+      status.textContent = '1.2萬'
+    } else {
+      const avatar = card.appendChild(new env.Element('div'))
+      avatar.className = 'side-nav-card__avatar--offline'
+    }
+    return { item, card, link }
+  }
+
+  const liveUnpinned = makeCard(followedList, 'live_a', true)
+  const livePinned = makeCard(followedList, 'live_b', true)
+  const offlineUnpinned = makeCard(followedList, 'off_a', false)
+  const offlinePinned = makeCard(followedList, 'off_b', false)
+  const recCard = makeCard(recommendedSection, 'rec_a', true)
+
+  assert.equal(env.api.syncPinnedStreamers(), true)
+  assert.equal(followedList.classList.contains('ttc-followed-list'), true)
+  assert.ok(livePinned.card.querySelector('.ttc-pin-streamer-btn'))
+  assert.equal(recCard.card.querySelector('.ttc-pin-streamer-btn'), null, 'must ignore recommended channels')
+
+  // Click ★ on live_b and off_b; DOM children remain untouched while CSS order sorts pinned live < unpinned live < pinned offline < unpinned offline
+  const initialDomOrder = [...followedList.children]
+  let pinPrevented = false
+  let pinStopped = false
+  livePinned.card.querySelector('.ttc-pin-streamer-btn').listeners.get('click')({
+    preventDefault() { pinPrevented = true },
+    stopPropagation() { pinStopped = true },
+  })
+  assert.equal(pinPrevented, true)
+  assert.equal(pinStopped, true)
+  offlinePinned.card.querySelector('.ttc-pin-streamer-btn').listeners.get('click')({ preventDefault() {}, stopPropagation() {} })
+
+  assert.deepEqual([...followedList.children], initialDomOrder, 'never moves React-owned sidebar DOM nodes')
+  assert.equal(livePinned.card.querySelector('.ttc-pin-streamer-btn').getAttribute('aria-pressed'), 'true')
+  assert.equal(livePinned.card.querySelector('.ttc-pin-streamer-btn').textContent, '★')
+  assert.equal(liveUnpinned.card.querySelector('.ttc-pin-streamer-btn').getAttribute('aria-pressed'), 'false')
+  assert.equal(liveUnpinned.card.querySelector('.ttc-pin-streamer-btn').textContent, '☆')
+
+  const oLivePinned = Number(livePinned.item.style.order)
+  const oLiveUnpinned = liveUnpinned.item.style.order === '' ? 0 : Number(liveUnpinned.item.style.order)
+  const oOffPinned = Number(offlinePinned.item.style.order)
+  const oOffUnpinned = Number(offlineUnpinned.item.style.order)
+  assert.ok(oLivePinned < oLiveUnpinned)
+  assert.ok(oLiveUnpinned < oOffPinned)
+  assert.ok(oOffPinned < oOffUnpinned)
+
+  // Persistence & cross-tab storage sync + blocked storage fallback
+  const savedPins = env.storage.get(env.api.PINNED_STREAMERS_KEY)
+  assert.deepEqual(JSON.parse(savedPins), ['live_b', 'off_b'])
+  const fresh = boot({})
+  fresh.storage.set(fresh.api.PINNED_STREAMERS_KEY, savedPins)
+  assert.deepEqual([...fresh.api.loadPinnedStreamers()], ['live_b', 'off_b'])
+  fresh.storage.set(fresh.api.PINNED_STREAMERS_KEY, JSON.stringify(['live_a']))
+  fresh.listeners.get('storage')({ key: fresh.api.PINNED_STREAMERS_KEY })
+  assert.deepEqual([...fresh.api.loadPinnedStreamers()], ['live_a'])
+
+  const blocked = boot({ blocked: true })
+  assert.equal(blocked.api.togglePinnedStreamer('alice').pinned, true)
+  assert.deepEqual([...blocked.api.loadPinnedStreamers()], ['alice'])
+})
+
+test('Twitch stream delay: reads latency via Fiber getLiveLatency/getStats, updates levels, hides on VOD/hidden, and cleans up on unmount', () => {
+  const env = boot({ trustedTypes: true })
+  const player = env.document.body.appendChild(new env.Element('div'))
+  player.setAttribute('data-a-target', 'video-player')
+  const video = player.appendChild(new env.Element('video'))
+  video.ended = false
+
+  let latency = 2.34
+  let statsLatency = null
+  player.__reactFiber$test = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        getLiveLatency: () => latency,
+        getStats: () => (statsLatency !== null ? { hlsLatencyBroadcaster: statsLatency } : null),
+      },
+    },
+  }
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const actions = header.appendChild(new env.Element('div'))
+  actions.className = 'actions'
+  const viewerWrap = actions.appendChild(new env.Element('div'))
+  const viewerBtn = viewerWrap.appendChild(new env.Element('button'))
+  viewerBtn.setAttribute('data-test-selector', 'chat-viewer-list')
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  assert.equal(actions.children[0], state.button, 'preserves actions.children[0] position')
+  const badge = header.querySelector('.ttc-stream-delay')
+  assert.ok(badge)
+  assert.equal(badge.hidden, false)
+  assert.equal(badge.textContent, '2.3s')
+  assert.equal(badge.getAttribute('data-level'), 'low')
+
+  // Medium & high & >= 60s formatting + getStats fallback
+  latency = 8.4
+  const pollTimer = [...env.timers.entries()].find(([, t]) => t.delay === 2000)
+  assert.ok(pollTimer, 'schedules 2s stream delay polling')
+  env.timers.delete(pollTimer[0])
+  pollTimer[1].fn()
+  assert.equal(badge.textContent, '8.4s')
+  assert.equal(badge.getAttribute('data-level'), 'medium')
+
+  latency = NaN
+  statsLatency = 72
+  assert.equal(env.api.updateStreamDelay(state), true)
+  assert.equal(badge.textContent, '1m 12s')
+  assert.equal(badge.getAttribute('data-level'), 'high')
+
+  // Video ended hides badge; visibility hidden stops polling and visible resumes
+  video.ended = true
+  assert.equal(env.api.updateStreamDelay(state), false)
+  assert.equal(badge.hidden, true)
+  video.ended = false
+  env.document.hidden = true
+  env.document.listeners.get('visibilitychange')()
+  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
+  env.document.hidden = false
+  env.document.listeners.get('visibilitychange')()
+  assert.equal(badge.hidden, false)
+  assert.equal([...env.timers.values()].some(t => t.delay === 2000), true)
+
+  // Unmount removes badge and stops polling
+  env.api.unmount()
+  assert.equal(header.querySelector('.ttc-stream-delay'), null)
+  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
+
+  // VOD page keeps stream delay hidden and does not poll
+  env.location.pathname = '/videos/123456'
+  env.location.href = 'https://www.twitch.tv/videos/123456'
+  env.api.refresh()
+  const vodState = env.api.mounted
+  assert.equal(env.api.updateStreamDelay(vodState), false)
+  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
+  env.api.unmount()
 })
