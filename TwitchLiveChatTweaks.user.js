@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.1
+// @version     0.17.2
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示與上線閃爍提醒、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -39,9 +39,7 @@
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
   const WATCH_PULSE_DURATION_MS = 3200
-  const WATCH_TITLE_FLASH_INTERVAL_MS = 1000
-  const WATCH_TITLE_FLASH_FG_TICKS = 6
-  const WATCH_TITLE_PREFIX_RE = /^(?:🟢(?:\(\d+\))?\s+|🔔\s+[^\r\n]+?\s+在線\s+-\s+)/
+  const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
   const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
@@ -3187,7 +3185,6 @@
   }
 
   let triggerWatchButtonPulse = () => {}
-  let startWatchTitleFlash = () => {}
   let sendWatchDesktopNotification = () => {}
 
   const notifyNewOnlineUsers = (watchState, state = mounted) => {
@@ -3197,10 +3194,7 @@
     for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
-    if (activeState) {
-      triggerWatchButtonPulse(activeState)
-      startWatchTitleFlash(activeState, newlyOnline)
-    }
+    if (activeState) triggerWatchButtonPulse(activeState)
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
     if (activeSettings?.watchDesktopNotify === true) {
       sendWatchDesktopNotification(watchState.channel, newlyOnline, activeSettings)
@@ -3381,10 +3375,6 @@
   }
 
   let watchTitleObserver = null
-  let watchTitleFlashTimer = 0
-  let watchTitleFlashPhase = false
-  let watchTitleFlashRemaining = 0
-  let watchTitleFlashNames = ''
   let watchBaseTitle = ''
   let watchLastAppliedTitle = ''
 
@@ -3404,23 +3394,6 @@
     }, WATCH_PULSE_DURATION_MS)
   }
 
-  const formatWatchTitleNames = list => {
-    const names = [...new Set((list || []).map(item => item?.login).filter(Boolean))]
-    if (!names.length) return ''
-    return names.length > 3 ? `${names.slice(0, 3).join('、')} 等${names.length}人` : names.join('、')
-  }
-
-  const stopWatchTitleFlash = (resync = false) => {
-    if (watchTitleFlashTimer) {
-      clearTimeout(watchTitleFlashTimer)
-      watchTitleFlashTimer = 0
-    }
-    watchTitleFlashPhase = false
-    watchTitleFlashRemaining = 0
-    watchTitleFlashNames = ''
-    if (resync && mounted) syncWatchDocumentTitle(mounted)
-  }
-
   const syncWatchDocumentTitle = state => {
     if (typeof document === 'undefined' || typeof document.title !== 'string') return
     const online = state ? getWatchOnlineList(state) : []
@@ -3430,7 +3403,6 @@
     }
     const baseTitle = watchBaseTitle
     if (!state || !online.length) {
-      stopWatchTitleFlash(false)
       watchTitleObserver?.disconnect()
       watchTitleObserver = null
       watchBaseTitle = ''
@@ -3438,9 +3410,7 @@
       if (currentTitle !== baseTitle) document.title = baseTitle
       return
     }
-    const nextTitle = watchTitleFlashTimer && watchTitleFlashPhase
-      ? `🔔 ${watchTitleFlashNames || formatWatchTitleNames(online)} 在線 - ${baseTitle}`
-      : `🟢 ${baseTitle}`
+    const nextTitle = `🟢 ${baseTitle}`
     watchLastAppliedTitle = nextTitle
     if (currentTitle !== nextTitle) document.title = nextTitle
     const titleEl = $('title', document.head || document)
@@ -3450,54 +3420,6 @@
       })
       watchTitleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true })
     }
-  }
-
-  startWatchTitleFlash = (state, newlyOnline = []) => {
-    if (!state || mounted !== state) return
-    const online = getWatchOnlineList(state)
-    if (!online.length) return
-    if (watchTitleFlashTimer) {
-      clearTimeout(watchTitleFlashTimer)
-      watchTitleFlashTimer = 0
-    }
-    const names = formatWatchTitleNames(newlyOnline?.length ? newlyOnline : online)
-    const isBackground = Boolean(
-      typeof document !== 'undefined' &&
-      (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()))
-    )
-    watchTitleFlashNames = names
-    watchTitleFlashPhase = false
-    watchTitleFlashRemaining = isBackground ? Infinity : WATCH_TITLE_FLASH_FG_TICKS
-    const scheduleNextTick = () => {
-      watchTitleFlashTimer = setTimeout(() => {
-        watchTitleFlashTimer = 0
-        if (!mounted || mounted !== state || !getWatchOnlineList(state).length) {
-          stopWatchTitleFlash(true)
-          return
-        }
-        const stillBackground = Boolean(
-          typeof document !== 'undefined' &&
-          (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()))
-        )
-        if (stillBackground) {
-          watchTitleFlashRemaining = Infinity
-        } else if (watchTitleFlashRemaining === Infinity || watchTitleFlashRemaining <= 0) {
-          stopWatchTitleFlash(true)
-          return
-        }
-        watchTitleFlashPhase = !watchTitleFlashPhase
-        if (!stillBackground) {
-          watchTitleFlashRemaining--
-          if (watchTitleFlashRemaining <= 0 && !watchTitleFlashPhase) {
-            stopWatchTitleFlash(true)
-            return
-          }
-        }
-        scheduleNextTick()
-        syncWatchDocumentTitle(state)
-      }, WATCH_TITLE_FLASH_INTERVAL_MS)
-    }
-    scheduleNextTick()
   }
 
   sendWatchDesktopNotification = (channel, newlyOnline, settings) => {
@@ -5178,7 +5100,6 @@
     mounted.scroller.classList.remove('ttc-source')
     clearVodMentionHighlights(mounted.scroller)
     clearNativeDeletedMarks(mounted.scroller)
-    stopWatchTitleFlash(false)
     mounted = null
     syncWatchDocumentTitle(null)
   }
@@ -5573,14 +5494,10 @@
         }
       } else {
         pruneHistories()
-        if (watchTitleFlashRemaining === Infinity) stopWatchTitleFlash(true)
         if (mounted) {
           syncCommunityWatch(mounted)
         }
       }
-    })
-    window.addEventListener('focus', () => {
-      if (watchTitleFlashRemaining === Infinity) stopWatchTitleFlash(true)
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
     setInterval(() => { if (!document.hidden) pruneHistories() }, 60000)

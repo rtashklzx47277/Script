@@ -1554,14 +1554,11 @@ test('Twitch screenshot & tooltips: Trusted Types SVG icon builds cleanly, hideT
   const env = boot(scripts[1], 'worker', '/', { trustedTypes: true })
   const player = new env.Element()
   player.rect = { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 }
-  const controls = new env.Element()
+  const controls = player.appendChild(new env.Element())
   const slot = controls.appendChild(new env.Element())
   const wrapper = slot.appendChild(new env.Element())
   const theater = wrapper.appendChild(new env.Element('button'))
-  player.queries.set(
-    'button[data-a-target="player-theatre-mode-button"], button[aria-label^="劇院模式"], button[aria-label^="Theater Mode"]',
-    [theater]
-  )
+  theater.setAttribute('data-a-target', 'player-theatre-mode-button')
   // No pre-existing screenshot slot.
   player.queries.set('[data-a-target="video-player"]', [player])
 
@@ -2000,14 +1997,11 @@ test('Tooltips WCAG 1.4.13 (Twitch & YouTube): role=tooltip, aria-describedby, h
   const tw = boot(scripts[1], 'worker', '/example')
   const player = new tw.Element()
   player.rect = { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 }
-  const controls = new tw.Element()
+  const controls = player.appendChild(new tw.Element())
   const slot = controls.appendChild(new tw.Element())
   const wrapper = slot.appendChild(new tw.Element())
   const theater = wrapper.appendChild(new tw.Element('button'))
-  player.queries.set(
-    'button[data-a-target="player-theatre-mode-button"], button[aria-label^="劇院模式"], button[aria-label^="Theater Mode"]',
-    [theater],
-  )
+  theater.setAttribute('data-a-target', 'player-theatre-mode-button')
   tw.api.ensurePlayerState(player)
   tw.api.ensureScreenshotButtons(player)
   const twBtn = controls.children[0].children[0].children[0]
@@ -2903,4 +2897,66 @@ test('Twitch live catch-up: fallback placement without settings slot, live chann
   const durationEl = offlinePlayer.appendChild(new env.Element('p'))
   durationEl.setAttribute('data-a-target', 'player-seekbar-duration')
   assert.equal(env.api.isLivePlayer(offlinePlayer), false)
+})
+
+test('Twitch live catch-up: inserts right next to nested settings slot in theater mode even when theater hook is absent', () => {
+  const env = boot(scripts[1], 'worker', '/samoago', { trustedTypes: true })
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+
+  const video = player.appendChild(new env.Element('video'))
+  Object.assign(video, {
+    playbackRate: 1,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 2,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => 2.5 },
+  })
+  video.closest = selector => (player.matches(selector) ? player : null)
+
+  // Mirror real Twitch Theater Mode .player-controls__right-control-group DOM:
+  // [clipSlot, nestedSettingsSlot, spacer1, spacer2, screenshotSlot, theaterExitSlot (no data-a-target), fullscreenSlot]
+  const controls = player.appendChild(new env.Element())
+  controls.className = 'player-controls__right-control-group'
+
+  const clipSlot = controls.appendChild(new env.Element())
+  const clipBtn = clipSlot.appendChild(new env.Element('button'))
+  clipBtn.setAttribute('aria-label', '剪輯 (alt+x)')
+
+  const settingsSlot = controls.appendChild(new env.Element())
+  settingsSlot.appendChild(new env.Element())
+  const settingsNested = settingsSlot.appendChild(new env.Element())
+  const settingsInject = settingsNested.appendChild(new env.Element())
+  const settingsWrapper = settingsInject.appendChild(new env.Element())
+  const settingsBtn = settingsWrapper.appendChild(new env.Element('button'))
+  settingsBtn.setAttribute('data-a-target', 'player-settings-button')
+
+  controls.appendChild(new env.Element())
+  controls.appendChild(new env.Element())
+
+  const screenshotSlot = controls.appendChild(new env.Element())
+  screenshotSlot.dataset.twitchPlayerTweaksSlot = 'screenshot'
+
+  const theaterSlot = controls.appendChild(new env.Element())
+  const theaterWrapper = theaterSlot.appendChild(new env.Element())
+  const theaterExitBtn = theaterWrapper.appendChild(new env.Element('button'))
+  theaterExitBtn.setAttribute('aria-label', '離開劇院模式 (alt+t)')
+
+  const fullscreenSlot = controls.appendChild(new env.Element())
+  const fullscreenWrapper = fullscreenSlot.appendChild(new env.Element())
+  const fullscreenBtn = fullscreenWrapper.appendChild(new env.Element('button'))
+  fullscreenBtn.setAttribute('data-a-target', 'player-fullscreen-button')
+
+  env.selectors.set('[data-a-target="video-player"]', [player])
+  env.api.refresh()
+
+  assert.equal(controls.children.length, 8)
+  assert.equal(controls.children[1], settingsSlot)
+  assert.equal(controls.children[2].getAttribute('data-twitch-player-tweaks-slot'), 'live-catchup')
+  const liveBtn = controls.children[2].children[0].children[0]
+  assert.equal(liveBtn.getAttribute('data-twitch-player-tweaks'), 'live-catchup')
+  assert.ok(liveBtn.children[0].tagName === 'svg')
 })

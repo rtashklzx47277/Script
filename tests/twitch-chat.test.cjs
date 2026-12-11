@@ -228,7 +228,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     fixVodEmoteOffsets, installVodEmoteFetchFix, installIrcMembershipHook,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
     recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
-    syncWatchDocumentTitle, triggerWatchButtonPulse, startWatchTitleFlash, stopWatchTitleFlash,
+    syncWatchDocumentTitle, triggerWatchButtonPulse,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     processIrcMessageData, parseIrcTags, formatDeletedLabel, deletedMessages,
     FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote, reorderFavoriteEmote,
@@ -5758,88 +5758,6 @@ test('Twitch favorite emotes: Alt+left-click toggle, picker injection, search fi
     src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0',
   }).added, true)
   assert.deepEqual([...blockedEnv.api.loadFavoriteEmotes().map(e => e.code)], ['Kappa'])
-})
-
-test('Twitch community watch: tab title flashes on new online user in foreground and background without nesting', async () => {
-  const env = boot({
-    saved: JSON.stringify({ watchUsers: ['alice', 'bob'] }),
-    fetch: async () => ({
-      ok: true,
-      async json() { return { data: { channel: { chatters: { moderators: [], vips: [] } } } } },
-    }),
-  })
-  const stream = env.document.body.appendChild(new env.Element('div'))
-  stream.className = 'stream-chat'
-  const header = stream.appendChild(new env.Element('div'))
-  header.className = 'stream-chat-header'
-  const host = stream.appendChild(new env.Element('div'))
-  const scroller = host.appendChild(new env.Element('div'))
-  scroller.setAttribute('data-a-target', 'chat-scroller')
-
-  env.api.refresh()
-  const state = env.api.mounted
-  await env.api.getCommunityWatchState('sample_channel').inflight
-
-  const runNextFlashTick = () => {
-    const entry = [...env.timers.entries()].find(([, t]) => t.delay === 1000)
-    if (!entry) return false
-    env.timers.delete(entry[0])
-    entry[1].fn()
-    return true
-  }
-
-  // 1. Foreground join starts 6-tick flash (3 bell cycles) and returns to steady green dot
-  const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
-  void new env.MessageEvent('message', {
-    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
-    target: ircSocket,
-  }).data
-  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
-  assert.equal(runNextFlashTick(), false, 'foreground flash stops cleanly after 6 ticks')
-
-  // 2. Background join flashes continuously, survives base title updates without nesting, and stops on focus/visibility
-  env.document.hidden = true
-  void new env.MessageEvent('message', {
-    data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
-    target: ircSocket,
-  }).data
-  for (let i = 0; i < 8; i++) {
-    assert.equal(runNextFlashTick(), true)
-    const expected = i % 2 === 0
-      ? '🔔 bob 在線 - sample_channel - Twitch'
-      : '🟢 sample_channel - Twitch'
-    assert.equal(env.document.title, expected)
-  }
-  env.document.title = 'new_stream - Twitch'
-  env.api.syncWatchDocumentTitle(state)
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🔔 bob 在線 - new_stream - Twitch')
-
-  env.document.hidden = false
-  env.document.listeners.get('visibilitychange')()
-  assert.equal(env.document.title, '🟢 new_stream - Twitch')
-  assert.equal(runNextFlashTick(), false, 'returning to foreground stops background flash')
-
-  // 3. Unmount stops flash and restores base title
-  env.document.hidden = true
-  env.api.startWatchTitleFlash(state, [{ login: 'alice' }])
-  assert.equal(runNextFlashTick(), true)
-  assert.equal(env.document.title, '🔔 alice 在線 - new_stream - Twitch')
-  env.api.unmount()
-  assert.equal(env.document.title, 'new_stream - Twitch')
-  assert.equal(runNextFlashTick(), false)
 })
 
 test('Twitch favorite emotes: reorder via API, drag-and-drop, and Alt+ArrowLeft/ArrowRight with focus preservation', () => {

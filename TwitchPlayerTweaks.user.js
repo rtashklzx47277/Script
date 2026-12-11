@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.1
+// @version     0.6.2
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -33,12 +33,24 @@
   const THEATER_BUTTON_SELECTOR = [
     'button[data-a-target="player-theatre-mode-button"]',
     'button[aria-label^="劇院模式"]',
+    'button[aria-label^="離開劇院模式"]',
     'button[aria-label^="Theater Mode"]',
+    'button[aria-label^="Theatre Mode"]',
+    'button[aria-label^="Exit Theater Mode"]',
+    'button[aria-label^="Exit Theatre Mode"]',
   ].join(', ')
   const SETTINGS_BUTTON_SELECTOR = [
     'button[data-a-target="player-settings-button"]',
     'button[aria-label^="設定"]',
     'button[aria-label^="Settings"]',
+  ].join(', ')
+  const FULLSCREEN_BUTTON_SELECTOR = [
+    'button[data-a-target="player-fullscreen-button"]',
+    'button[aria-label^="全螢幕"]',
+    'button[aria-label^="退出全螢幕"]',
+    'button[aria-label^="離開全螢幕"]',
+    'button[aria-label^="Fullscreen"]',
+    'button[aria-label^="Exit Fullscreen"]',
   ].join(', ')
   const LIVE_INDICATOR_SELECTOR = [
     '[data-a-target="player-overlay-live-indicator"]',
@@ -1149,7 +1161,8 @@
         video.buffered?.length > 0 ||
         video.readyState >= 1 ||
         Boolean($(SETTINGS_BUTTON_SELECTOR, player)) ||
-        Boolean($(THEATER_BUTTON_SELECTOR, player))
+        Boolean($(THEATER_BUTTON_SELECTOR, player)) ||
+        Boolean($(FULLSCREEN_BUTTON_SELECTOR, player))
       )
     ) {
       return true
@@ -1339,17 +1352,28 @@
     const theaterButton = state.theaterButton?.isConnected
       ? state.theaterButton
       : $(THEATER_BUTTON_SELECTOR, player)
-    const theaterButtonWrapper = theaterButton?.parentElement
-    const theaterSlot = theaterButtonWrapper?.parentElement
-    const controls = theaterSlot?.parentElement
-    if (!theaterButtonWrapper || !theaterSlot || !controls) return
+    const fullscreenButton = $(FULLSCREEN_BUTTON_SELECTOR, player)
+    const controls =
+      $('.player-controls__right-control-group', player) ||
+      theaterButton?.parentElement?.parentElement?.parentElement ||
+      fullscreenButton?.parentElement?.parentElement?.parentElement
+    if (!controls) return
 
     const settingsButton = $(SETTINGS_BUTTON_SELECTOR, controls)
+    const templateButton = theaterButton || fullscreenButton || settingsButton
+    const templateButtonWrapper = templateButton?.parentElement
+    const templateSlot = templateButtonWrapper?.parentElement
+    if (!templateButton || !templateButtonWrapper || !templateSlot) return
+
     const settingsSlot = settingsButton ? findDirectChild(controls, settingsButton) : null
     const siblings = [...controls.children]
+    const fallbackAnchor =
+      (state.screenshotSlot?.parentElement === controls ? state.screenshotSlot : null) ||
+      (theaterButton ? findDirectChild(controls, theaterButton) : null) ||
+      (fullscreenButton ? findDirectChild(controls, fullscreenButton) : null)
     const targetRef = settingsSlot
       ? siblings[siblings.indexOf(settingsSlot) + 1] || null
-      : (state.screenshotSlot?.parentElement === controls ? state.screenshotSlot : theaterSlot)
+      : fallbackAnchor
 
     let liveSlot =
       (state.liveSlot?.parentElement === controls ? state.liveSlot : null) ||
@@ -1360,9 +1384,9 @@
       null
 
     if (!liveSlot) {
-      liveSlot = theaterSlot.cloneNode(false)
-      const liveButtonWrapper = theaterButtonWrapper.cloneNode(false)
-      const liveButton = createLiveCatchupButton(theaterButton, player)
+      liveSlot = templateSlot.cloneNode(false)
+      const liveButtonWrapper = templateButtonWrapper.cloneNode(false)
+      const liveButton = createLiveCatchupButton(templateButton, player)
 
       liveSlot.removeAttribute('data-a-target')
       liveButtonWrapper.removeAttribute('data-a-target')
