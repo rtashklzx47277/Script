@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.16.1
+// @version     0.16.2
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示與上線閃爍提醒、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區，支援左側追蹤清單「★」釘選實況主置頂與聊天室上方即時直播延遲顯示，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -3358,11 +3358,7 @@
     return communityWatchStates.get(channel)?.online || []
   }
 
-  const getToggleTooltipText = state => {
-    const online = getWatchOnlineList(state)
-    if (!online.length) return TOOLTIP_TEXT
-    return `${TOOLTIP_TEXT}｜在線：${online.map(item => `${formatWatchRoleLabel(item.role)} ${item.login}`).join('、')}`
-  }
+  const getToggleTooltipText = () => TOOLTIP_TEXT
 
   const renderWatchMeta = state => {
     const panel = state?.panel
@@ -3620,10 +3616,6 @@
         state.button.removeAttribute('data-watch-pulse')
         clearWatchPulseTimer(state)
         state.button.setAttribute('aria-label', '切換指定用戶聊天室')
-      }
-      if (state.tooltipOpen && state.tooltip) {
-        state.tooltip.textContent = getToggleTooltipText(state)
-        positionTooltip(state)
       }
     }
     renderWatchMeta(state)

@@ -4451,9 +4451,9 @@ test('Twitch community watch: queries MOD/VIP only, turns funnel green, updates 
   // First-time online detection played 1 chime (3 notes)
   assert.equal(oscStarts.length, 3)
 
-  // Hovering funnel shows online MOD/VIP list in tooltip
+  // Hovering funnel keeps tooltip text concise ("聊天室篩選") even when watched users are online
   state.button.listeners.get('mouseenter')()
-  assert.match(state.tooltip.textContent, /^聊天室篩選｜在線：MOD mod_and_vip、VIP vip_user$/)
+  assert.equal(state.tooltip.textContent, '聊天室篩選')
   state.button.listeners.get('blur')()
 
   // Toolbar chips show deduplicated MOD (precedence over VIP) and VIP
