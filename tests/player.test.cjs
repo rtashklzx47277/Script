@@ -2741,33 +2741,41 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
   assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
   assert.ok(liveBtn.children[0].tagName === 'svg')
 
-  // Hovering shows live stream delay and refreshes every 500ms including getStats fallback; blur/Escape clears interval
+  // Focus shows delay once without starting 500ms polling; hover starts 500ms polling and clears on blur/mouseleave
   const tooltip = player.children.find(child => child.className === 'twitch-player-tweaks-tooltip')
   tooltip.rect = { left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 }
   liveBtn.rect = { left: 500, top: 320, right: 524, bottom: 344, width: 24, height: 24 }
+  liveBtn.dispatchEvent({ type: 'focus' })
+  assert.equal(tooltip.textContent, '最低延遲（2.3s）')
+  assert.equal(tooltip.dataset.visible, 'true')
+  assert.equal([...env.timers.values()].some(t => t.delay === 500), false, 'focus must not start delay polling')
+  liveBtn.dispatchEvent({ type: 'blur' })
+
   liveBtn.dispatchEvent({ type: 'mouseenter' })
   assert.equal(tooltip.textContent, '最低延遲（2.3s）')
   assert.equal(tooltip.dataset.visible, 'true')
+  assert.equal([...env.timers.values()].some(t => t.delay === 500), true, 'hover starts 500ms delay polling')
 
   latency = NaN
   statsLatency = 72
   env.flush(500)
   assert.equal(tooltip.textContent, '最低延遲（1m 12s）')
 
-  liveBtn.dispatchEvent({ type: 'blur' })
+  liveBtn.dispatchEvent({ type: 'mouseleave' })
+  env.flush(100)
   assert.equal(tooltip.dataset.visible, 'false')
   assert.equal([...env.timers.values()].some(t => t.delay === 500), false)
 
-  // Low buffer at click shows '已是最低延遲' without accelerating
+  // Low buffer (<= 1.0s) at click shows '已是最低延遲' without accelerating
   const volumeBar = player.children.find(child => child.className === 'twitch-player-tweaks-volume-bar')
-  bufferEnd = 0.4
+  bufferEnd = 0.9
   liveBtn.dispatchEvent({ type: 'click' })
   assert.equal(video.playbackRate, 1)
   assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
   assert.equal(volumeBar.textContent, '已是最低延遲')
   assert.equal(volumeBar.dataset.visible, 'true')
 
-  // Healthy buffer starts 1.5x catch-up, updates open tooltip, restores persistent banner after wheel volume, and finishes at <= 0.5s
+  // Healthy buffer starts 1.5x catch-up, updates open tooltip, restores persistent banner after wheel volume, and finishes at <= 1.0s
   bufferEnd = 3.2
   latency = 4.2
   statsLatency = null
@@ -2790,8 +2798,8 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
   assert.equal(volumeBar.textContent, '追直播中')
   assert.equal(volumeBar.dataset.visible, 'true')
 
-  // Reaching buffer <= 0.5s stops catch-up, restores 1x, and shows '最低延遲'
-  bufferEnd = 0.5
+  // Reaching buffer <= 1.0s stops catch-up, restores 1x, and shows '最低延遲'
+  bufferEnd = 1.0
   env.flush(250)
   assert.equal(video.playbackRate, 1)
   assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
@@ -3030,8 +3038,8 @@ test('Twitch live catch-up: hooks HTMLMediaElement playbackRate to block Twitch 
   otherVideo.playbackRate = 1.25
   assert.equal(otherVideo.playbackRate, 1.25)
 
-  // Waiting event when buffer drops to <= 0.5s stops catch-up, restores 1.0, and unlocks playbackRate writes
-  bufferEnd = 0.3
+  // Waiting event when buffer drops to <= 1.0s stops catch-up, restores 1.0, and unlocks playbackRate writes
+  bufferEnd = 0.8
   video.dispatchEvent({ type: 'waiting' })
   assert.equal(video.playbackRate, 1)
   assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')

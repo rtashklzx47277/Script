@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.3
+// @version     0.6.4
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -77,7 +77,7 @@
   const VOLUME_BAR_DURATION = 3000
   const TOOLTIP_VERTICAL_GAP = 10
   const SCREENSHOT_WORKER_TIMEOUT = 15000
-  const LIVE_CATCHUP_TARGET_BUFFER = 0.5
+  const LIVE_CATCHUP_TARGET_BUFFER = 1.0
   const LIVE_CATCHUP_RATE = 1.5
   const LIVE_CATCHUP_INTERVAL = 250
   const LIVE_TOOLTIP_REFRESH_MS = 500
@@ -600,7 +600,7 @@
       `${buttonRect.top - playerRect.top - tooltipRect.height - TOOLTIP_VERTICAL_GAP}px`
   }
 
-  const showTooltip = (player, button, textOrGetter) => {
+  const showTooltip = (player, button, textOrGetter, { poll = false } = {}) => {
     const state = ensurePlayerState(player)
     clearTimeout(state.tooltipHideTimer)
     state.tooltipHideTimer = 0
@@ -630,7 +630,7 @@
       positionTooltipElement(player, button, state.tooltip)
     })
 
-    if (typeof textOrGetter === 'function') {
+    if (poll && typeof textOrGetter === 'function') {
       state.tooltipRefreshTimer = setInterval(() => {
         if (
           state.tooltipButton !== button ||
@@ -641,6 +641,7 @@
           state.tooltipRefreshTimer = 0
           return
         }
+        if (typeof document !== 'undefined' && document.hidden) return
         const nextText = resolveText()
         if (state.tooltip.textContent !== nextText) {
           state.tooltip.textContent = nextText
@@ -1236,6 +1237,7 @@
     if (!player || vodId || isClipUrl()) return false
     const video = getLiveVideo(player)
     if (!video || video.ended) return false
+    if (video.duration === Infinity || $(LIVE_INDICATOR_SELECTOR, player)) return true
     if (readStreamLatencySeconds(player) !== null) return true
     const instance = findTwitchPlayerInstance(player)
     const isLiveFn = typeof instance?.isLive === 'function'
@@ -1246,7 +1248,6 @@
         return Boolean(isLiveFn())
       } catch (_) {}
     }
-    if (video.duration === Infinity || $(LIVE_INDICATOR_SELECTOR, player)) return true
     if (
       isLiveChannelUrl() &&
       !$(VOD_SEEKBAR_DURATION_SELECTOR, player) &&
@@ -1424,9 +1425,9 @@
 
     const tooltipGetter = () => getLiveTooltipText(player)
     button.addEventListener('click', () => toggleLiveCatchup(player))
-    button.addEventListener('mouseenter', () => showTooltip(player, button, tooltipGetter))
+    button.addEventListener('mouseenter', () => showTooltip(player, button, tooltipGetter, { poll: true }))
     button.addEventListener('mouseleave', () => scheduleHideTooltip(player))
-    button.addEventListener('focus', () => showTooltip(player, button, tooltipGetter))
+    button.addEventListener('focus', () => showTooltip(player, button, tooltipGetter, { poll: false }))
     button.addEventListener('blur', () => hideTooltip(player))
 
     return button
