@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.15.0
+// @version     0.15.1
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供右鍵收藏的「我的最愛」貼圖區，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示與上線閃爍提醒、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供右鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -37,7 +37,9 @@
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
   const WATCH_PULSE_DURATION_MS = 3200
-  const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
+  const WATCH_TITLE_FLASH_INTERVAL_MS = 1000
+  const WATCH_TITLE_FLASH_FG_TICKS = 6
+  const WATCH_TITLE_PREFIX_RE = /^(?:🟢(?:\(\d+\))?\s+|🔔\s+[^\r\n]+?\s+在線\s+-\s+)/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
   const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
@@ -3183,6 +3185,7 @@
   }
 
   let triggerWatchButtonPulse = () => {}
+  let startWatchTitleFlash = () => {}
   let sendWatchDesktopNotification = () => {}
 
   const notifyNewOnlineUsers = (watchState, state = mounted) => {
@@ -3192,7 +3195,10 @@
     for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
-    if (activeState) triggerWatchButtonPulse(activeState)
+    if (activeState) {
+      triggerWatchButtonPulse(activeState)
+      startWatchTitleFlash(activeState, newlyOnline)
+    }
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
     if (activeSettings?.watchDesktopNotify === true) {
       sendWatchDesktopNotification(watchState.channel, newlyOnline, activeSettings)
@@ -3377,6 +3383,12 @@
   }
 
   let watchTitleObserver = null
+  let watchTitleFlashTimer = 0
+  let watchTitleFlashPhase = false
+  let watchTitleFlashRemaining = 0
+  let watchTitleFlashNames = ''
+  let watchBaseTitle = ''
+  let watchLastAppliedTitle = ''
 
   const clearWatchPulseTimer = state => {
     if (!state?.watchPulseTimer) return
@@ -3394,18 +3406,44 @@
     }, WATCH_PULSE_DURATION_MS)
   }
 
+  const formatWatchTitleNames = list => {
+    const names = [...new Set((list || []).map(item => item?.login).filter(Boolean))]
+    if (!names.length) return ''
+    return names.length > 3 ? `${names.slice(0, 3).join('、')} 等${names.length}人` : names.join('、')
+  }
+
+  const stopWatchTitleFlash = (resync = false) => {
+    if (watchTitleFlashTimer) {
+      clearTimeout(watchTitleFlashTimer)
+      watchTitleFlashTimer = 0
+    }
+    watchTitleFlashPhase = false
+    watchTitleFlashRemaining = 0
+    watchTitleFlashNames = ''
+    if (resync && mounted) syncWatchDocumentTitle(mounted)
+  }
+
   const syncWatchDocumentTitle = state => {
     if (typeof document === 'undefined' || typeof document.title !== 'string') return
     const online = state ? getWatchOnlineList(state) : []
     const currentTitle = document.title
-    const baseTitle = currentTitle.replace(WATCH_TITLE_PREFIX_RE, '')
+    if (!watchBaseTitle || currentTitle !== watchLastAppliedTitle) {
+      watchBaseTitle = currentTitle.replace(WATCH_TITLE_PREFIX_RE, '')
+    }
+    const baseTitle = watchBaseTitle
     if (!state || !online.length) {
+      stopWatchTitleFlash(false)
       watchTitleObserver?.disconnect()
       watchTitleObserver = null
+      watchBaseTitle = ''
+      watchLastAppliedTitle = ''
       if (currentTitle !== baseTitle) document.title = baseTitle
       return
     }
-    const nextTitle = `🟢 ${baseTitle}`
+    const nextTitle = watchTitleFlashTimer && watchTitleFlashPhase
+      ? `🔔 ${watchTitleFlashNames || formatWatchTitleNames(online)} 在線 - ${baseTitle}`
+      : `🟢 ${baseTitle}`
+    watchLastAppliedTitle = nextTitle
     if (currentTitle !== nextTitle) document.title = nextTitle
     const titleEl = $('title', document.head || document)
     if (titleEl && !watchTitleObserver && typeof MutationObserver === 'function') {
@@ -3414,6 +3452,54 @@
       })
       watchTitleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true })
     }
+  }
+
+  startWatchTitleFlash = (state, newlyOnline = []) => {
+    if (!state || mounted !== state) return
+    const online = getWatchOnlineList(state)
+    if (!online.length) return
+    if (watchTitleFlashTimer) {
+      clearTimeout(watchTitleFlashTimer)
+      watchTitleFlashTimer = 0
+    }
+    const names = formatWatchTitleNames(newlyOnline?.length ? newlyOnline : online)
+    const isBackground = Boolean(
+      typeof document !== 'undefined' &&
+      (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()))
+    )
+    watchTitleFlashNames = names
+    watchTitleFlashPhase = false
+    watchTitleFlashRemaining = isBackground ? Infinity : WATCH_TITLE_FLASH_FG_TICKS
+    const scheduleNextTick = () => {
+      watchTitleFlashTimer = setTimeout(() => {
+        watchTitleFlashTimer = 0
+        if (!mounted || mounted !== state || !getWatchOnlineList(state).length) {
+          stopWatchTitleFlash(true)
+          return
+        }
+        const stillBackground = Boolean(
+          typeof document !== 'undefined' &&
+          (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()))
+        )
+        if (stillBackground) {
+          watchTitleFlashRemaining = Infinity
+        } else if (watchTitleFlashRemaining === Infinity || watchTitleFlashRemaining <= 0) {
+          stopWatchTitleFlash(true)
+          return
+        }
+        watchTitleFlashPhase = !watchTitleFlashPhase
+        if (!stillBackground) {
+          watchTitleFlashRemaining--
+          if (watchTitleFlashRemaining <= 0 && !watchTitleFlashPhase) {
+            stopWatchTitleFlash(true)
+            return
+          }
+        }
+        scheduleNextTick()
+        syncWatchDocumentTitle(state)
+      }, WATCH_TITLE_FLASH_INTERVAL_MS)
+    }
+    scheduleNextTick()
   }
 
   sendWatchDesktopNotification = (channel, newlyOnline, settings) => {
@@ -3763,6 +3849,23 @@
     return { added: true, list: next }
   }
 
+  let draggedFavEmoteCode = ''
+
+  const reorderFavoriteEmote = (fromCode, toCode) => {
+    const current = loadFavoriteEmotes()
+    const from = String(fromCode || '').trim()
+    const to = String(toCode || '').trim()
+    if (!from || !to || from === to) return { moved: false, list: current }
+    const fromIndex = current.findIndex(item => item.code === from)
+    const toIndex = current.findIndex(item => item.code === to)
+    if (fromIndex === -1 || toIndex === -1 || fromIndex === toIndex) return { moved: false, list: current }
+    const next = [...current]
+    const [item] = next.splice(fromIndex, 1)
+    next.splice(toIndex, 0, item)
+    saveFavoriteEmotes(next)
+    return { moved: true, list: next }
+  }
+
   const showFavoriteStatus = text => {
     clearTimeout(favoriteStatusTimer)
     favoriteStatusTimer = 0
@@ -4007,7 +4110,7 @@
           element('span', { class: 'ttc-fav-title' }, ['★ 我的最愛']),
           element('span', { class: 'ttc-fav-status', 'aria-live': 'polite' }),
         ]),
-        element('p', { class: 'ttc-fav-empty' }, ['右鍵點選下方貼圖可加入最愛']),
+        element('p', { class: 'ttc-fav-empty' }, ['右鍵點選下方貼圖可加入最愛，已加入可拖曳排序']),
         element('div', { class: 'ttc-fav-grid' }),
       ])
     }
@@ -4031,7 +4134,7 @@
     const grid = $('.ttc-fav-grid', section)
     if (empty) {
       if (favorites.length === 0) {
-        empty.textContent = '右鍵點選下方貼圖可加入最愛'
+        empty.textContent = '右鍵點選下方貼圖可加入最愛，已加入可拖曳排序'
         empty.hidden = false
         empty.removeAttribute('hidden')
       } else if (filtered.length === 0) {
@@ -4048,7 +4151,8 @@
       grid.hidden = filtered.length === 0
       if (filtered.length === 0) grid.setAttribute('hidden', '')
       else grid.removeAttribute('hidden')
-      for (const emote of filtered) {
+      for (let idx = 0; idx < filtered.length; idx++) {
+        const emote = filtered[idx]
         const imgAttrs = {
           class: 'ttc-fav-emote-img',
           src: emote.src,
@@ -4059,13 +4163,63 @@
         const btn = element('button', {
           type: 'button',
           class: 'ttc-fav-emote-btn',
+          draggable: 'true',
           'data-emote-code': emote.code,
-          'aria-label': `${emote.code}（右鍵移除最愛）`,
-          title: `${emote.code}（左鍵插入／右鍵移除最愛）`,
+          'aria-label': `${emote.code}（右鍵移除最愛，可拖曳或 Alt+方向鍵排序）`,
+          title: `${emote.code}（左鍵插入／右鍵移除／拖曳排序）`,
         }, [
           element('img', imgAttrs),
         ])
         btn.addEventListener('click', event => insertEmoteIntoChatInput(emote.code, picker, event))
+        btn.addEventListener('dragstart', event => {
+          draggedFavEmoteCode = emote.code
+          btn.setAttribute('data-dragging', 'true')
+          if (event?.dataTransfer) {
+            try { event.dataTransfer.effectAllowed = 'move' } catch (_) {}
+            try { event.dataTransfer.setData?.('text/plain', emote.code) } catch (_) {}
+          }
+        })
+        btn.addEventListener('dragover', event => {
+          const fromCode = draggedFavEmoteCode
+          if (!fromCode || fromCode === emote.code) return
+          event.preventDefault?.()
+          if (event?.dataTransfer) {
+            try { event.dataTransfer.dropEffect = 'move' } catch (_) {}
+          }
+          btn.setAttribute('data-drag-over', 'true')
+        })
+        btn.addEventListener('dragleave', () => btn.removeAttribute('data-drag-over'))
+        btn.addEventListener('drop', event => {
+          event.preventDefault?.()
+          btn.removeAttribute('data-drag-over')
+          let fromCode = draggedFavEmoteCode
+          if (!fromCode && event?.dataTransfer?.getData) {
+            try { fromCode = String(event.dataTransfer.getData('text/plain') || '').trim() } catch (_) {}
+          }
+          draggedFavEmoteCode = ''
+          if (!fromCode || fromCode === emote.code) return
+          if (reorderFavoriteEmote(fromCode, emote.code).moved) {
+            showFavoriteStatus(`已調整 ${fromCode} 順序`)
+            renderFavoritesSection(picker, true)
+          }
+        })
+        btn.addEventListener('dragend', () => {
+          draggedFavEmoteCode = ''
+          btn.removeAttribute('data-dragging')
+          for (const item of $$('.ttc-fav-emote-btn', picker)) item.removeAttribute('data-drag-over')
+        })
+        btn.addEventListener('keydown', event => {
+          if (!event?.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
+          const targetEmote = filtered[idx + (event.key === 'ArrowLeft' ? -1 : 1)]
+          if (!targetEmote) return
+          event.preventDefault?.()
+          if (reorderFavoriteEmote(emote.code, targetEmote.code).moved) {
+            showFavoriteStatus(`已調整 ${emote.code} 順序`)
+            renderFavoritesSection(picker, true)
+            const nextBtn = [...(grid.children || [])].find(el => el.getAttribute?.('data-emote-code') === emote.code)
+            nextBtn?.focus?.()
+          }
+        })
         grid.appendChild(btn)
       }
     }
@@ -4839,6 +4993,7 @@
     mounted.scroller.classList.remove('ttc-source')
     clearVodMentionHighlights(mounted.scroller)
     clearNativeDeletedMarks(mounted.scroller)
+    stopWatchTitleFlash(false)
     mounted = null
     syncWatchDocumentTitle(null)
   }
@@ -5110,17 +5265,19 @@
       .ttc-fav-emote-btn { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 32px; min-block-size: 32px; padding: 3px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
       .ttc-fav-emote-btn:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.14)); }
       .ttc-fav-emote-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-fav-emote-btn[data-dragging="true"] { opacity: 0.45; }
+      .ttc-fav-emote-btn[data-drag-over="true"] { box-shadow: inset 2px 0 0 #9147ff; background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.2)); }
       .ttc-fav-emote-img { max-width: 28px; max-height: 28px; object-fit: contain; pointer-events: none; }
       [data-ttc-fav="true"] { position: relative; }
       [data-ttc-fav="true"]::after { content: '★'; content: '★' / ''; position: absolute; top: 1px; right: 2px; font-size: 9px; line-height: 1; color: #f59e0b; pointer-events: none; }
       @media (prefers-contrast: more) {
         .ttc-deleted-tag, .ttc-fav-emotes { border-color: currentColor; }
-        .ttc-fav-emote-btn:focus-visible { outline: 2px solid currentColor; }
+        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"] { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-deleted-tag { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-fav-emotes { border-bottom-color: ButtonText; }
-        .ttc-fav-emote-btn:focus-visible { outline: 2px solid Highlight; }
+        .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"] { outline: 2px solid Highlight; }
       }
       .right-column--below .chat-room__content > :has(~ [class*="chat-list--"]),
       .right-column--below .chat-room__notifications,
@@ -5200,8 +5357,12 @@
         }
       } else {
         pruneHistories()
+        if (watchTitleFlashRemaining === Infinity) stopWatchTitleFlash(true)
         if (mounted) syncCommunityWatch(mounted)
       }
+    })
+    window.addEventListener('focus', () => {
+      if (watchTitleFlashRemaining === Infinity) stopWatchTitleFlash(true)
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
     setInterval(() => { if (!document.hidden) pruneHistories() }, 60000)

@@ -228,10 +228,10 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     fixVodEmoteOffsets, installVodEmoteFetchFix, installIrcMembershipHook,
     fetchChannelModVip, pollCommunityWatch, syncCommunityWatch, getCommunityWatchState,
     recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
-    syncWatchDocumentTitle, triggerWatchButtonPulse,
+    syncWatchDocumentTitle, triggerWatchButtonPulse, startWatchTitleFlash, stopWatchTitleFlash,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     processIrcMessageData, parseIrcTags, formatDeletedLabel, deletedMessages,
-    FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote,
+    FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote, reorderFavoriteEmote,
     extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteContextMenu,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
@@ -5725,4 +5725,154 @@ test('Twitch favorite emotes: right-click toggle, picker injection, search filte
     src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0',
   }).added, true)
   assert.deepEqual([...blockedEnv.api.loadFavoriteEmotes().map(e => e.code)], ['Kappa'])
+})
+
+test('Twitch community watch: tab title flashes on new online user in foreground and background without nesting', async () => {
+  const env = boot({
+    saved: JSON.stringify({ watchUsers: ['alice', 'bob'] }),
+    fetch: async () => ({
+      ok: true,
+      async json() { return { data: { channel: { chatters: { moderators: [], vips: [] } } } } },
+    }),
+  })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await env.api.getCommunityWatchState('sample_channel').inflight
+
+  const runNextFlashTick = () => {
+    const entry = [...env.timers.entries()].find(([, t]) => t.delay === 1000)
+    if (!entry) return false
+    env.timers.delete(entry[0])
+    entry[1].fn()
+    return true
+  }
+
+  // 1. Foreground join starts 6-tick flash (3 bell cycles) and returns to steady green dot
+  const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🔔 alice 在線 - sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🟢 sample_channel - Twitch')
+  assert.equal(runNextFlashTick(), false, 'foreground flash stops cleanly after 6 ticks')
+
+  // 2. Background join flashes continuously, survives base title updates without nesting, and stops on focus/visibility
+  env.document.hidden = true
+  void new env.MessageEvent('message', {
+    data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  for (let i = 0; i < 8; i++) {
+    assert.equal(runNextFlashTick(), true)
+    const expected = i % 2 === 0
+      ? '🔔 bob 在線 - sample_channel - Twitch'
+      : '🟢 sample_channel - Twitch'
+    assert.equal(env.document.title, expected)
+  }
+  env.document.title = 'new_stream - Twitch'
+  env.api.syncWatchDocumentTitle(state)
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🔔 bob 在線 - new_stream - Twitch')
+
+  env.document.hidden = false
+  env.document.listeners.get('visibilitychange')()
+  assert.equal(env.document.title, '🟢 new_stream - Twitch')
+  assert.equal(runNextFlashTick(), false, 'returning to foreground stops background flash')
+
+  // 3. Unmount stops flash and restores base title
+  env.document.hidden = true
+  env.api.startWatchTitleFlash(state, [{ login: 'alice' }])
+  assert.equal(runNextFlashTick(), true)
+  assert.equal(env.document.title, '🔔 alice 在線 - new_stream - Twitch')
+  env.api.unmount()
+  assert.equal(env.document.title, 'new_stream - Twitch')
+  assert.equal(runNextFlashTick(), false)
+})
+
+test('Twitch favorite emotes: reorder via API, drag-and-drop, and Alt+ArrowLeft/ArrowRight with focus preservation', () => {
+  const env = boot()
+  const room = env.document.body.appendChild(new env.Element('div'))
+  room.className = 'stream-chat'
+  const picker = room.appendChild(new env.Element('div'))
+  picker.setAttribute('data-a-target', 'emote-picker')
+  const scrollArea = picker.appendChild(new env.Element('div'))
+  scrollArea.className = 'emote-picker__scrollable-area'
+  const section = scrollArea.appendChild(new env.Element('div'))
+  section.className = 'emote-grid-section'
+
+  for (const [code, id] of [['Kappa', '25'], ['PogChamp', '305954156'], ['LUL', '425618']]) {
+    env.api.toggleFavoriteEmote({
+      code,
+      id,
+      src: `https://static-cdn.jtvnw.net/emoticons/v2/${id}/default/dark/1.0`,
+    })
+  }
+  env.api.syncEmotePickers(true)
+  assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['Kappa', 'PogChamp', 'LUL'])
+
+  // 1. Direct API reorder
+  assert.equal(env.api.reorderFavoriteEmote('LUL', 'Kappa').moved, true)
+  assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['LUL', 'Kappa', 'PogChamp'])
+  assert.equal(env.api.reorderFavoriteEmote('Kappa', 'Kappa').moved, false)
+  assert.equal(env.api.reorderFavoriteEmote('Missing', 'Kappa').moved, false)
+  env.api.syncEmotePickers(true)
+
+  // 2. Drag-and-drop reorder from PogChamp (index 2) onto LUL (index 0)
+  let buttons = picker.querySelectorAll('.ttc-fav-emote-btn')
+  assert.deepEqual(buttons.map(b => b.getAttribute('data-emote-code')), ['LUL', 'Kappa', 'PogChamp'])
+  const dragData = new Map()
+  const dt = { setData(k, v) { dragData.set(k, v) }, getData(k) { return dragData.get(k) || '' } }
+  buttons[2].listeners.get('dragstart')({ dataTransfer: dt })
+  assert.equal(buttons[2].getAttribute('data-dragging'), 'true')
+  let dragOverPrevented = false
+  buttons[0].listeners.get('dragover')({ preventDefault() { dragOverPrevented = true }, dataTransfer: dt })
+  assert.equal(dragOverPrevented, true)
+  assert.equal(buttons[0].getAttribute('data-drag-over'), 'true')
+  buttons[0].listeners.get('drop')({ preventDefault() {}, dataTransfer: dt })
+  assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['PogChamp', 'LUL', 'Kappa'])
+
+  // 3. Keyboard Alt+ArrowLeft moves Kappa left and restores focus to the moved Kappa button
+  buttons = picker.querySelectorAll('.ttc-fav-emote-btn')
+  assert.deepEqual(buttons.map(b => b.getAttribute('data-emote-code')), ['PogChamp', 'LUL', 'Kappa'])
+  let focusedAfterMove = ''
+  const origCreate = env.document.createElement.bind(env.document)
+  env.document.createElement = tag => {
+    const el = origCreate(tag)
+    if (tag === 'button') {
+      el.focus = () => { focusedAfterMove = el.getAttribute('data-emote-code') || '' }
+    }
+    return el
+  }
+  let keyPrevented = false
+  buttons[2].listeners.get('keydown')({ altKey: true, key: 'ArrowLeft', preventDefault() { keyPrevented = true } })
+  assert.equal(keyPrevented, true)
+  assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['PogChamp', 'Kappa', 'LUL'])
+  assert.equal(focusedAfterMove, 'Kappa')
+
+  // Alt+ArrowRight moves Kappa back right and persists to localStorage
+  buttons = picker.querySelectorAll('.ttc-fav-emote-btn')
+  buttons[1].listeners.get('keydown')({ altKey: true, key: 'ArrowRight', preventDefault() {} })
+  assert.deepEqual([...env.api.loadFavoriteEmotes().map(e => e.code)], ['PogChamp', 'LUL', 'Kappa'])
+  const persisted = JSON.parse(env.storage.get(env.api.FAVORITE_EMOTES_KEY))
+  assert.deepEqual(persisted.map(e => e.code), ['PogChamp', 'LUL', 'Kappa'])
 })
