@@ -5952,6 +5952,9 @@ test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without m
   assert.equal(followedList.classList.contains('ttc-followed-list'), true)
   assert.ok(livePinned.card.querySelector('.ttc-pin-streamer-btn'))
   assert.equal(recCard.card.querySelector('.ttc-pin-streamer-btn'), null, 'must ignore recommended channels')
+  const styleText = env.document.head.querySelector('style').textContent
+  assert.match(styleText, /\.ttc-pin-streamer-btn\s*\{[^}]*inset-inline-start:\s*4px;[^}]*inset-block-end:\s*2px;/)
+  assert.doesNotMatch(styleText, /\.ttc-pin-streamer-btn\s*\{[^}]*inset-inline-end:/)
 
   // Click ★ on live_b and off_b; DOM children remain untouched while CSS order sorts pinned live < unpinned live < pinned offline < unpinned offline
   const initialDomOrder = [...followedList.children]
