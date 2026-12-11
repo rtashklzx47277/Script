@@ -5930,15 +5930,14 @@ test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without m
     const link = card.appendChild(new env.Element('a'))
     link.className = 'side-nav-card__link'
     link.setAttribute('href', `/${login}`)
+    const avatarWrap = link.appendChild(new env.Element('div'))
+    avatarWrap.className = live ? 'side-nav-card__avatar' : 'side-nav-card__avatar side-nav-card__avatar--offline'
     if (live) {
       const status = card.appendChild(new env.Element('span'))
       status.setAttribute('data-a-target', 'side-nav-live-status')
       status.textContent = '1.2萬'
-    } else {
-      const avatar = card.appendChild(new env.Element('div'))
-      avatar.className = 'side-nav-card__avatar--offline'
     }
-    return { item, card, link }
+    return { item, card, link, avatarWrap }
   }
 
   const liveUnpinned = makeCard(followedList, 'live_a', true)
@@ -5949,10 +5948,12 @@ test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without m
 
   assert.equal(env.api.syncPinnedStreamers(), true)
   assert.equal(followedList.classList.contains('ttc-followed-list'), true)
+  assert.equal(livePinned.avatarWrap.classList.contains('ttc-side-nav-avatar'), true)
   assert.ok(livePinned.card.querySelector('.ttc-pin-streamer-btn'))
   assert.equal(recCard.card.querySelector('.ttc-pin-streamer-btn'), null, 'must ignore recommended channels')
   const styleText = env.document.head.querySelector('style').textContent
-  assert.match(styleText, /\.ttc-pin-streamer-btn\s*\{[^}]*inset-inline-start:\s*4px;[^}]*inset-block-end:\s*2px;/)
+  assert.match(styleText, /\.ttc-pin-streamer-btn\s*\{[^}]*inset-inline-start:\s*4px;[^}]*inset-block-start:\s*calc\(50% \+ 1px\);/)
+  assert.match(styleText, /@supports \(anchor-scope: --ttc-avatar\) and \(anchor-name: --ttc-avatar\)/)
   assert.doesNotMatch(styleText, /\.ttc-pin-streamer-btn\s*\{[^}]*inset-inline-end:/)
 
   // Click ★ on live_b and off_b; DOM children remain untouched while CSS order sorts pinned live < unpinned live < pinned offline < unpinned offline

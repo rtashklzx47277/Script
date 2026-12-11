@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.0
+// @version     0.6.1
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -44,11 +44,20 @@
     '[data-a-target="player-overlay-live-indicator"]',
     '[data-a-target="player-live-indicator"]',
     '.live-indicator',
+    '.live-indicator-container',
+    '.tw-channel-status-text-indicator',
   ].join(', ')
   const VOLUME_SLIDER_SELECTOR =
     'input[data-a-target="player-volume-slider"]'
   const VOD_SEEKBAR_TIME_SELECTOR =
     '[data-a-target="player-seekbar-current-time"]'
+  const VOD_SEEKBAR_DURATION_SELECTOR =
+    '[data-a-target="player-seekbar-duration"]'
+  const NON_CHANNEL_SEGMENTS = new Set([
+    'directory', 'following', 'subscriptions', 'inventory', 'drops', 'wallet',
+    'settings', 'search', 'videos', 'downloads', 'jobs', 'turbo', 'p',
+    'moderator', 'popout', 'u', 'team', 'communities', 'clips',
+  ])
   const LEFT_CONTROLS_SELECTOR = '.player-controls__left-control-group'
 
   const VOLUME_STEP = 0.05
@@ -334,13 +343,22 @@
         const owner = video.closest(PLAYER_SELECTOR)
         if (volumeGainEnabled && video.isConnected && owner && $('video', owner) === video) ensureVolumeGain(video)
       }
-      const stopOnPauseOrEnd = () => {
+      const syncLiveButton = () => {
         const owner = video.closest(PLAYER_SELECTOR)
-        if (owner && playerStates.get(owner)?.liveCatchupTimer) {
-          stopLiveCatchup(owner, '', true)
+        if (video.isConnected && owner && $('video', owner) === video) {
+          ensureLiveCatchupButton(owner)
         }
       }
+      const stopOnPauseOrEnd = () => {
+        const owner = video.closest(PLAYER_SELECTOR)
+        if (!owner) return
+        if (playerStates.get(owner)?.liveCatchupTimer) {
+          stopLiveCatchup(owner, '', true)
+        }
+        if (video.ended) ensureLiveCatchupButton(owner)
+      }
       for (const name of ['volumechange', 'loadedmetadata', 'playing']) video.addEventListener(name, sync)
+      for (const name of ['loadedmetadata', 'playing', 'canplay', 'durationchange']) video.addEventListener(name, syncLiveButton)
       for (const name of ['pause', 'ended']) video.addEventListener(name, stopOnPauseOrEnd)
     }
     if (volumeGainEnabled) ensureVolumeGain(video)
@@ -975,9 +993,11 @@
   }
 
   const isTwitchPlayerInstance = (cand) => Boolean(
-    cand && typeof cand === 'object' && (
+    cand && typeof cand === 'object' && !cand.nodeType && cand.window !== cand && (
       typeof cand.getLiveLatency === 'function' ||
       typeof cand.core?.getLiveLatency === 'function' ||
+      typeof cand.getPlaybackStats === 'function' ||
+      typeof cand.core?.getPlaybackStats === 'function' ||
       typeof cand.getStats === 'function' ||
       typeof cand.core?.getStats === 'function'
     )
@@ -990,10 +1010,19 @@
       fiber.memoizedProps?.player,
       fiber.memoizedProps?.value?.mediaPlayerInstance,
       fiber.memoizedProps?.value?.player,
+      fiber.stateNode,
       fiber.stateNode?.player,
       fiber.stateNode?.mediaPlayerInstance,
+      fiber.stateNode?.props?.mediaPlayerInstance,
+      fiber.stateNode?.props?.player,
     ]) {
       if (isTwitchPlayerInstance(cand)) return cand
+    }
+    for (let hook = fiber.memoizedState, h = 0; hook && h < 12; hook = hook.next, h++) {
+      const val = hook.memoizedState
+      for (const cand of [val, val?.current, val?.player, val?.mediaPlayerInstance]) {
+        if (isTwitchPlayerInstance(cand)) return cand
+      }
     }
     return null
   }
@@ -1002,14 +1031,17 @@
     if (!playerEl) return null
     const cached = playerInstanceCache.get(playerEl)
     if (cached && isTwitchPlayerInstance(cached)) return cached
-    const seeds = [playerEl]
-    const video = $('video', playerEl)
-    if (video) seeds.push(video)
+    const seeds = [...new Set([
+      playerEl,
+      $('video', playerEl),
+      playerEl.closest?.('.video-player'),
+      playerEl.closest?.('.persistent-player'),
+    ].filter(Boolean))]
     for (const seed of seeds) {
       const startFiber = getReactFiber(seed)
       if (!startFiber) continue
       let up = startFiber
-      for (let step = 0; step < 35 && up; step++, up = up.return) {
+      for (let step = 0; step < 100 && up; step++, up = up.return) {
         const hit = extractPlayerCandidateFromFiber(up)
         if (hit) {
           playerInstanceCache.set(playerEl, hit)
@@ -1018,7 +1050,7 @@
       }
       const queue = [startFiber]
       const visited = new Set([startFiber])
-      for (let i = 0; i < queue.length && queue.length < 60; i++) {
+      for (let i = 0; i < queue.length && queue.length < 120; i++) {
         const cur = queue[i]
         const hit = extractPlayerCandidateFromFiber(cur)
         if (hit) {
@@ -1049,6 +1081,14 @@
     } catch (_) {}
     if (!Number.isFinite(raw)) {
       try {
+        const stats = typeof player.getPlaybackStats === 'function'
+          ? player.getPlaybackStats()
+          : (typeof player.core?.getPlaybackStats === 'function' ? player.core.getPlaybackStats() : null)
+        raw = stats?.hlsLatencyBroadcaster ?? stats?.liveLatency
+      } catch (_) {}
+    }
+    if (!Number.isFinite(raw)) {
+      try {
         const stats = typeof player.getStats === 'function'
           ? player.getStats()
           : (typeof player.core?.getStats === 'function' ? player.core.getStats() : null)
@@ -1074,18 +1114,47 @@
     return false
   }
 
+  const isLiveChannelUrl = (rawUrl = location.href) => {
+    try {
+      const url = new URL(rawUrl, location.origin)
+      const parts = url.pathname.split('/').filter(Boolean)
+      return (
+        parts.length === 1 &&
+        /^[a-z0-9_]{2,32}$/i.test(parts[0]) &&
+        !NON_CHANNEL_SEGMENTS.has(parts[0].toLowerCase())
+      )
+    } catch (_) {}
+    return false
+  }
+
   const isLivePlayer = (player, vodId = getVodIdFromUrl(location.href)) => {
     if (!player || vodId || isClipUrl()) return false
     const video = $('video', player)
     if (!video || video.ended) return false
     if (readStreamLatencySeconds(player) !== null) return true
     const instance = findTwitchPlayerInstance(player)
-    if (typeof instance?.isLive === 'function') {
+    const isLiveFn = typeof instance?.isLive === 'function'
+      ? () => instance.isLive()
+      : (typeof instance?.core?.isLive === 'function' ? () => instance.core.isLive() : null)
+    if (isLiveFn) {
       try {
-        return Boolean(instance.isLive())
+        return Boolean(isLiveFn())
       } catch (_) {}
     }
-    return video.duration === Infinity || Boolean($(LIVE_INDICATOR_SELECTOR, player))
+    if (video.duration === Infinity || $(LIVE_INDICATOR_SELECTOR, player)) return true
+    if (
+      isLiveChannelUrl() &&
+      !$(VOD_SEEKBAR_DURATION_SELECTOR, player) &&
+      (
+        video.buffered?.length > 0 ||
+        video.readyState >= 1 ||
+        Boolean($(SETTINGS_BUTTON_SELECTOR, player)) ||
+        Boolean($(THEATER_BUTTON_SELECTOR, player))
+      )
+    ) {
+      return true
+    }
+    return false
   }
 
   const getLiveBufferHealth = (player) => {
@@ -1312,9 +1381,9 @@
     liveSlot.removeAttribute?.('hidden')
 
     const liveIndex = siblings.indexOf(liveSlot)
-    const alreadyPlaced = settingsSlot
+    const alreadyPlaced = liveIndex !== -1 && (settingsSlot
       ? liveIndex === siblings.indexOf(settingsSlot) + 1
-      : (targetRef ? siblings[liveIndex + 1] === targetRef : liveIndex === siblings.length - 1)
+      : (targetRef ? siblings[liveIndex + 1] === targetRef : liveIndex === siblings.length - 1))
     if (!alreadyPlaced) {
       controls.insertBefore(liveSlot, targetRef === liveSlot ? null : targetRef)
     }

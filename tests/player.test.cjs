@@ -2845,3 +2845,62 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
   env.api.refresh()
   assert.equal(controls.children[1].hidden, true)
 })
+
+test('Twitch live catch-up: fallback placement without settings slot, live channel URL + hook getPlaybackStats, and offline trailer exclusion', () => {
+  const env = boot(scripts[1], 'worker', '/samoago', { trustedTypes: true })
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+
+  const video = player.appendChild(new env.Element('video'))
+  Object.assign(video, {
+    playbackRate: 1,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 2,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => 2.5 },
+  })
+  video.closest = selector => (player.matches(selector) ? player : null)
+
+  const controls = player.appendChild(new env.Element())
+  const slot = controls.appendChild(new env.Element())
+  const wrapper = slot.appendChild(new env.Element())
+  const theater = wrapper.appendChild(new env.Element('button'))
+  theater.setAttribute('data-a-target', 'player-theatre-mode-button')
+  env.selectors.set('[data-a-target="video-player"]', [player])
+
+  // Without settings slot or initial Fiber latency, live channel URL still inserts [live-catchup, screenshot, theater]
+  env.api.refresh()
+  assert.equal(controls.children.length, 3)
+  assert.equal(controls.children[0].getAttribute('data-twitch-player-tweaks-slot'), 'live-catchup')
+  assert.equal(controls.children[1].dataset.twitchPlayerTweaksSlot, 'screenshot')
+  assert.equal(controls.children[2], slot)
+
+  // Later hook Fiber with getPlaybackStats populates hover tooltip delay
+  player.__reactFiber$late = {
+    memoizedState: {
+      next: {
+        memoizedState: {
+          current: {
+            getPlaybackStats: () => ({ hlsLatencyBroadcaster: 3.18 }),
+          },
+        },
+      },
+    },
+  }
+  const liveBtn = controls.children[0].children[0].children[0]
+  assert.equal(env.api.getLiveTooltipText(player), '最低延遲（3.2s）')
+  assert.equal(liveBtn.getAttribute('aria-label'), '最低延遲')
+
+  // Offline channel playing a VOD trailer with player-seekbar-duration hides live catch-up button
+  const offlinePlayer = new env.Element()
+  offlinePlayer.isConnected = true
+  offlinePlayer.setAttribute('data-a-target', 'video-player')
+  const offVideo = offlinePlayer.appendChild(new env.Element('video'))
+  Object.assign(offVideo, { paused: false, ended: false, readyState: 2, isConnected: true, buffered: { length: 1, start: () => 0, end: () => 5 } })
+  const durationEl = offlinePlayer.appendChild(new env.Element('p'))
+  durationEl.setAttribute('data-a-target', 'player-seekbar-duration')
+  assert.equal(env.api.isLivePlayer(offlinePlayer), false)
+})
