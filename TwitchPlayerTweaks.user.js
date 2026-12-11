@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.4
+// @version     0.6.5
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -95,6 +95,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg'
   const playerStates = new WeakMap()
   const playerInstanceCache = new WeakMap()
+  const boundTooltips = new WeakSet()
   const activeVodClockPlayers = new Set()
   const activeLiveCatchupPlayers = new Set()
   const lockedCatchupVideos = new WeakSet()
@@ -275,6 +276,20 @@
   let openTooltipPlayer = null
   let tooltipDismissBound = false
 
+  const bindTooltipHover = (player, tooltip) => {
+    if (!tooltip || boundTooltips.has(tooltip)) return
+    boundTooltips.add(tooltip)
+    tooltip.addEventListener('mouseenter', () => {
+      const state = playerStates.get(player)
+      if (!state) return
+      clearTimeout(state.tooltipHideTimer)
+      state.tooltipHideTimer = 0
+    })
+    tooltip.addEventListener('mouseleave', () => {
+      scheduleHideTooltip(player)
+    })
+  }
+
   const getTooltip = (player) => {
     let tooltip = $('.twitch-player-tweaks-tooltip', player)
 
@@ -290,6 +305,7 @@
       tooltip.setAttribute('role', 'tooltip')
     }
 
+    bindTooltipHover(player, tooltip)
     return tooltip
   }
 
@@ -307,6 +323,7 @@
         tooltipHideTimer: 0,
         tooltipRefreshTimer: 0,
         tooltipButton: null,
+        liveButtonHovered: false,
         liveCatchupTimer: 0,
         liveCatchupVideo: null,
         liveCatchupPreviousRate: null,
@@ -320,14 +337,6 @@
         vodClockId: null,
         vodClockStartMs: null,
       }
-
-      tooltip.addEventListener('mouseenter', () => {
-        clearTimeout(state.tooltipHideTimer)
-        state.tooltipHideTimer = 0
-      })
-      tooltip.addEventListener('mouseleave', () => {
-        scheduleHideTooltip(player)
-      })
 
       player.addEventListener(
         'wheel',
@@ -1121,11 +1130,7 @@
     return null
   }
 
-  const readStreamLatencySeconds = (playerEl) => {
-    if (!playerEl) return null
-    const video = getLiveVideo(playerEl)
-    if (video?.ended) return null
-    const player = findTwitchPlayerInstance(playerEl)
+  const extractLatencyFromPlayer = (player) => {
     if (!player) return null
     let raw = player.core?.state?.liveLatency
     if (!(Number.isFinite(raw) && raw > 0)) {
@@ -1152,6 +1157,20 @@
       } catch (_) {}
     }
     return Number.isFinite(raw) && raw >= 0 && raw < 3600 ? raw : null
+  }
+
+  const readStreamLatencySeconds = (playerEl) => {
+    if (!playerEl) return null
+    const video = getLiveVideo(playerEl)
+    if (video?.ended) return null
+    const hadCached = playerInstanceCache.has(playerEl)
+    const latency = extractLatencyFromPlayer(findTwitchPlayerInstance(playerEl))
+    if (latency !== null) return latency
+    if (hadCached) {
+      playerInstanceCache.delete(playerEl)
+      return extractLatencyFromPlayer(findTwitchPlayerInstance(playerEl))
+    }
+    return null
   }
 
   const formatStreamDelay = (seconds) => {
@@ -1238,15 +1257,16 @@
     const video = getLiveVideo(player)
     if (!video || video.ended) return false
     if (video.duration === Infinity || $(LIVE_INDICATOR_SELECTOR, player)) return true
-    if (readStreamLatencySeconds(player) !== null) return true
-    const instance = findTwitchPlayerInstance(player)
-    const isLiveFn = typeof instance?.isLive === 'function'
-      ? () => instance.isLive()
-      : (typeof instance?.core?.isLive === 'function' ? () => instance.core.isLive() : null)
-    if (isLiveFn) {
-      try {
-        return Boolean(isLiveFn())
-      } catch (_) {}
+    if (playerInstanceCache.has(player)) {
+      const cached = playerInstanceCache.get(player)
+      const cachedLiveFn = typeof cached?.isLive === 'function'
+        ? () => cached.isLive()
+        : (typeof cached?.core?.isLive === 'function' ? () => cached.core.isLive() : null)
+      if (cachedLiveFn) {
+        try {
+          return Boolean(cachedLiveFn())
+        } catch (_) {}
+      }
     }
     if (
       isLiveChannelUrl() &&
@@ -1260,6 +1280,16 @@
       )
     ) {
       return true
+    }
+    if (readStreamLatencySeconds(player) !== null) return true
+    const instance = findTwitchPlayerInstance(player)
+    const isLiveFn = typeof instance?.isLive === 'function'
+      ? () => instance.isLive()
+      : (typeof instance?.core?.isLive === 'function' ? () => instance.core.isLive() : null)
+    if (isLiveFn) {
+      try {
+        return Boolean(isLiveFn())
+      } catch (_) {}
     }
     return false
   }
@@ -1425,9 +1455,19 @@
 
     const tooltipGetter = () => getLiveTooltipText(player)
     button.addEventListener('click', () => toggleLiveCatchup(player))
-    button.addEventListener('mouseenter', () => showTooltip(player, button, tooltipGetter, { poll: true }))
-    button.addEventListener('mouseleave', () => scheduleHideTooltip(player))
-    button.addEventListener('focus', () => showTooltip(player, button, tooltipGetter, { poll: false }))
+    button.addEventListener('mouseenter', () => {
+      ensurePlayerState(player).liveButtonHovered = true
+      showTooltip(player, button, tooltipGetter, { poll: true })
+    })
+    button.addEventListener('mouseleave', () => {
+      ensurePlayerState(player).liveButtonHovered = false
+      scheduleHideTooltip(player)
+    })
+    button.addEventListener('focus', () => {
+      showTooltip(player, button, tooltipGetter, {
+        poll: Boolean(playerStates.get(player)?.liveButtonHovered),
+      })
+    })
     button.addEventListener('blur', () => hideTooltip(player))
 
     return button
@@ -1875,7 +1915,7 @@
   }
 
   const OBSERVER_IGNORED_SELECTOR =
-    '.stream-chat, .video-chat, .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip'
+    '.stream-chat, .video-chat, .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-fav-emotes'
 
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {

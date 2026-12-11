@@ -5565,6 +5565,25 @@ test('Twitch deleted messages: always-on IRC CLEARMSG/CLEARCHAT retention, nativ
   const roomClearFrame = '@room-id=1 :tmi.twitch.tv CLEARCHAT #sample_channel\r\n'
   assert.equal(env.api.processIrcMessageData(roomClearFrame, ws), roomClearFrame)
 
+  // Multiple consecutive CLEARMSG events arriving before DOM lines mount must ALL be marked on the next rAF
+  const early1 = '@login=viewer_c;target-msg-id=msg-early-1 :tmi.twitch.tv CLEARMSG #sample_channel :first\r\n'
+  const early2 = '@login=viewer_d;target-msg-id=msg-early-2 :tmi.twitch.tv CLEARMSG #sample_channel :second\r\n'
+  assert.equal(env.api.processIrcMessageData(early1, ws), '')
+  assert.equal(env.api.processIrcMessageData(early2, ws), '')
+  const earlyLine1 = env.message('viewer_c', 'first', '', 'msg-early-1').line
+  const earlyLine2 = env.message('viewer_d', 'second', '', 'msg-early-2').line
+  scroller.appendChild(earlyLine1)
+  scroller.appendChild(earlyLine2)
+  assert.equal(env.frames.size, 1, 'schedules a single batched rAF for pending CLEARMSG marks')
+  for (const [id, fn] of [...env.frames]) {
+    env.frames.delete(id)
+    fn()
+  }
+  assert.equal(earlyLine1.classList.contains('ttc-deleted-line'), true)
+  assert.equal(earlyLine1.querySelector('.ttc-deleted-tag').textContent, '（已刪除）')
+  assert.equal(earlyLine2.classList.contains('ttc-deleted-line'), true)
+  assert.equal(earlyLine2.querySelector('.ttc-deleted-tag').textContent, '（已刪除）')
+
   // DOM placeholder fallback preserves previously captured message text & emotes
   const fallbackMsg = env.message('mod_a', 'keep original emote', 'Moderator', 'msg-fallback-1')
   const img = fallbackMsg.body.appendChild(new env.Element('img'))

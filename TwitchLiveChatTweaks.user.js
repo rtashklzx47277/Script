@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.2
+// @version     0.17.3
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -3630,6 +3630,8 @@
   }
 
   let pendingDeletedFrame = 0
+  const pendingDeletedMarks = new Map()
+  const MAX_PENDING_DELETED_MARKS = 100
 
   const syncDeletedLinesInScroller = (scroller, matchFn, info) => {
     if (!scroller) return false
@@ -3646,6 +3648,46 @@
     return matched
   }
 
+  const flushPendingDeletedMarks = () => {
+    pendingDeletedFrame = 0
+    if (!pendingDeletedMarks.size) return
+    const queued = [...pendingDeletedMarks.values()]
+    pendingDeletedMarks.clear()
+    const scroller = mounted?.scroller
+    const activeChannel = mounted?.history?.channel
+    if (!scroller || !activeChannel) return
+    const queuedById = new Map()
+    for (const entry of queued) {
+      if (entry.channel === activeChannel && entry.msgId) {
+        queuedById.set(entry.msgId, entry.info)
+      }
+    }
+    if (!queuedById.size) return
+    const lines = new Set()
+    collectMessageLines(scroller, lines, scroller.parentElement || null)
+    for (const line of lines) {
+      const id = getLineMessageId(line)
+      if (!id) continue
+      const info = queuedById.get(id)
+      if (!info) continue
+      applyNativeDeletedMark(line, info)
+      if (!deletedMessages.has(id)) recordDeletedMessage(id, info)
+    }
+  }
+
+  const queuePendingDeletedMark = (channel, msgId, info) => {
+    if (!channel || !msgId || !info || typeof requestAnimationFrame !== 'function') return
+    const key = `${channel}\0${msgId}`
+    pendingDeletedMarks.delete(key)
+    if (pendingDeletedMarks.size >= MAX_PENDING_DELETED_MARKS) {
+      pendingDeletedMarks.delete(pendingDeletedMarks.keys().next().value)
+    }
+    pendingDeletedMarks.set(key, { channel, msgId, info })
+    if (!pendingDeletedFrame) {
+      pendingDeletedFrame = requestAnimationFrame(flushPendingDeletedMarks)
+    }
+  }
+
   onIrcMessageDelete = ({ type, channel, msgId = '', login = '', reason = 'deleted', duration = null } = {}) => {
     if (!channel || channel.startsWith('vod:')) return
     const info = {
@@ -3658,13 +3700,7 @@
     if (activeState?.scroller) {
       if (type === 'clearmsg' && msgId) {
         const hit = syncDeletedLinesInScroller(activeState.scroller, line => getLineMessageId(line) === msgId, info)
-        if (!hit && !pendingDeletedFrame && typeof requestAnimationFrame === 'function') {
-          pendingDeletedFrame = requestAnimationFrame(() => {
-            pendingDeletedFrame = 0
-            if (mounted?.history?.channel !== channel || !mounted.scroller) return
-            syncDeletedLinesInScroller(mounted.scroller, line => getLineMessageId(line) === msgId, info)
-          })
-        }
+        if (!hit) queuePendingDeletedMark(channel, msgId, info)
       } else if (type === 'clearchat' && login) {
         syncDeletedLinesInScroller(activeState.scroller, line => getLineAuthorParts(line).user === login, info)
       }
@@ -5079,6 +5115,11 @@
   const unmount = () => {
     if (!mounted) return
     hideTooltip(mounted)
+    if (pendingDeletedFrame) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pendingDeletedFrame)
+      pendingDeletedFrame = 0
+    }
+    pendingDeletedMarks.clear()
     stopCommunityWatchTimer(mounted)
     clearWatchPulseTimer(mounted)
     clearWatchAudioSuspendTimer()
@@ -5447,7 +5488,7 @@
       if (mutations.some(mutation => {
         const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
         if (el?.closest?.('.ttc-pin-streamer-btn')) return false
-        return Boolean(el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], nav') ||
+        return Boolean(el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], [data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]') ||
           [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 &&
             (node.matches?.('.side-nav, [data-a-target="side-nav-bar"], .side-nav-card, [data-test-selector="followed-section"], [data-test-selector="followed-channel"]') ||
               $('.side-nav-card, [data-test-selector="followed-channel"]', node))))

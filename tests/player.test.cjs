@@ -3046,3 +3046,85 @@ test('Twitch live catch-up: hooks HTMLMediaElement playbackRate to block Twitch 
   video.playbackRate = 1.25
   assert.equal(video.playbackRate, 1.25, 'external playbackRate writes work normally after catch-up stops')
 })
+
+test('Twitch live catch-up: hover-focus click preserves 500ms polling, refresh skips latency reads, rebuilt tooltip keeps hover bridge, and stale Fiber cache invalidates', () => {
+  const env = boot(scripts[1], 'worker', '/samoago', { trustedTypes: true })
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+  player.rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }
+
+  let bufferEnd = 3.2
+  const video = player.appendChild(new env.Element('video'))
+  Object.assign(video, {
+    playbackRate: 1,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 3,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => bufferEnd },
+  })
+  video.closest = selector => (player.matches(selector) ? player : null)
+
+  let latencyReads = 0
+  let currentLatency = 2.1
+  player.__reactFiber$swap = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        getLiveLatency: () => { latencyReads++; return currentLatency },
+      },
+    },
+  }
+
+  const controls = player.appendChild(new env.Element())
+  controls.className = 'player-controls__right-control-group'
+  const settingsSlot = controls.appendChild(new env.Element())
+  settingsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-settings-button')
+  const fsSlot = controls.appendChild(new env.Element())
+  fsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-fullscreen-button')
+  env.selectors.set('[data-a-target="video-player"]', [player])
+
+  // 1. Routine refresh() on live channel URL does not call getLiveLatency() while not hovering
+  env.api.refresh()
+  assert.equal(latencyReads, 0, 'routine refresh on live channel URL must not read latency')
+
+  const liveBtn = controls.children[1].children[0].children[0]
+  const tooltip = player.children.find(child => child.className === 'twitch-player-tweaks-tooltip')
+  tooltip.rect = { left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 }
+  liveBtn.rect = { left: 500, top: 320, right: 524, bottom: 344, width: 24, height: 24 }
+
+  // 2. Clicking button while hovered triggers focus -> click, and MUST keep 500ms delay polling running
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  liveBtn.dispatchEvent({ type: 'focus' })
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal([...env.timers.values()].some(t => t.delay === 500), true, 'hover -> click focus must preserve 500ms polling')
+  currentLatency = 3.8
+  env.flush(500)
+  assert.equal(tooltip.textContent, '停止追直播（3.8s）')
+  liveBtn.dispatchEvent({ type: 'mouseleave' })
+  env.flush(100)
+
+  // 3. Rebuilt tooltip element after detach must still bind mouseenter/mouseleave hover bridge
+  tooltip.remove()
+  const state = env.api.ensurePlayerState(player)
+  const rebuiltTooltip = state.tooltip
+  assert.notEqual(rebuiltTooltip, tooltip)
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  liveBtn.dispatchEvent({ type: 'mouseleave' })
+  rebuiltTooltip.dispatchEvent({ type: 'mouseenter' })
+  env.flush(100)
+  assert.equal(rebuiltTooltip.dataset.visible, 'true', 'rebuilt tooltip must keep hover grace bridge')
+  env.api.hideTooltip(player)
+
+  // 4. Stale cached playerInstance returning null invalidates cache and picks up the new Fiber instance
+  currentLatency = NaN
+  player.__reactFiber$swap = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        getLiveLatency: () => 5.6,
+      },
+    },
+  }
+  assert.equal(env.api.readStreamLatencySeconds(player), 5.6)
+})
