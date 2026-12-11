@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.5.0
+// @version     0.6.0
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
-// @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間，隱藏剪輯按鈕及互動擴充。
+// @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-idle
@@ -35,6 +35,16 @@
     'button[aria-label^="劇院模式"]',
     'button[aria-label^="Theater Mode"]',
   ].join(', ')
+  const SETTINGS_BUTTON_SELECTOR = [
+    'button[data-a-target="player-settings-button"]',
+    'button[aria-label^="設定"]',
+    'button[aria-label^="Settings"]',
+  ].join(', ')
+  const LIVE_INDICATOR_SELECTOR = [
+    '[data-a-target="player-overlay-live-indicator"]',
+    '[data-a-target="player-live-indicator"]',
+    '.live-indicator',
+  ].join(', ')
   const VOLUME_SLIDER_SELECTOR =
     'input[data-a-target="player-volume-slider"]'
   const VOD_SEEKBAR_TIME_SELECTOR =
@@ -46,6 +56,12 @@
   const VOLUME_BAR_DURATION = 3000
   const TOOLTIP_VERTICAL_GAP = 10
   const SCREENSHOT_WORKER_TIMEOUT = 15000
+  const LIVE_CATCHUP_TARGET_BUFFER = 0.5
+  const LIVE_CATCHUP_RATE = 1.5
+  const LIVE_CATCHUP_INTERVAL = 250
+  const LIVE_TOOLTIP_REFRESH_MS = 500
+  const LIVE_ICON_PATH =
+    'M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8Zm0 2a2 2 0 1 1 0 4a2 2 0 0 1 0-4ZM6.34 6.34a8 8 0 0 0 0 11.32l1.42-1.42a6 6 0 0 1 0-8.48L6.34 6.34Zm11.32 0l-1.42 1.42a6 6 0 0 1 0 8.48l1.42 1.42a8 8 0 0 0 0-11.32Z'
   const GQL_URL = 'https://gql.twitch.tv/gql'
   const GQL_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
   const GQL_TIMEOUT_MS = 8000
@@ -57,7 +73,9 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg'
   const playerStates = new WeakMap()
+  const playerInstanceCache = new WeakMap()
   const activeVodClockPlayers = new Set()
+  const activeLiveCatchupPlayers = new Set()
   const vodStartCache = new Map()
   const vodStartRequests = new Map()
   const volumeSources = new WeakMap()
@@ -120,14 +138,30 @@
       opacity: 0.95;
     }
 
-    button[data-twitch-player-tweaks="screenshot"] {
+    button[data-twitch-player-tweaks="screenshot"],
+    button[data-twitch-player-tweaks="live-catchup"] {
       display: inline-flex;
       align-items: center;
       justify-content: center;
     }
 
-    button[data-twitch-player-tweaks="screenshot"] svg {
+    button[data-twitch-player-tweaks="screenshot"] svg,
+    button[data-twitch-player-tweaks="live-catchup"] svg {
       fill: currentColor;
+    }
+
+    button[data-twitch-player-tweaks="live-catchup"][aria-pressed="true"] {
+      color: #bf94ff;
+    }
+
+    [data-twitch-player-tweaks-slot="live-catchup"][hidden] {
+      display: none !important;
+    }
+
+    @media (forced-colors: active) {
+      button[data-twitch-player-tweaks="live-catchup"][aria-pressed="true"] {
+        color: Highlight;
+      }
     }
 
     .twitch-player-tweaks-tooltip {
@@ -241,10 +275,16 @@
       state = {
         volumeBar: getVolumeBar(player),
         volumeBarTimer: 0,
+        persistentBarText: '',
         tooltip,
         tooltipFrame: 0,
         tooltipHideTimer: 0,
+        tooltipRefreshTimer: 0,
         tooltipButton: null,
+        liveCatchupTimer: 0,
+        liveCatchupPreviousRate: null,
+        liveSlot: null,
+        liveButton: null,
         vodClock: null,
         vodClockTimeEl: null,
         vodClockObserver: null,
@@ -294,7 +334,14 @@
         const owner = video.closest(PLAYER_SELECTOR)
         if (volumeGainEnabled && video.isConnected && owner && $('video', owner) === video) ensureVolumeGain(video)
       }
+      const stopOnPauseOrEnd = () => {
+        const owner = video.closest(PLAYER_SELECTOR)
+        if (owner && playerStates.get(owner)?.liveCatchupTimer) {
+          stopLiveCatchup(owner, '', true)
+        }
+      }
       for (const name of ['volumechange', 'loadedmetadata', 'playing']) video.addEventListener(name, sync)
+      for (const name of ['pause', 'ended']) video.addEventListener(name, stopOnPauseOrEnd)
     }
     if (volumeGainEnabled) ensureVolumeGain(video)
     return state
@@ -394,17 +441,43 @@
     }
   }
 
-  const showVolumeBar = (player, volume) => {
+  const showStatusBar = (player, text, duration = VOLUME_BAR_DURATION) => {
     const state = ensurePlayerState(player)
 
     clearTimeout(state.volumeBarTimer)
 
-    state.volumeBar.textContent = `${Math.round(volume * 100)}`
+    state.volumeBar.textContent = text
     state.volumeBar.dataset.visible = 'true'
 
     state.volumeBarTimer = setTimeout(() => {
-      state.volumeBar.dataset.visible = 'false'
-    }, VOLUME_BAR_DURATION)
+      state.volumeBarTimer = 0
+      if (state.persistentBarText) {
+        state.volumeBar.textContent = state.persistentBarText
+        state.volumeBar.dataset.visible = 'true'
+      } else {
+        state.volumeBar.dataset.visible = 'false'
+      }
+    }, duration)
+  }
+
+  const showPersistentStatusBar = (player, text) => {
+    const state = ensurePlayerState(player)
+    clearTimeout(state.volumeBarTimer)
+    state.volumeBarTimer = 0
+    state.persistentBarText = text
+    state.volumeBar.textContent = text
+    state.volumeBar.dataset.visible = 'true'
+  }
+
+  const hidePersistentStatusBar = (player) => {
+    const state = ensurePlayerState(player)
+    if (!state.persistentBarText) return
+    state.persistentBarText = ''
+    if (!state.volumeBarTimer) state.volumeBar.dataset.visible = 'false'
+  }
+
+  const showVolumeBar = (player, volume) => {
+    showStatusBar(player, `${Math.round(volume * 100)}`)
   }
 
   const syncVolumeSliders = (player, volume) => {
@@ -464,10 +537,32 @@
     })
   }
 
-  const showTooltip = (player, button, text) => {
+  const positionTooltipElement = (player, button, tooltip) => {
+    if (button.isConnected === false || tooltip.dataset.visible !== 'true') return
+    const playerRect = player.getBoundingClientRect()
+    const buttonRect = button.getBoundingClientRect()
+    const tooltipRect = tooltip.getBoundingClientRect()
+    const halfWidth = tooltipRect.width / 2
+    const rawLeft = buttonRect.left - playerRect.left + buttonRect.width / 2
+    const minLeft = halfWidth + 8
+    const maxLeft = Math.max(minLeft, playerRect.width - halfWidth - 8)
+    const left = playerRect.width > 0 && tooltipRect.width > 0
+      ? clamp(rawLeft, minLeft, maxLeft)
+      : rawLeft
+
+    tooltip.style.left = `${left}px`
+    tooltip.style.top =
+      `${buttonRect.top - playerRect.top - tooltipRect.height - TOOLTIP_VERTICAL_GAP}px`
+  }
+
+  const showTooltip = (player, button, textOrGetter) => {
     const state = ensurePlayerState(player)
     clearTimeout(state.tooltipHideTimer)
     state.tooltipHideTimer = 0
+    if (state.tooltipRefreshTimer) {
+      clearInterval(state.tooltipRefreshTimer)
+      state.tooltipRefreshTimer = 0
+    }
     if (state.tooltipFrame) cancelAnimationFrame(state.tooltipFrame)
     if (openTooltipPlayer && openTooltipPlayer !== player) {
       hideTooltip(openTooltipPlayer)
@@ -481,34 +576,43 @@
     openTooltipPlayer = player
     bindTooltipDismiss()
 
-    state.tooltip.textContent = text
+    const resolveText = typeof textOrGetter === 'function' ? textOrGetter : () => textOrGetter
+    state.tooltip.textContent = resolveText()
     state.tooltip.dataset.visible = 'true'
 
     state.tooltipFrame = requestAnimationFrame(() => {
       state.tooltipFrame = 0
-      if (button.isConnected === false || state.tooltip.dataset.visible !== 'true') return
-      const playerRect = player.getBoundingClientRect()
-      const buttonRect = button.getBoundingClientRect()
-      const tooltipRect = state.tooltip.getBoundingClientRect()
-      const halfWidth = tooltipRect.width / 2
-      const rawLeft = buttonRect.left - playerRect.left + buttonRect.width / 2
-      const minLeft = halfWidth + 8
-      const maxLeft = Math.max(minLeft, playerRect.width - halfWidth - 8)
-      const left = playerRect.width > 0 && tooltipRect.width > 0
-        ? clamp(rawLeft, minLeft, maxLeft)
-        : rawLeft
-
-      state.tooltip.style.left = `${left}px`
-
-      state.tooltip.style.top =
-        `${buttonRect.top - playerRect.top - tooltipRect.height - TOOLTIP_VERTICAL_GAP}px`
+      positionTooltipElement(player, button, state.tooltip)
     })
+
+    if (typeof textOrGetter === 'function') {
+      state.tooltipRefreshTimer = setInterval(() => {
+        if (
+          state.tooltipButton !== button ||
+          state.tooltip.dataset.visible !== 'true' ||
+          button.isConnected === false
+        ) {
+          clearInterval(state.tooltipRefreshTimer)
+          state.tooltipRefreshTimer = 0
+          return
+        }
+        const nextText = resolveText()
+        if (state.tooltip.textContent !== nextText) {
+          state.tooltip.textContent = nextText
+          positionTooltipElement(player, button, state.tooltip)
+        }
+      }, LIVE_TOOLTIP_REFRESH_MS)
+    }
   }
 
   const hideTooltip = (player) => {
     const state = ensurePlayerState(player)
     clearTimeout(state.tooltipHideTimer)
     state.tooltipHideTimer = 0
+    if (state.tooltipRefreshTimer) {
+      clearInterval(state.tooltipRefreshTimer)
+      state.tooltipRefreshTimer = 0
+    }
     if (state.tooltipFrame) {
       cancelAnimationFrame(state.tooltipFrame)
       state.tooltipFrame = 0
@@ -756,6 +860,14 @@
     })
   }
 
+  const createSvgElement = (tag, attributes = {}) => {
+    const node = typeof document.createElementNS === 'function'
+      ? document.createElementNS(SVG_NS, tag)
+      : document.createElement(tag)
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value)
+    return node
+  }
+
   const createScreenshotButton = (theaterButton, player) => {
     // Clone to inherit Twitch's current button classes at runtime (kept fresh
     // by Twitch itself), but strip Twitch's behavioral hook so its own code
@@ -770,13 +882,6 @@
 
     // Bare SVG + own CSS instead of Twitch's build-hashed wrapper classes,
     // which change on every redeploy.
-    const createSvgElement = (tag, attributes = {}) => {
-      const node = typeof document.createElementNS === 'function'
-        ? document.createElementNS(SVG_NS, tag)
-        : document.createElement(tag)
-      for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value)
-      return node
-    }
     const icon = createSvgElement('svg', {
       width: '24',
       height: '24',
@@ -856,6 +961,362 @@
         state.screenshotSlot = screenshotSlot
         state.theaterButton = theaterButton
       }
+    }
+  }
+
+  const getReactFiber = (node) => {
+    if (!node || typeof node !== 'object') return null
+    for (const key of Object.keys(node)) {
+      if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+        return node[key]
+      }
+    }
+    return null
+  }
+
+  const isTwitchPlayerInstance = (cand) => Boolean(
+    cand && typeof cand === 'object' && (
+      typeof cand.getLiveLatency === 'function' ||
+      typeof cand.core?.getLiveLatency === 'function' ||
+      typeof cand.getStats === 'function' ||
+      typeof cand.core?.getStats === 'function'
+    )
+  )
+
+  const extractPlayerCandidateFromFiber = (fiber) => {
+    if (!fiber || typeof fiber !== 'object') return null
+    for (const cand of [
+      fiber.memoizedProps?.mediaPlayerInstance,
+      fiber.memoizedProps?.player,
+      fiber.memoizedProps?.value?.mediaPlayerInstance,
+      fiber.memoizedProps?.value?.player,
+      fiber.stateNode?.player,
+      fiber.stateNode?.mediaPlayerInstance,
+    ]) {
+      if (isTwitchPlayerInstance(cand)) return cand
+    }
+    return null
+  }
+
+  const findTwitchPlayerInstance = (playerEl) => {
+    if (!playerEl) return null
+    const cached = playerInstanceCache.get(playerEl)
+    if (cached && isTwitchPlayerInstance(cached)) return cached
+    const seeds = [playerEl]
+    const video = $('video', playerEl)
+    if (video) seeds.push(video)
+    for (const seed of seeds) {
+      const startFiber = getReactFiber(seed)
+      if (!startFiber) continue
+      let up = startFiber
+      for (let step = 0; step < 35 && up; step++, up = up.return) {
+        const hit = extractPlayerCandidateFromFiber(up)
+        if (hit) {
+          playerInstanceCache.set(playerEl, hit)
+          return hit
+        }
+      }
+      const queue = [startFiber]
+      const visited = new Set([startFiber])
+      for (let i = 0; i < queue.length && queue.length < 60; i++) {
+        const cur = queue[i]
+        const hit = extractPlayerCandidateFromFiber(cur)
+        if (hit) {
+          playerInstanceCache.set(playerEl, hit)
+          return hit
+        }
+        for (const next of [cur.child, cur.sibling]) {
+          if (next && !visited.has(next)) {
+            visited.add(next)
+            queue.push(next)
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  const readStreamLatencySeconds = (playerEl) => {
+    if (!playerEl) return null
+    const video = $('video', playerEl)
+    if (video?.ended) return null
+    const player = findTwitchPlayerInstance(playerEl)
+    if (!player) return null
+    let raw = null
+    try {
+      if (typeof player.getLiveLatency === 'function') raw = player.getLiveLatency()
+      else if (typeof player.core?.getLiveLatency === 'function') raw = player.core.getLiveLatency()
+    } catch (_) {}
+    if (!Number.isFinite(raw)) {
+      try {
+        const stats = typeof player.getStats === 'function'
+          ? player.getStats()
+          : (typeof player.core?.getStats === 'function' ? player.core.getStats() : null)
+        raw = stats?.hlsLatencyBroadcaster ?? stats?.liveLatency
+      } catch (_) {}
+    }
+    return Number.isFinite(raw) && raw >= 0 && raw < 3600 ? raw : null
+  }
+
+  const formatStreamDelay = (seconds) => {
+    if (!Number.isFinite(seconds) || seconds < 0) return ''
+    if (seconds < 60) return `${seconds.toFixed(1)}s`
+    const mins = Math.floor(seconds / 60)
+    const secs = Math.floor(seconds % 60)
+    return `${mins}m ${secs}s`
+  }
+
+  const isClipUrl = (rawUrl = location.href) => {
+    try {
+      const url = new URL(rawUrl, location.origin)
+      return url.hostname === 'clips.twitch.tv' || /\/clip\//i.test(url.pathname)
+    } catch (_) {}
+    return false
+  }
+
+  const isLivePlayer = (player, vodId = getVodIdFromUrl(location.href)) => {
+    if (!player || vodId || isClipUrl()) return false
+    const video = $('video', player)
+    if (!video || video.ended) return false
+    if (readStreamLatencySeconds(player) !== null) return true
+    const instance = findTwitchPlayerInstance(player)
+    if (typeof instance?.isLive === 'function') {
+      try {
+        return Boolean(instance.isLive())
+      } catch (_) {}
+    }
+    return video.duration === Infinity || Boolean($(LIVE_INDICATOR_SELECTOR, player))
+  }
+
+  const getLiveBufferHealth = (player) => {
+    const video = $('video', player)
+    const buffered = video?.buffered
+    if (!buffered?.length || !Number.isFinite(video.currentTime)) return null
+    const currentTime = video.currentTime
+    for (let index = buffered.length - 1; index >= 0; index--) {
+      const start = buffered.start(index)
+      const end = buffered.end(index)
+      if (start <= currentTime && currentTime <= end) {
+        return Math.max(0, end - currentTime)
+      }
+    }
+    const lastEnd = buffered.end(buffered.length - 1)
+    if (Number.isFinite(lastEnd) && lastEnd >= currentTime) {
+      return Math.max(0, lastEnd - currentTime)
+    }
+    return null
+  }
+
+  const getPlaybackRate = (player) => {
+    const instance = findTwitchPlayerInstance(player)
+    const instanceRate = Number(instance?.getPlaybackRate?.() ?? instance?.core?.getPlaybackRate?.())
+    if (Number.isFinite(instanceRate) && instanceRate > 0) return instanceRate
+    const videoRate = Number($('video', player)?.playbackRate)
+    return Number.isFinite(videoRate) && videoRate > 0 ? videoRate : 1
+  }
+
+  const setPlaybackRate = (player, rate) => {
+    if (!Number.isFinite(rate)) return
+    const instance = findTwitchPlayerInstance(player)
+    try {
+      if (typeof instance?.setPlaybackRate === 'function') instance.setPlaybackRate(rate)
+      else if (typeof instance?.core?.setPlaybackRate === 'function') instance.core.setPlaybackRate(rate)
+    } catch (_) {}
+    const video = $('video', player)
+    if (video) video.playbackRate = rate
+  }
+
+  const restorePlaybackRate = (player, rate) => {
+    const safeRate = Number.isFinite(rate) && rate !== LIVE_CATCHUP_RATE ? rate : 1
+    setPlaybackRate(player, safeRate)
+  }
+
+  const getLiveTooltipText = (player) => {
+    const state = playerStates.get(player)
+    const base = state?.liveCatchupTimer ? '停止追直播' : '最低延遲'
+    const seconds = readStreamLatencySeconds(player)
+    const delayLabel = seconds !== null ? formatStreamDelay(seconds) : ''
+    return delayLabel ? `${base}（${delayLabel}）` : base
+  }
+
+  const refreshLiveTooltipIfOpen = (player, state) => {
+    if (
+      state?.tooltipButton === state?.liveButton &&
+      state?.tooltip?.dataset?.visible === 'true'
+    ) {
+      const nextText = getLiveTooltipText(player)
+      if (state.tooltip.textContent !== nextText) {
+        state.tooltip.textContent = nextText
+        positionTooltipElement(player, state.liveButton, state.tooltip)
+      }
+    }
+  }
+
+  const stopLiveCatchup = (player, message = '', restoreRate = true) => {
+    const state = playerStates.get(player)
+    if (!state) return
+    if (state.liveCatchupTimer) {
+      clearInterval(state.liveCatchupTimer)
+      state.liveCatchupTimer = 0
+    }
+    activeLiveCatchupPlayers.delete(player)
+    if (restoreRate && Number.isFinite(state.liveCatchupPreviousRate)) {
+      restorePlaybackRate(player, state.liveCatchupPreviousRate)
+    }
+    state.liveCatchupPreviousRate = null
+    state.liveButton?.setAttribute('aria-pressed', 'false')
+    hidePersistentStatusBar(player)
+    if (message) showStatusBar(player, message)
+    refreshLiveTooltipIfOpen(player, state)
+  }
+
+  const runLiveCatchupStep = (player) => {
+    const video = $('video', player)
+    if (!player?.isConnected || !isLivePlayer(player) || !video || video.paused || video.ended) {
+      stopLiveCatchup(player, '', true)
+      return
+    }
+    const bufferHealth = getLiveBufferHealth(player)
+    if (!Number.isFinite(bufferHealth)) return
+    if (bufferHealth <= LIVE_CATCHUP_TARGET_BUFFER) {
+      stopLiveCatchup(player, '最低延遲', true)
+      return
+    }
+    if (Number(video.playbackRate) !== LIVE_CATCHUP_RATE) {
+      setPlaybackRate(player, LIVE_CATCHUP_RATE)
+    }
+  }
+
+  const toggleLiveCatchup = (player) => {
+    if (!isLivePlayer(player)) return
+    const state = ensurePlayerState(player)
+    if (state.liveCatchupTimer) {
+      stopLiveCatchup(player, '停止追直播', true)
+      return
+    }
+    const video = $('video', player)
+    if (!video || video.paused || video.ended) return
+    const bufferHealth = getLiveBufferHealth(player)
+    if (!Number.isFinite(bufferHealth)) return
+    if (bufferHealth <= LIVE_CATCHUP_TARGET_BUFFER) {
+      showStatusBar(player, '已是最低延遲')
+      return
+    }
+    const prevRate = getPlaybackRate(player)
+    state.liveCatchupPreviousRate = prevRate === LIVE_CATCHUP_RATE ? 1 : prevRate
+    state.liveCatchupTimer = setInterval(() => runLiveCatchupStep(player), LIVE_CATCHUP_INTERVAL)
+    activeLiveCatchupPlayers.add(player)
+    state.liveButton?.setAttribute('aria-pressed', 'true')
+    runLiveCatchupStep(player)
+    if (state.liveCatchupTimer) showPersistentStatusBar(player, '追直播中')
+    refreshLiveTooltipIfOpen(player, state)
+  }
+
+  const createLiveCatchupButton = (theaterButton, player) => {
+    const button = theaterButton.cloneNode(false)
+
+    button.dataset.twitchPlayerTweaks = 'live-catchup'
+    button.setAttribute('data-twitch-player-tweaks', 'live-catchup')
+    button.setAttribute('aria-label', '最低延遲')
+    button.setAttribute('aria-pressed', 'false')
+    button.removeAttribute('title')
+    button.removeAttribute('aria-haspopup')
+    button.removeAttribute('data-a-target')
+
+    const icon = createSvgElement('svg', {
+      width: '24',
+      height: '24',
+      viewBox: '2 2 20 20',
+      focusable: 'false',
+      'aria-hidden': 'true',
+      role: 'presentation',
+    })
+    icon.appendChild(createSvgElement('path', { d: LIVE_ICON_PATH }))
+    button.appendChild(icon)
+
+    const tooltipGetter = () => getLiveTooltipText(player)
+    button.addEventListener('click', () => toggleLiveCatchup(player))
+    button.addEventListener('mouseenter', () => showTooltip(player, button, tooltipGetter))
+    button.addEventListener('mouseleave', () => scheduleHideTooltip(player))
+    button.addEventListener('focus', () => showTooltip(player, button, tooltipGetter))
+    button.addEventListener('blur', () => hideTooltip(player))
+
+    return button
+  }
+
+  const findDirectChild = (parent, node) => {
+    let current = node
+    while (current && current.parentElement !== parent) {
+      current = current.parentElement
+    }
+    return current?.parentElement === parent ? current : null
+  }
+
+  const ensureLiveCatchupButton = (player, vodId = getVodIdFromUrl(location.href)) => {
+    const state = ensurePlayerState(player)
+    const live = isLivePlayer(player, vodId)
+    if (!live) {
+      if (state.liveCatchupTimer) stopLiveCatchup(player, '', true)
+      if (state.liveSlot) {
+        state.liveSlot.hidden = true
+        state.liveSlot.setAttribute?.('hidden', '')
+        if (state.tooltipButton && state.tooltipButton === state.liveButton) {
+          hideTooltip(player)
+        }
+      }
+      return
+    }
+
+    const theaterButton = state.theaterButton?.isConnected
+      ? state.theaterButton
+      : $(THEATER_BUTTON_SELECTOR, player)
+    const theaterButtonWrapper = theaterButton?.parentElement
+    const theaterSlot = theaterButtonWrapper?.parentElement
+    const controls = theaterSlot?.parentElement
+    if (!theaterButtonWrapper || !theaterSlot || !controls) return
+
+    const settingsButton = $(SETTINGS_BUTTON_SELECTOR, controls)
+    const settingsSlot = settingsButton ? findDirectChild(controls, settingsButton) : null
+    const siblings = [...controls.children]
+    const targetRef = settingsSlot
+      ? siblings[siblings.indexOf(settingsSlot) + 1] || null
+      : (state.screenshotSlot?.parentElement === controls ? state.screenshotSlot : theaterSlot)
+
+    let liveSlot =
+      (state.liveSlot?.parentElement === controls ? state.liveSlot : null) ||
+      siblings.find(child =>
+        child.dataset?.twitchPlayerTweaksSlot === 'live-catchup' ||
+        child.getAttribute?.('data-twitch-player-tweaks-slot') === 'live-catchup'
+      ) ||
+      null
+
+    if (!liveSlot) {
+      liveSlot = theaterSlot.cloneNode(false)
+      const liveButtonWrapper = theaterButtonWrapper.cloneNode(false)
+      const liveButton = createLiveCatchupButton(theaterButton, player)
+
+      liveSlot.removeAttribute('data-a-target')
+      liveButtonWrapper.removeAttribute('data-a-target')
+      liveSlot.dataset.twitchPlayerTweaksSlot = 'live-catchup'
+      liveSlot.setAttribute('data-twitch-player-tweaks-slot', 'live-catchup')
+
+      liveButtonWrapper.appendChild(liveButton)
+      liveSlot.appendChild(liveButtonWrapper)
+      state.liveButton = liveButton
+    } else if (!state.liveButton || !liveSlot.contains(state.liveButton)) {
+      state.liveButton = $('[data-twitch-player-tweaks="live-catchup"]', liveSlot)
+    }
+
+    state.liveSlot = liveSlot
+    liveSlot.hidden = false
+    liveSlot.removeAttribute?.('hidden')
+
+    const liveIndex = siblings.indexOf(liveSlot)
+    const alreadyPlaced = settingsSlot
+      ? liveIndex === siblings.indexOf(settingsSlot) + 1
+      : (targetRef ? siblings[liveIndex + 1] === targetRef : liveIndex === siblings.length - 1)
+    if (!alreadyPlaced) {
+      controls.insertBefore(liveSlot, targetRef === liveSlot ? null : targetRef)
     }
   }
 
@@ -1159,9 +1620,15 @@
       currentPlayers.add(player)
       ensurePlayerState(player)
       ensureScreenshotButtons(player)
+      ensureLiveCatchupButton(player, vodId)
       ensureVodClock(player, vodId)
       const video = $('video', player)
       if (video) currentVideos.add(video)
+    }
+    for (const player of [...activeLiveCatchupPlayers]) {
+      if (!currentPlayers.has(player) || !isLivePlayer(player, vodId)) {
+        stopLiveCatchup(player, '', true)
+      }
     }
     for (const player of [...activeVodClockPlayers]) {
       if (!currentPlayers.has(player) || !vodId) {

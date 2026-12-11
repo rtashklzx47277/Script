@@ -234,7 +234,6 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote, reorderFavoriteEmote,
     extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteFavoriteClick,
     PINNED_STREAMERS_KEY, loadPinnedStreamers, savePinnedStreamers, togglePinnedStreamer, syncPinnedStreamers,
-    findTwitchPlayerInstance, readStreamLatencySeconds, formatStreamDelay, updateStreamDelay,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
     setMounted: state => { mounted = state }
@@ -5995,87 +5994,4 @@ test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without m
   const blocked = boot({ blocked: true })
   assert.equal(blocked.api.togglePinnedStreamer('alice').pinned, true)
   assert.deepEqual([...blocked.api.loadPinnedStreamers()], ['alice'])
-})
-
-test('Twitch stream delay: reads latency via Fiber getLiveLatency/getStats, updates levels, hides on VOD/hidden, and cleans up on unmount', () => {
-  const env = boot({ trustedTypes: true })
-  const player = env.document.body.appendChild(new env.Element('div'))
-  player.setAttribute('data-a-target', 'video-player')
-  const video = player.appendChild(new env.Element('video'))
-  video.ended = false
-
-  let latency = 2.34
-  let statsLatency = null
-  player.__reactFiber$test = {
-    memoizedProps: {
-      mediaPlayerInstance: {
-        getLiveLatency: () => latency,
-        getStats: () => (statsLatency !== null ? { hlsLatencyBroadcaster: statsLatency } : null),
-      },
-    },
-  }
-
-  const stream = env.document.body.appendChild(new env.Element('div'))
-  stream.className = 'stream-chat'
-  const header = stream.appendChild(new env.Element('div'))
-  header.className = 'stream-chat-header'
-  const actions = header.appendChild(new env.Element('div'))
-  actions.className = 'actions'
-  const viewerWrap = actions.appendChild(new env.Element('div'))
-  const viewerBtn = viewerWrap.appendChild(new env.Element('button'))
-  viewerBtn.setAttribute('data-test-selector', 'chat-viewer-list')
-  const host = stream.appendChild(new env.Element('div'))
-  const scroller = host.appendChild(new env.Element('div'))
-  scroller.setAttribute('data-a-target', 'chat-scroller')
-
-  env.api.refresh()
-  const state = env.api.mounted
-  assert.equal(actions.children[0], state.button, 'preserves actions.children[0] position')
-  const badge = header.querySelector('.ttc-stream-delay')
-  assert.ok(badge)
-  assert.equal(badge.hidden, false)
-  assert.equal(badge.textContent, '2.3s')
-  assert.equal(badge.getAttribute('data-level'), 'low')
-
-  // Medium & high & >= 60s formatting + getStats fallback
-  latency = 8.4
-  const pollTimer = [...env.timers.entries()].find(([, t]) => t.delay === 2000)
-  assert.ok(pollTimer, 'schedules 2s stream delay polling')
-  env.timers.delete(pollTimer[0])
-  pollTimer[1].fn()
-  assert.equal(badge.textContent, '8.4s')
-  assert.equal(badge.getAttribute('data-level'), 'medium')
-
-  latency = NaN
-  statsLatency = 72
-  assert.equal(env.api.updateStreamDelay(state), true)
-  assert.equal(badge.textContent, '1m 12s')
-  assert.equal(badge.getAttribute('data-level'), 'high')
-
-  // Video ended hides badge; visibility hidden stops polling and visible resumes
-  video.ended = true
-  assert.equal(env.api.updateStreamDelay(state), false)
-  assert.equal(badge.hidden, true)
-  video.ended = false
-  env.document.hidden = true
-  env.document.listeners.get('visibilitychange')()
-  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
-  env.document.hidden = false
-  env.document.listeners.get('visibilitychange')()
-  assert.equal(badge.hidden, false)
-  assert.equal([...env.timers.values()].some(t => t.delay === 2000), true)
-
-  // Unmount removes badge and stops polling
-  env.api.unmount()
-  assert.equal(header.querySelector('.ttc-stream-delay'), null)
-  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
-
-  // VOD page keeps stream delay hidden and does not poll
-  env.location.pathname = '/videos/123456'
-  env.location.href = 'https://www.twitch.tv/videos/123456'
-  env.api.refresh()
-  const vodState = env.api.mounted
-  assert.equal(env.api.updateStreamDelay(vodState), false)
-  assert.equal([...env.timers.values()].some(t => t.delay === 2000), false)
-  env.api.unmount()
 })

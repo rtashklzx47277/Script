@@ -424,6 +424,9 @@ function boot(file, mode = 'worker', pathname = '/', { trustedTypes = false, set
         changeVolume, ensurePlayerState, ensureVolumeGain, refresh,
         showTooltip, hideTooltip, ensureScreenshotButtons,
         getVodIdFromUrl, formatVodDate, parseVodTimestamp, fetchVodStartTime, vodStartCache,
+        findTwitchPlayerInstance, readStreamLatencySeconds, formatStreamDelay, isLivePlayer,
+        getLiveBufferHealth, ensureLiveCatchupButton, toggleLiveCatchup, runLiveCatchupStep,
+        stopLiveCatchup, getLiveTooltipText,
       };`
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
   assert.match(source, /\}\)\(\)\s*$/)
@@ -2678,4 +2681,167 @@ test('Twitch: lazy screenshot worker lifecycle, connected button fast-path, VOD 
   env.api.refresh()
   assert.ok(resumes >= 1)
   assert.equal(contextState, 'running')
+})
+
+test('Twitch live catch-up: inserts right of settings, shows live delay in tooltip, catches up at 1.5x, and hides on VOD/clip/ended', () => {
+  const env = boot(scripts[1], 'worker', '/example', { trustedTypes: true })
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+  player.rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }
+
+  let bufferEnd = 3.2
+  let latency = 2.34
+  let statsLatency = null
+  const rateCalls = []
+  const video = player.appendChild(new env.Element('video'))
+  Object.assign(video, {
+    playbackRate: 1,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    volume: 0.5,
+    muted: false,
+    isConnected: true,
+    buffered: {
+      length: 1,
+      start: () => 0,
+      end: () => bufferEnd,
+    },
+  })
+  video.closest = selector => (player.matches(selector) ? player : null)
+
+  player.__reactFiber$test = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        getLiveLatency: () => latency,
+        getStats: () => (statsLatency !== null ? { hlsLatencyBroadcaster: statsLatency } : null),
+        setPlaybackRate: (rate) => rateCalls.push(rate),
+      },
+    },
+  }
+
+  const controls = player.appendChild(new env.Element())
+  const makeControlSlot = (attrName, attrVal) => {
+    const slot = controls.appendChild(new env.Element())
+    const wrapper = slot.appendChild(new env.Element())
+    const btn = wrapper.appendChild(new env.Element('button'))
+    btn.setAttribute(attrName, attrVal)
+    return { slot, btn }
+  }
+  const settings = makeControlSlot('data-a-target', 'player-settings-button')
+  const theater = makeControlSlot('data-a-target', 'player-theatre-mode-button')
+  const fullscreen = makeControlSlot('data-a-target', 'player-fullscreen-button')
+  env.selectors.set('[data-a-target="video-player"]', [player])
+
+  env.api.refresh()
+
+  // Order must be: settings -> live-catchup -> screenshot -> theater -> fullscreen
+  assert.equal(controls.children.length, 5)
+  assert.equal(controls.children[0], settings.slot)
+  assert.equal(controls.children[1].getAttribute('data-twitch-player-tweaks-slot'), 'live-catchup')
+  assert.equal(controls.children[2].dataset.twitchPlayerTweaksSlot, 'screenshot')
+  assert.equal(controls.children[3], theater.slot)
+  assert.equal(controls.children[4], fullscreen.slot)
+
+  const liveBtn = controls.children[1].children[0].children[0]
+  assert.equal(liveBtn.getAttribute('data-twitch-player-tweaks'), 'live-catchup')
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+  assert.ok(liveBtn.children[0].tagName === 'svg')
+
+  // Hovering shows live stream delay and refreshes every 500ms including getStats fallback; blur/Escape clears interval
+  const tooltip = player.children.find(child => child.className === 'twitch-player-tweaks-tooltip')
+  tooltip.rect = { left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 }
+  liveBtn.rect = { left: 500, top: 320, right: 524, bottom: 344, width: 24, height: 24 }
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  assert.equal(tooltip.textContent, '最低延遲（2.3s）')
+  assert.equal(tooltip.dataset.visible, 'true')
+
+  latency = NaN
+  statsLatency = 72
+  env.flush(500)
+  assert.equal(tooltip.textContent, '最低延遲（1m 12s）')
+
+  liveBtn.dispatchEvent({ type: 'blur' })
+  assert.equal(tooltip.dataset.visible, 'false')
+  assert.equal([...env.timers.values()].some(t => t.delay === 500), false)
+
+  // Low buffer at click shows '已是最低延遲' without accelerating
+  const volumeBar = player.children.find(child => child.className === 'twitch-player-tweaks-volume-bar')
+  bufferEnd = 0.4
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(volumeBar.textContent, '已是最低延遲')
+  assert.equal(volumeBar.dataset.visible, 'true')
+
+  // Healthy buffer starts 1.5x catch-up, updates open tooltip, restores persistent banner after wheel volume, and finishes at <= 0.5s
+  bufferEnd = 3.2
+  latency = 4.2
+  statsLatency = null
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1.5)
+  assert.equal(rateCalls.at(-1), 1.5)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(volumeBar.textContent, '追直播中')
+  assert.equal(tooltip.textContent, '停止追直播（4.2s）')
+
+  // Rate drift back to 1x is re-accelerated on next 250ms tick
+  video.playbackRate = 1
+  env.flush(250)
+  assert.equal(video.playbackRate, 1.5)
+
+  // Wheel volume temporarily displays number then restores persistent '追直播中'
+  env.api.changeVolume({ deltaY: -1, ctrlKey: false, preventDefault() {}, stopPropagation() {} }, player)
+  assert.equal(volumeBar.textContent, '55')
+  env.flush(3000)
+  assert.equal(volumeBar.textContent, '追直播中')
+  assert.equal(volumeBar.dataset.visible, 'true')
+
+  // Reaching buffer <= 0.5s stops catch-up, restores 1x, and shows '最低延遲'
+  bufferEnd = 0.5
+  env.flush(250)
+  assert.equal(video.playbackRate, 1)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(volumeBar.textContent, '最低延遲')
+  assert.equal(tooltip.textContent, '最低延遲（4.2s）')
+  env.flush(3000)
+  assert.equal(volumeBar.dataset.visible, 'false')
+
+  // Manual toggle stop & pause stop
+  bufferEnd = 3.0
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1.5)
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1)
+  assert.equal(volumeBar.textContent, '停止追直播')
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1.5)
+  video.paused = true
+  video.dispatchEvent({ type: 'pause' })
+  assert.equal(video.playbackRate, 1)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+
+  // VOD navigation and Clip URLs stop catch-up & hide slot
+  video.paused = false
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1.5)
+  env.window.location.href = 'https://www.twitch.tv/videos/987654'
+  env.window.location.pathname = '/videos/987654'
+  env.api.refresh()
+  assert.equal(video.playbackRate, 1)
+  assert.equal(controls.children[1].hidden, true)
+  assert.equal(tooltip.dataset.visible, 'false')
+
+  // Back to live stream restores visible button, then ended hides again
+  env.window.location.href = 'https://www.twitch.tv/example'
+  env.window.location.pathname = '/example'
+  env.api.refresh()
+  assert.equal(controls.children[1].hidden, false)
+  video.ended = true
+  env.api.refresh()
+  assert.equal(controls.children[1].hidden, true)
 })
