@@ -431,7 +431,7 @@ function boot(file, mode = 'worker', pathname = '/', { trustedTypes = false, set
   const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
   assert.match(source, /\}\)\(\)\s*$/)
   vm.createContext(context)
-  setupWindow?.(context.window, context.document)
+  setupWindow?.(context.window, context.document, context)
   vm.runInContext(source.replace(/\}\)\(\)\s*$/, exposure + '})()'), context, { filename: file })
 
   return {
@@ -2687,7 +2687,6 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
   let bufferEnd = 3.2
   let latency = 2.34
   let statsLatency = null
-  const rateCalls = []
   const video = player.appendChild(new env.Element('video'))
   Object.assign(video, {
     playbackRate: 1,
@@ -2710,7 +2709,6 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
       mediaPlayerInstance: {
         getLiveLatency: () => latency,
         getStats: () => (statsLatency !== null ? { hlsLatencyBroadcaster: statsLatency } : null),
-        setPlaybackRate: (rate) => rateCalls.push(rate),
       },
     },
   }
@@ -2776,7 +2774,6 @@ test('Twitch live catch-up: inserts right of settings, shows live delay in toolt
   liveBtn.dispatchEvent({ type: 'mouseenter' })
   liveBtn.dispatchEvent({ type: 'click' })
   assert.equal(video.playbackRate, 1.5)
-  assert.equal(rateCalls.at(-1), 1.5)
   assert.equal(liveBtn.getAttribute('aria-pressed'), 'true')
   assert.equal(volumeBar.textContent, '追直播中')
   assert.equal(tooltip.textContent, '停止追直播（4.2s）')
@@ -2959,4 +2956,85 @@ test('Twitch live catch-up: inserts right next to nested settings slot in theate
   const liveBtn = controls.children[2].children[0].children[0]
   assert.equal(liveBtn.getAttribute('data-twitch-player-tweaks'), 'live-catchup')
   assert.ok(liveBtn.children[0].tagName === 'svg')
+})
+
+test('Twitch live catch-up: hooks HTMLMediaElement playbackRate to block Twitch 1x resets and unwraps playerInstance core.state.liveLatency', () => {
+  let VideoClass = null
+  const env = boot(scripts[1], 'worker', '/samoago', {
+    trustedTypes: true,
+    setupWindow(_win, _doc, ctx) {
+      class MediaBase extends ctx.HTMLElement {}
+      Object.defineProperty(MediaBase.prototype, 'playbackRate', {
+        configurable: true,
+        enumerable: true,
+        get() { return this._rate ?? 1 },
+        set(v) { this._rate = Number(v) },
+      })
+      VideoClass = class extends MediaBase {}
+      ctx.HTMLMediaElement = MediaBase
+      ctx.HTMLVideoElement = VideoClass
+    },
+  })
+
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+
+  let bufferEnd = 3.5
+  const video = player.appendChild(new VideoClass('video'))
+  Object.assign(video, {
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 3,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => bufferEnd },
+  })
+  video.closest = selector => (player.matches(selector) ? player : null)
+
+  player.__reactFiber$wrapped = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        playerInstance: {
+          core: { state: { liveLatency: 3.44, liveLowLatency: true } },
+        },
+      },
+    },
+  }
+
+  const controls = player.appendChild(new env.Element())
+  controls.className = 'player-controls__right-control-group'
+  const settingsSlot = controls.appendChild(new env.Element())
+  settingsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-settings-button')
+  const fsSlot = controls.appendChild(new env.Element())
+  fsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-fullscreen-button')
+
+  env.selectors.set('[data-a-target="video-player"]', [player])
+  env.api.refresh()
+
+  const liveBtn = controls.children[1].children[0].children[0]
+  assert.equal(env.api.getLiveTooltipText(player), '最低延遲（3.4s）')
+
+  // Activate catch-up: video.playbackRate becomes 1.5 and external 1.0 resets by Twitch are blocked
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(video.playbackRate, 1.5)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'true')
+
+  video.playbackRate = 1
+  assert.equal(video.playbackRate, 1.5, 'must block Twitch IVS reset back to 1.0 during active catch-up')
+  video.playbackRate = 0.95
+  assert.equal(video.playbackRate, 1.5, 'must block Twitch IVS micro-adjustments during active catch-up')
+
+  // Unrelated videos are NOT blocked
+  const otherVideo = new VideoClass('video')
+  otherVideo.playbackRate = 1.25
+  assert.equal(otherVideo.playbackRate, 1.25)
+
+  // Waiting event when buffer drops to <= 0.5s stops catch-up, restores 1.0, and unlocks playbackRate writes
+  bufferEnd = 0.3
+  video.dispatchEvent({ type: 'waiting' })
+  assert.equal(video.playbackRate, 1)
+  assert.equal(liveBtn.getAttribute('aria-pressed'), 'false')
+  video.playbackRate = 1.25
+  assert.equal(video.playbackRate, 1.25, 'external playbackRate writes work normally after catch-up stops')
 })

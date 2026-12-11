@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.2
+// @version     0.6.3
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -97,6 +97,11 @@
   const playerInstanceCache = new WeakMap()
   const activeVodClockPlayers = new Set()
   const activeLiveCatchupPlayers = new Set()
+  const lockedCatchupVideos = new WeakSet()
+  let playbackRateHookInstalled = false
+  let allowPlaybackRateChange = false
+  let nativePlaybackRateSetter = null
+  let nativePlaybackRateGetter = null
   const vodStartCache = new Map()
   const vodStartRequests = new Map()
   const volumeSources = new WeakMap()
@@ -303,6 +308,7 @@
         tooltipRefreshTimer: 0,
         tooltipButton: null,
         liveCatchupTimer: 0,
+        liveCatchupVideo: null,
         liveCatchupPreviousRate: null,
         liveSlot: null,
         liveButton: null,
@@ -369,9 +375,18 @@
         }
         if (video.ended) ensureLiveCatchupButton(owner)
       }
+      const stopOnWaiting = () => {
+        const owner = video.closest(PLAYER_SELECTOR)
+        if (!owner || !playerStates.get(owner)?.liveCatchupTimer) return
+        const bufferHealth = getLiveBufferHealth(owner)
+        if (!Number.isFinite(bufferHealth) || bufferHealth <= LIVE_CATCHUP_TARGET_BUFFER) {
+          stopLiveCatchup(owner, '最低延遲', true)
+        }
+      }
       for (const name of ['volumechange', 'loadedmetadata', 'playing']) video.addEventListener(name, sync)
       for (const name of ['loadedmetadata', 'playing', 'canplay', 'durationchange']) video.addEventListener(name, syncLiveButton)
       for (const name of ['pause', 'ended']) video.addEventListener(name, stopOnPauseOrEnd)
+      video.addEventListener('waiting', stopOnWaiting)
     }
     if (volumeGainEnabled) ensureVolumeGain(video)
     return state
@@ -1004,16 +1019,29 @@
     return null
   }
 
-  const isTwitchPlayerInstance = (cand) => Boolean(
-    cand && typeof cand === 'object' && !cand.nodeType && cand.window !== cand && (
-      typeof cand.getLiveLatency === 'function' ||
-      typeof cand.core?.getLiveLatency === 'function' ||
-      typeof cand.getPlaybackStats === 'function' ||
-      typeof cand.core?.getPlaybackStats === 'function' ||
-      typeof cand.getStats === 'function' ||
-      typeof cand.core?.getStats === 'function'
+  const unwrapTwitchPlayerCandidate = (cand) => {
+    if (!cand || typeof cand !== 'object' || cand.nodeType || cand.window === cand) return cand
+    const inner = cand.playerInstance
+    if (inner && typeof inner === 'object' && !inner.nodeType && inner.window !== inner) {
+      return inner
+    }
+    return cand
+  }
+
+  const isTwitchPlayerInstance = (raw) => {
+    const cand = unwrapTwitchPlayerCandidate(raw)
+    return Boolean(
+      cand && typeof cand === 'object' && !cand.nodeType && cand.window !== cand && (
+        typeof cand.getLiveLatency === 'function' ||
+        typeof cand.core?.getLiveLatency === 'function' ||
+        typeof cand.getPlaybackStats === 'function' ||
+        typeof cand.core?.getPlaybackStats === 'function' ||
+        typeof cand.getStats === 'function' ||
+        typeof cand.core?.getStats === 'function' ||
+        typeof cand.core?.state?.liveLatency === 'number'
+      )
     )
-  )
+  }
 
   const extractPlayerCandidateFromFiber = (fiber) => {
     if (!fiber || typeof fiber !== 'object') return null
@@ -1028,12 +1056,12 @@
       fiber.stateNode?.props?.mediaPlayerInstance,
       fiber.stateNode?.props?.player,
     ]) {
-      if (isTwitchPlayerInstance(cand)) return cand
+      if (isTwitchPlayerInstance(cand)) return unwrapTwitchPlayerCandidate(cand)
     }
     for (let hook = fiber.memoizedState, h = 0; hook && h < 12; hook = hook.next, h++) {
       const val = hook.memoizedState
       for (const cand of [val, val?.current, val?.player, val?.mediaPlayerInstance]) {
-        if (isTwitchPlayerInstance(cand)) return cand
+        if (isTwitchPlayerInstance(cand)) return unwrapTwitchPlayerCandidate(cand)
       }
     }
     return null
@@ -1042,10 +1070,11 @@
   const findTwitchPlayerInstance = (playerEl) => {
     if (!playerEl) return null
     const cached = playerInstanceCache.get(playerEl)
-    if (cached && isTwitchPlayerInstance(cached)) return cached
+    if (cached && isTwitchPlayerInstance(cached)) return unwrapTwitchPlayerCandidate(cached)
     const seeds = [...new Set([
       playerEl,
       $('video', playerEl),
+      playerEl.closest?.('[data-a-player-state]'),
       playerEl.closest?.('.video-player'),
       playerEl.closest?.('.persistent-player'),
     ].filter(Boolean))]
@@ -1062,7 +1091,7 @@
       }
       const queue = [startFiber]
       const visited = new Set([startFiber])
-      for (let i = 0; i < queue.length && queue.length < 120; i++) {
+      for (let i = 0; i < queue.length && queue.length < 200; i++) {
         const cur = queue[i]
         const hit = extractPlayerCandidateFromFiber(cur)
         if (hit) {
@@ -1080,17 +1109,31 @@
     return null
   }
 
-  const readStreamLatencySeconds = (playerEl) => {
+  const getLiveVideo = (playerEl) => {
     if (!playerEl) return null
     const video = $('video', playerEl)
+    if (video) return video
+    try {
+      const fromPlayer = findTwitchPlayerInstance(playerEl)?.core?.renderSurface?.video?.element?.()
+      if (fromPlayer) return fromPlayer
+    } catch (_) {}
+    return null
+  }
+
+  const readStreamLatencySeconds = (playerEl) => {
+    if (!playerEl) return null
+    const video = getLiveVideo(playerEl)
     if (video?.ended) return null
     const player = findTwitchPlayerInstance(playerEl)
     if (!player) return null
-    let raw = null
-    try {
-      if (typeof player.getLiveLatency === 'function') raw = player.getLiveLatency()
-      else if (typeof player.core?.getLiveLatency === 'function') raw = player.core.getLiveLatency()
-    } catch (_) {}
+    let raw = player.core?.state?.liveLatency
+    if (!(Number.isFinite(raw) && raw > 0)) {
+      raw = null
+      try {
+        if (typeof player.getLiveLatency === 'function') raw = player.getLiveLatency()
+        else if (typeof player.core?.getLiveLatency === 'function') raw = player.core.getLiveLatency()
+      } catch (_) {}
+    }
     if (!Number.isFinite(raw)) {
       try {
         const stats = typeof player.getPlaybackStats === 'function'
@@ -1139,9 +1182,59 @@
     return false
   }
 
+  const ensurePlaybackRateHook = () => {
+    if (playbackRateHookInstalled) return
+    const videoProto = typeof HTMLVideoElement !== 'undefined' ? HTMLVideoElement.prototype : null
+    const mediaProto = typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.prototype : null
+    const targetProto = (videoProto && Object.getOwnPropertyDescriptor(videoProto, 'playbackRate')?.set)
+      ? videoProto
+      : (mediaProto && Object.getOwnPropertyDescriptor(mediaProto, 'playbackRate')?.set ? mediaProto : null)
+    if (!targetProto) return
+    const desc = Object.getOwnPropertyDescriptor(targetProto, 'playbackRate')
+    if (!desc?.set || !desc?.get) return
+    nativePlaybackRateSetter = desc.set
+    nativePlaybackRateGetter = desc.get
+    try {
+      Object.defineProperty(targetProto, 'playbackRate', {
+        configurable: true,
+        enumerable: desc.enumerable ?? true,
+        get: nativePlaybackRateGetter,
+        set(rate) {
+          if (allowPlaybackRateChange || !lockedCatchupVideos.has(this)) {
+            return nativePlaybackRateSetter.call(this, rate)
+          }
+          return rate
+        },
+      })
+      playbackRateHookInstalled = true
+    } catch (_) {}
+  }
+
+  const applyVideoPlaybackRate = (video, rate) => {
+    if (!video || !Number.isFinite(rate)) return
+    if (playbackRateHookInstalled && nativePlaybackRateSetter) {
+      const ownDesc = Object.getOwnPropertyDescriptor(video, 'playbackRate')
+      if (ownDesc?.configurable) {
+        try {
+          delete video.playbackRate
+        } catch (_) {}
+      }
+      allowPlaybackRateChange = true
+      try {
+        nativePlaybackRateSetter.call(video, rate)
+      } catch (_) {
+        video.playbackRate = rate
+      } finally {
+        allowPlaybackRateChange = false
+      }
+      return
+    }
+    video.playbackRate = rate
+  }
+
   const isLivePlayer = (player, vodId = getVodIdFromUrl(location.href)) => {
     if (!player || vodId || isClipUrl()) return false
-    const video = $('video', player)
+    const video = getLiveVideo(player)
     if (!video || video.ended) return false
     if (readStreamLatencySeconds(player) !== null) return true
     const instance = findTwitchPlayerInstance(player)
@@ -1171,7 +1264,7 @@
   }
 
   const getLiveBufferHealth = (player) => {
-    const video = $('video', player)
+    const video = getLiveVideo(player)
     const buffered = video?.buffered
     if (!buffered?.length || !Number.isFinite(video.currentTime)) return null
     const currentTime = video.currentTime
@@ -1190,27 +1283,23 @@
   }
 
   const getPlaybackRate = (player) => {
+    const videoRate = Number(getLiveVideo(player)?.playbackRate)
+    if (Number.isFinite(videoRate) && videoRate > 0) return videoRate
     const instance = findTwitchPlayerInstance(player)
     const instanceRate = Number(instance?.getPlaybackRate?.() ?? instance?.core?.getPlaybackRate?.())
-    if (Number.isFinite(instanceRate) && instanceRate > 0) return instanceRate
-    const videoRate = Number($('video', player)?.playbackRate)
-    return Number.isFinite(videoRate) && videoRate > 0 ? videoRate : 1
+    return Number.isFinite(instanceRate) && instanceRate > 0 ? instanceRate : 1
   }
 
   const setPlaybackRate = (player, rate) => {
     if (!Number.isFinite(rate)) return
-    const instance = findTwitchPlayerInstance(player)
-    try {
-      if (typeof instance?.setPlaybackRate === 'function') instance.setPlaybackRate(rate)
-      else if (typeof instance?.core?.setPlaybackRate === 'function') instance.core.setPlaybackRate(rate)
-    } catch (_) {}
-    const video = $('video', player)
-    if (video) video.playbackRate = rate
+    const video = getLiveVideo(player)
+    if (video) applyVideoPlaybackRate(video, rate)
   }
 
-  const restorePlaybackRate = (player, rate) => {
+  const restorePlaybackRate = (player, rate, videoOverride = null) => {
     const safeRate = Number.isFinite(rate) && rate !== LIVE_CATCHUP_RATE ? rate : 1
-    setPlaybackRate(player, safeRate)
+    const video = videoOverride || getLiveVideo(player)
+    if (video) applyVideoPlaybackRate(video, safeRate)
   }
 
   const getLiveTooltipText = (player) => {
@@ -1242,9 +1331,14 @@
       state.liveCatchupTimer = 0
     }
     activeLiveCatchupPlayers.delete(player)
+    const trackedVideo = state.liveCatchupVideo
+    const currentVideo = getLiveVideo(player)
+    if (trackedVideo) lockedCatchupVideos.delete(trackedVideo)
+    if (currentVideo) lockedCatchupVideos.delete(currentVideo)
     if (restoreRate && Number.isFinite(state.liveCatchupPreviousRate)) {
-      restorePlaybackRate(player, state.liveCatchupPreviousRate)
+      restorePlaybackRate(player, state.liveCatchupPreviousRate, trackedVideo || currentVideo)
     }
+    state.liveCatchupVideo = null
     state.liveCatchupPreviousRate = null
     state.liveButton?.setAttribute('aria-pressed', 'false')
     hidePersistentStatusBar(player)
@@ -1253,10 +1347,19 @@
   }
 
   const runLiveCatchupStep = (player) => {
-    const video = $('video', player)
+    const state = playerStates.get(player)
+    const video = getLiveVideo(player)
     if (!player?.isConnected || !isLivePlayer(player) || !video || video.paused || video.ended) {
       stopLiveCatchup(player, '', true)
       return
+    }
+    if (state && state.liveCatchupVideo !== video) {
+      if (state.liveCatchupVideo) {
+        lockedCatchupVideos.delete(state.liveCatchupVideo)
+        applyVideoPlaybackRate(state.liveCatchupVideo, 1)
+      }
+      state.liveCatchupVideo = video
+      lockedCatchupVideos.add(video)
     }
     const bufferHealth = getLiveBufferHealth(player)
     if (!Number.isFinite(bufferHealth)) return
@@ -1276,7 +1379,7 @@
       stopLiveCatchup(player, '停止追直播', true)
       return
     }
-    const video = $('video', player)
+    const video = getLiveVideo(player)
     if (!video || video.paused || video.ended) return
     const bufferHealth = getLiveBufferHealth(player)
     if (!Number.isFinite(bufferHealth)) return
@@ -1284,8 +1387,11 @@
       showStatusBar(player, '已是最低延遲')
       return
     }
+    ensurePlaybackRateHook()
     const prevRate = getPlaybackRate(player)
     state.liveCatchupPreviousRate = prevRate === LIVE_CATCHUP_RATE ? 1 : prevRate
+    state.liveCatchupVideo = video
+    lockedCatchupVideos.add(video)
     state.liveCatchupTimer = setInterval(() => runLiveCatchupStep(player), LIVE_CATCHUP_INTERVAL)
     activeLiveCatchupPlayers.add(player)
     state.liveButton?.setAttribute('aria-pressed', 'true')
