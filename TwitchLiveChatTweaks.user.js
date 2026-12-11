@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.3
+// @version     0.17.4
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -27,6 +27,7 @@
   const MAX_CHANNELS = 5
   const MAX_DISPLAY_NAMES = 500
   const MAX_DELETED_CACHE = 500
+  const CLEARCHAT_HISTORY_WINDOW_MS = 10 * 60 * 1000
   const RENDER_BATCH_SIZE = 200
   const LOAD_MORE_THRESHOLD = 160
   const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
@@ -71,6 +72,8 @@
   const vodStartRequests = new Map()
   const communityWatchStates = new Map()
   const deletedMessages = new Map()
+  const watchSpeechNotedLines = new WeakMap()
+  const watchSpeechNotedIds = new Set()
   const ircMembershipSockets = new WeakSet()
   const ircFilteredEvents = new WeakMap()
   const activeIrcSockets = new Set()
@@ -2057,6 +2060,29 @@
 
   let noteWatchChatSpeech = () => {}
 
+  const noteWatchSpeechOnce = (line, message, history, isLiveMutation, deletedInfo = null) => {
+    if (!line || !message?.user) return false
+    const noteKey = message.id
+      ? `id:${message.id}`
+      : `${message.user}\0${String(message.body?.textContent || '')}`
+    const alreadyNoted =
+      watchSpeechNotedLines.get(line) === noteKey ||
+      Boolean(message.id && watchSpeechNotedIds.has(message.id))
+    watchSpeechNotedLines.set(line, noteKey)
+    if (message.id) {
+      watchSpeechNotedIds.delete(message.id)
+      if (watchSpeechNotedIds.size >= MAX_DELETED_CACHE) {
+        watchSpeechNotedIds.delete(watchSpeechNotedIds.values().next().value)
+      }
+      watchSpeechNotedIds.add(message.id)
+    }
+    if (!isLiveMutation || alreadyNoted || deletedInfo || isDeletedPlaceholder(line, message.body)) {
+      return false
+    }
+    noteWatchChatSpeech(message, history)
+    return true
+  }
+
   const captureLine = (line, history, deferResync = false, isLiveMutation = false) => {
     const isVod = history.channel.startsWith('vod:')
     const owner = isVod ? getVodOwner() : history.channel
@@ -2073,8 +2099,8 @@
       if (deferResync) history.mentionResyncNeeded = true
       else syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
     }
-    if (!isVod && isLiveMutation) noteWatchChatSpeech(message, history)
     const deletedInfo = message.id ? deletedMessages.get(message.id) : null
+    if (!isVod) noteWatchSpeechOnce(line, message, history, isLiveMutation, deletedInfo)
     if (deletedInfo) applyNativeDeletedMark(line, deletedInfo)
     const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)
     // Only retain messages matching the active filter so unchecked roles and
@@ -2172,13 +2198,21 @@
   }
 
   const collectMessageLines = (node, lines, stopAt = null) => {
-    if (node.nodeType !== 1 || node.closest?.('.ttc-panel, .ttc-watch-banner')) return
+    if (node.nodeType !== 1 || node.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-deleted-tag')) return
     const line = rootMessageLine(node, stopAt)
     if (line) lines.add(line)
     else for (const child of $$(MESSAGE_SELECTOR, node)) {
       const root = rootMessageLine(child, stopAt)
       if (root) lines.add(root)
     }
+  }
+
+  const isOwnDeletedTagMutation = mutation => {
+    const changed = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]
+    if (!changed.length) return false
+    return changed.every(node =>
+      node.nodeType === 1 && (node.matches?.('.ttc-deleted-tag') || Boolean(node.closest?.('.ttc-deleted-tag')))
+    )
   }
 
   const captureTree = (node, history) => {
@@ -2198,6 +2232,7 @@
     const lines = new Set()
     const stopAt = mounted?.history === history ? mounted.scroller : null
     for (const mutation of mutations) {
+      if (isOwnDeletedTagMutation(mutation)) continue
       for (const node of mutation.addedNodes || []) collectMessageLines(node, lines, stopAt)
       const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
       if (target?.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-deleted-tag')) continue
@@ -3633,7 +3668,7 @@
   const pendingDeletedMarks = new Map()
   const MAX_PENDING_DELETED_MARKS = 100
 
-  const syncDeletedLinesInScroller = (scroller, matchFn, info) => {
+  const syncDeletedLinesInScroller = (scroller, matchFn, info, matchedIds = null) => {
     if (!scroller) return false
     const lines = new Set()
     collectMessageLines(scroller, lines, scroller.parentElement || null)
@@ -3642,7 +3677,10 @@
       if (!matchFn(line)) continue
       applyNativeDeletedMark(line, info)
       const id = getLineMessageId(line)
-      if (id && !deletedMessages.has(id)) recordDeletedMessage(id, info)
+      if (id) {
+        if (matchedIds) matchedIds.add(id)
+        if (!deletedMessages.has(id)) recordDeletedMessage(id, info)
+      }
       matched = true
     }
     return matched
@@ -3697,12 +3735,13 @@
     }
     if (type === 'clearmsg' && msgId) recordDeletedMessage(msgId, info)
     const activeState = mounted?.history?.channel === channel ? mounted : null
+    const matchedClearchatIds = type === 'clearchat' ? new Set() : null
     if (activeState?.scroller) {
       if (type === 'clearmsg' && msgId) {
         const hit = syncDeletedLinesInScroller(activeState.scroller, line => getLineMessageId(line) === msgId, info)
         if (!hit) queuePendingDeletedMark(channel, msgId, info)
       } else if (type === 'clearchat' && login) {
-        syncDeletedLinesInScroller(activeState.scroller, line => getLineAuthorParts(line).user === login, info)
+        syncDeletedLinesInScroller(activeState.scroller, line => getLineAuthorParts(line).user === login, info, matchedClearchatIds)
       }
     }
     const history = histories.get(channel)
@@ -3712,10 +3751,13 @@
       const record = history.ids?.get(msgId)
       if (record) updated = markRecordDeleted(record, info.reason, info.duration, history) || updated
     } else if (type === 'clearchat' && login) {
+      const recentCutoff = info.at - CLEARCHAT_HISTORY_WINDOW_MS
       for (const record of history.messages) {
-        if (record.user === login && record.retained && !record.deletedReason) {
-          updated = markRecordDeleted(record, info.reason, info.duration, history) || updated
-        }
+        if (record.user !== login || !record.retained || record.deletedReason) continue
+        const inLiveScroller = Boolean(record.id && matchedClearchatIds?.has(record.id))
+        const isRecent = Number.isFinite(record.createdAt) && record.createdAt >= recentCutoff
+        if (!inLiveScroller && !isRecent) continue
+        updated = markRecordDeleted(record, info.reason, info.duration, history) || updated
       }
     }
     if (updated && activeState) scheduleMessageRender(activeState)
@@ -3935,6 +3977,39 @@
     return `${prefix}${code} `
   }
 
+  const readEditableText = editor => {
+    if (!editor) return ''
+    const visit = node => {
+      if (!node) return ''
+      if (node.nodeType === 3 || node.tagName === '#text') return String(node.textContent || '')
+      if (node.nodeType === 1 && node.getAttribute?.('data-slate-placeholder') === 'true') return ''
+      const children = node.childNodes
+      if (children && children.length) return [...children].map(visit).join('')
+      return String(node.textContent || '')
+    }
+    const raw = editor.childNodes?.length ? visit(editor) : String(editor.textContent || '')
+    return raw.replace(/[\u200B\uFEFF]/g, '')
+  }
+
+  const readSlateText = slateEditor => {
+    const children = slateEditor?.children
+    if (!Array.isArray(children)) return null
+    let hasTextLeaf = false
+    const parts = []
+    const walk = nodes => {
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue
+        if (typeof node.text === 'string') {
+          hasTextLeaf = true
+          parts.push(node.text)
+        }
+        if (Array.isArray(node.children)) walk(node.children)
+      }
+    }
+    walk(children)
+    return hasTextLeaf ? parts.join('') : null
+  }
+
   const insertEmoteIntoChatInput = (code, picker = null, clickEvent = null) => {
     const cleanCode = String(code || '').trim()
     if (!cleanCode) return false
@@ -3968,14 +4043,21 @@
     if (target.type === 'editable') {
       const editor = target.node
       editor.focus?.()
-      const currentText = String(editor.textContent || '')
+      const currentText = readEditableText(editor)
       const text = computeEmoteInsertionText(currentText, cleanCode)
       const slateEditor = findSlateEditorInstance(editor)
       if (slateEditor) {
-        try {
-          slateEditor.insertText(text)
-          return true
-        } catch (_) {}
+        const hasNullSelection = 'selection' in slateEditor && slateEditor.selection === null
+        if (!hasNullSelection) {
+          try {
+            const beforeSlate = readSlateText(slateEditor)
+            slateEditor.insertText(text)
+            const afterSlate = readSlateText(slateEditor)
+            if (beforeSlate === null || afterSlate !== beforeSlate || readEditableText(editor) !== currentText) {
+              return true
+            }
+          } catch (_) {}
+        }
       }
       if (typeof InputEvent === 'function' && typeof editor.dispatchEvent === 'function') {
         try {
@@ -3985,12 +4067,12 @@
             inputType: 'insertText',
             data: text,
           }))
-          if (String(editor.textContent || '') !== currentText) return true
+          if (readEditableText(editor) !== currentText) return true
         } catch (_) {}
       }
       if (typeof document.execCommand === 'function') {
         try {
-          if (document.execCommand('insertText', false, text) || String(editor.textContent || '') !== currentText) {
+          if (document.execCommand('insertText', false, text) || readEditableText(editor) !== currentText) {
             return true
           }
         } catch (_) {}
@@ -4029,6 +4111,12 @@
   }
 
   const syncNativePickerFavoriteMarks = (picker, favCodes) => {
+    if (!favCodes.size) {
+      for (const marked of $$('[data-ttc-fav="true"]', picker)) {
+        marked.removeAttribute('data-ttc-fav')
+      }
+      return
+    }
     for (const candidate of $$('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]', picker)) {
       if (candidate.closest?.('.ttc-fav-emotes')) continue
       const extracted = extractEmoteFromElement(candidate)
@@ -4364,13 +4452,14 @@
           pinPos: pinIndex.has(entry.login) ? pinIndex.get(entry.login) : -1,
         }
       })
-      const hasPinnedOffline = rows.some(row => row.pinPos !== -1 && !row.live)
+      const hasPinned = rows.some(row => row.pinPos !== -1)
       for (const row of rows) {
         const isPinned = row.pinPos !== -1
-        if (isPinned && row.live) row.item.style.order = String(-2000 + row.pinPos)
-        else if (!isPinned && row.live) row.item.style.order = ''
-        else if (isPinned && !row.live) row.item.style.order = String(1000 + row.pinPos)
-        else row.item.style.order = hasPinnedOffline ? '2000' : ''
+        if (!hasPinned) row.item.style.order = ''
+        else if (isPinned && row.live) row.item.style.order = String(-4000 + row.pinPos)
+        else if (!isPinned && row.live) row.item.style.order = '-3000'
+        else if (isPinned && !row.live) row.item.style.order = String(-2000 + row.pinPos)
+        else row.item.style.order = '-1000'
         row.item.classList?.toggle('ttc-pinned-item', isPinned)
         row.card.classList?.add('ttc-side-nav-card')
         const avatar = $('.side-nav-card__avatar, .tw-avatar, img', row.card)

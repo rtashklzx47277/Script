@@ -3128,3 +3128,150 @@ test('Twitch live catch-up: hover-focus click preserves 500ms polling, refresh s
   }
   assert.equal(env.api.readStreamLatencySeconds(player), 5.6)
 })
+
+test('Twitch pass-2 fixes: stale non-live cache & swapped surface video invalidate, SPA pushState refreshes, and stopLiveCatchup/hide cleanup', () => {
+  let pushStateFn = null
+  const env = boot(scripts[1], 'worker', '/videos/123456', {
+    trustedTypes: true,
+    setupWindow: (win, _doc, ctx) => {
+      win.history = ctx.history = {
+        pushState(_state, _title, url) {
+          ctx.location.pathname = url
+          ctx.location.href = `https://www.twitch.tv${url}`
+        },
+        replaceState(_state, _title, url) {
+          ctx.location.pathname = url
+          ctx.location.href = `https://www.twitch.tv${url}`
+        },
+      }
+      pushStateFn = () => win.history
+    },
+  })
+
+  const player = new env.Element()
+  player.isConnected = true
+  player.setAttribute('data-a-target', 'video-player')
+  player.rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }
+
+  let bufferEnd = 4.0
+  const video1 = player.appendChild(new env.Element('video'))
+  Object.assign(video1, {
+    playbackRate: 1,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 2,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => bufferEnd },
+  })
+  video1.closest = selector => (player.matches(selector) ? player : null)
+
+  const controls = player.appendChild(new env.Element())
+  controls.className = 'player-controls__right-control-group'
+  const settingsSlot = controls.appendChild(new env.Element())
+  settingsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-settings-button')
+  const fsSlot = controls.appendChild(new env.Element())
+  fsSlot.appendChild(new env.Element()).appendChild(new env.Element('button')).setAttribute('data-a-target', 'player-fullscreen-button')
+  env.selectors.set('[data-a-target="video-player"]', [player])
+
+  // Start on VOD with cached non-live instance bound to video1
+  player.__reactFiber$swap = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        isLive: () => false,
+        core: { renderSurface: { video: { element: () => video1 } } },
+        getLiveLatency: () => 2.5,
+      },
+    },
+  }
+  assert.equal(env.api.findTwitchPlayerInstance(player).isLive(), false)
+  assert.equal(env.api.isLivePlayer(player), false)
+
+  // SPA pushState navigates from VOD -> live channel & updates Fiber to live instance
+  player.__reactFiber$swap = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        isLive: () => true,
+        getLiveLatency: () => 2.4,
+      },
+    },
+  }
+  pushStateFn().pushState(null, '', '/samoago')
+  // Wait for throttled scheduleRefresh()
+  for (const [id, timer] of [...env.timers]) {
+    if (timer.type === 'timeout') {
+      env.timers.delete(id)
+      timer.fn()
+    }
+  }
+  assert.equal(env.api.isLivePlayer(player), true, 'SPA pushState refreshes & invalidates stale non-live cache')
+  const liveSlot = controls.children[1]
+  assert.equal(liveSlot.getAttribute('data-twitch-player-tweaks-slot'), 'live-catchup')
+  assert.equal(liveSlot.hidden, false)
+
+  // Reused player whose cached isLive() still says false must re-scan Fiber instead of returning false forever
+  const staleNonLiveFiber = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        isLive: () => false,
+        getLiveLatency: () => 2.0,
+      },
+    },
+  }
+  player.__reactFiber$swap = staleNonLiveFiber
+  assert.equal(env.api.isLivePlayer(player, 'force-rescan'), false)
+  env.api.refresh() // prime cache on video1 with staleNonLiveFiber via findTwitchPlayerInstance
+  env.api.findTwitchPlayerInstance(player)
+  player.__reactFiber$swap = {
+    memoizedProps: {
+      mediaPlayerInstance: {
+        isLive: () => true,
+        getLiveLatency: () => 1.9,
+      },
+    },
+  }
+  assert.equal(env.api.isLivePlayer(player), true, 'isLivePlayer invalidates cached isLive() === false and detects new live instance')
+
+  // Swapped <video> invalidates surface cache and stopLiveCatchup restores both old & new video rates
+  const liveBtn = liveSlot.children[0].children[0]
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  assert.equal(env.api.ensurePlayerState(player).liveButtonHovered, true)
+  env.api.toggleLiveCatchup(player)
+  assert.equal(video1.playbackRate, 1.5)
+
+  const video2 = player.appendChild(new env.Element('video'))
+  Object.assign(video2, {
+    playbackRate: 1.5,
+    currentTime: 0,
+    paused: false,
+    ended: false,
+    readyState: 2,
+    isConnected: true,
+    buffered: { length: 1, start: () => 0, end: () => bufferEnd },
+  })
+  video1.remove()
+  video1.isConnected = false
+  player.appendChild(video1)
+  // Put video2 first and attach live catchup switch, keeping video1 accessible
+  video2.remove()
+  video1.remove()
+  player.appendChild(video1)
+  player.appendChild(video2)
+  // Step once on video1 (at index 0), then remove video1 so video2 becomes getLiveVideo(player) during stop
+  video2.remove()
+  env.api.runLiveCatchupStep(player)
+  video1.remove()
+  player.appendChild(video2)
+  video1.playbackRate = 1.5
+  env.api.stopLiveCatchup(player, '', true)
+  assert.equal(video1.playbackRate, 1, 'tracked previous video playbackRate restored')
+  assert.equal(video2.playbackRate, 1, 'current video playbackRate restored')
+
+  // Leaving live stream resets liveButtonHovered so later focus does not start hover polling
+  liveBtn.dispatchEvent({ type: 'mouseenter' })
+  assert.equal(env.api.ensurePlayerState(player).liveButtonHovered, true)
+  env.api.ensureLiveCatchupButton(player, '999999')
+  assert.equal(env.api.ensurePlayerState(player).liveButtonHovered, false)
+  liveBtn.dispatchEvent({ type: 'focus' })
+  assert.equal([...env.timers.values()].some(t => t.delay === 500), false)
+})

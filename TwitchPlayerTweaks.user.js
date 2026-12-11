@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Player Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.6.5
+// @version     0.6.6
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchPlayerTweaks.user.js
 // @description 提供 Twitch 原解析度 PNG 截圖、滾輪音量與音量增益、VOD 直播當下時間、直播微加速追平（設定按鈕右側，hover 顯示延遲），隱藏剪輯按鈕及互動擴充。
@@ -1077,10 +1077,25 @@
     return null
   }
 
+  const isCachedPlayerInstanceValid = (playerEl, cached) => {
+    if (!cached || !isTwitchPlayerInstance(cached)) return false
+    const domVideo = $('video', playerEl)
+    if (domVideo) {
+      try {
+        const surfaceVideo = cached.core?.renderSurface?.video?.element?.()
+        if (surfaceVideo && surfaceVideo !== domVideo) return false
+      } catch (_) {}
+    }
+    return true
+  }
+
   const findTwitchPlayerInstance = (playerEl) => {
     if (!playerEl) return null
     const cached = playerInstanceCache.get(playerEl)
-    if (cached && isTwitchPlayerInstance(cached)) return unwrapTwitchPlayerCandidate(cached)
+    if (cached) {
+      if (isCachedPlayerInstanceValid(playerEl, cached)) return unwrapTwitchPlayerCandidate(cached)
+      playerInstanceCache.delete(playerEl)
+    }
     const seeds = [...new Set([
       playerEl,
       $('video', playerEl),
@@ -1252,6 +1267,18 @@
     video.playbackRate = rate
   }
 
+  const readInstanceIsLive = (instance) => {
+    const isLiveFn = typeof instance?.isLive === 'function'
+      ? () => instance.isLive()
+      : (typeof instance?.core?.isLive === 'function' ? () => instance.core.isLive() : null)
+    if (!isLiveFn) return null
+    try {
+      return Boolean(isLiveFn())
+    } catch (_) {
+      return null
+    }
+  }
+
   const isLivePlayer = (player, vodId = getVodIdFromUrl(location.href)) => {
     if (!player || vodId || isClipUrl()) return false
     const video = getLiveVideo(player)
@@ -1259,13 +1286,17 @@
     if (video.duration === Infinity || $(LIVE_INDICATOR_SELECTOR, player)) return true
     if (playerInstanceCache.has(player)) {
       const cached = playerInstanceCache.get(player)
-      const cachedLiveFn = typeof cached?.isLive === 'function'
-        ? () => cached.isLive()
-        : (typeof cached?.core?.isLive === 'function' ? () => cached.core.isLive() : null)
-      if (cachedLiveFn) {
-        try {
-          return Boolean(cachedLiveFn())
-        } catch (_) {}
+      if (!isCachedPlayerInstanceValid(player, cached)) {
+        playerInstanceCache.delete(player)
+      } else {
+        const cachedLive = readInstanceIsLive(cached)
+        if (cachedLive === true) return true
+        if (cachedLive === false) {
+          playerInstanceCache.delete(player)
+          const fresh = findTwitchPlayerInstance(player)
+          const freshLive = readInstanceIsLive(fresh)
+          if (freshLive !== null) return freshLive
+        }
       }
     }
     if (
@@ -1283,14 +1314,8 @@
     }
     if (readStreamLatencySeconds(player) !== null) return true
     const instance = findTwitchPlayerInstance(player)
-    const isLiveFn = typeof instance?.isLive === 'function'
-      ? () => instance.isLive()
-      : (typeof instance?.core?.isLive === 'function' ? () => instance.core.isLive() : null)
-    if (isLiveFn) {
-      try {
-        return Boolean(isLiveFn())
-      } catch (_) {}
-    }
+    const instanceLive = readInstanceIsLive(instance)
+    if (instanceLive !== null) return instanceLive
     return false
   }
 
@@ -1367,7 +1392,10 @@
     if (trackedVideo) lockedCatchupVideos.delete(trackedVideo)
     if (currentVideo) lockedCatchupVideos.delete(currentVideo)
     if (restoreRate && Number.isFinite(state.liveCatchupPreviousRate)) {
-      restorePlaybackRate(player, state.liveCatchupPreviousRate, trackedVideo || currentVideo)
+      if (trackedVideo) restorePlaybackRate(player, state.liveCatchupPreviousRate, trackedVideo)
+      if (currentVideo && currentVideo !== trackedVideo) {
+        restorePlaybackRate(player, state.liveCatchupPreviousRate, currentVideo)
+      }
     }
     state.liveCatchupVideo = null
     state.liveCatchupPreviousRate = null
@@ -1485,6 +1513,7 @@
     const state = ensurePlayerState(player)
     const live = isLivePlayer(player, vodId)
     if (!live) {
+      state.liveButtonHovered = false
       if (state.liveCatchupTimer) stopLiveCatchup(player, '', true)
       if (state.liveSlot) {
         state.liveSlot.hidden = true
@@ -1852,11 +1881,17 @@
     updateVodClock(player, state)
   }
 
+  let lastRefreshPath = location.pathname
+
   const refresh = () => {
+    const currentPath = location.pathname
+    const pathChanged = currentPath !== lastRefreshPath
+    if (pathChanged) lastRefreshPath = currentPath
     const vodId = getVodIdFromUrl(location.href)
     const currentPlayers = new Set()
     const currentVideos = new Set()
     for (const player of $$(PLAYER_SELECTOR)) {
+      if (pathChanged) playerInstanceCache.delete(player)
       currentPlayers.add(player)
       ensurePlayerState(player)
       ensureScreenshotButtons(player)
@@ -1933,6 +1968,24 @@
   refresh()
 
   window.addEventListener?.('popstate', scheduleRefresh)
+  try {
+    const hist = window.history || (typeof history !== 'undefined' ? history : null)
+    if (hist && typeof hist.pushState === 'function' && !hist.pushState.__twitchPlayerTweaksNavHook) {
+      const wrapNav = orig => {
+        const wrapped = function (...args) {
+          const ret = orig.apply(this, args)
+          scheduleRefresh()
+          return ret
+        }
+        wrapped.__twitchPlayerTweaksNavHook = true
+        return wrapped
+      }
+      hist.pushState = wrapNav(hist.pushState)
+      if (typeof hist.replaceState === 'function' && !hist.replaceState.__twitchPlayerTweaksNavHook) {
+        hist.replaceState = wrapNav(hist.replaceState)
+      }
+    }
+  } catch (_) {}
 
   observer.observe(document.body, {
     childList: true,

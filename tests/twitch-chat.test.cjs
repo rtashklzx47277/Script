@@ -232,7 +232,7 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
     processIrcMessageData, parseIrcTags, formatDeletedLabel, deletedMessages,
     FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote, reorderFavoriteEmote,
-    extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteFavoriteClick,
+    extractEmoteFromElement, syncEmotePickers, syncNativePickerFavoriteMarks, insertEmoteIntoChatInput, handleEmoteFavoriteClick,
     PINNED_STREAMERS_KEY, loadPinnedStreamers, savePinnedStreamers, togglePinnedStreamer, syncPinnedStreamers,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
@@ -5932,4 +5932,169 @@ test('Twitch pin streamers: sidebar ★ toggle, live/offline CSS order without m
   const blocked = boot({ blocked: true })
   assert.equal(blocked.api.togglePinnedStreamer('alice').pinned, true)
   assert.deepEqual([...blocked.api.loadPinnedStreamers()], ['alice'])
+})
+
+test('Twitch pass-2 fixes: CLEARCHAT skips old archive, deleted-tag/existing mutations do not trigger watch speech, Slate fallback & picker/pin edge cases', async () => {
+  // 1. CLEARCHAT marks recent/scroller messages only, leaving earlier archived messages untouched
+  let nowTime = 1_700_000_000_000
+  const env = boot({
+    database: fakeIndexedDB(),
+    now: () => nowTime,
+  })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  const oldMsg = env.message('mod_a', 'yesterday note', 'Moderator', 'old-msg-1')
+  scroller.appendChild(oldMsg.line)
+  env.api.refresh()
+  const state = env.api.mounted
+  await state.history.restorePromise
+
+  // Detach old line from scroller & advance clock by 2 hours before triggering CLEARCHAT
+  oldMsg.line.remove()
+  nowTime += 2 * 60 * 60 * 1000
+  const recentMsg = env.message('mod_a', 'just posted', 'Moderator', 'recent-msg-1')
+  scroller.appendChild(recentMsg.line)
+  env.api.captureLine(recentMsg.line, state.history)
+
+  const ws = { url: 'wss://irc-ws.chat.twitch.tv', readyState: 1, send() {}, addEventListener() {} }
+  env.api.processIrcMessageData('@ban-duration=60;room-id=1 :tmi.twitch.tv CLEARCHAT #sample_channel :mod_a\r\n', ws)
+
+  assert.equal(state.history.ids.get('old-msg-1').deletedReason, '', 'old archived message must NOT be marked by later CLEARCHAT')
+  assert.equal(state.history.ids.get('recent-msg-1').deletedReason, 'timeout')
+
+  // 2. Deleted-tag & existing-line mutations after watched user PARTed must NOT re-trigger noteWatchChatSpeech / chime
+  let chimeCount = 0
+  class WatchAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let started = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!started && t === 0) { chimeCount++; started = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+  }
+  const watchEnv = boot({
+    now: () => nowTime,
+    AudioContext: WatchAudioContext,
+    saved: JSON.stringify({ watchUsers: ['alice'] }),
+  })
+  const wStream = watchEnv.document.body.appendChild(new watchEnv.Element('div'))
+  wStream.className = 'stream-chat'
+  const wHeader = wStream.appendChild(new watchEnv.Element('div'))
+  wHeader.className = 'stream-chat-header'
+  const wHost = wStream.appendChild(new watchEnv.Element('div'))
+  const wScroller = wHost.appendChild(new watchEnv.Element('div'))
+  wScroller.setAttribute('data-a-target', 'chat-scroller')
+
+  const aliceLine = watchEnv.message('alice', 'hi there', '', 'alice-msg-1')
+  wScroller.appendChild(aliceLine.line)
+  watchEnv.api.refresh()
+  const wState = watchEnv.api.mounted
+  assert.equal(chimeCount, 0)
+
+  // Alice PARTs -> offline
+  watchEnv.api.processIrcMessageData(':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n', ws)
+  assert.equal(wState.button.getAttribute('data-watch-online'), null)
+
+  // Now moderator deletes alice's earlier line (triggers CLEARMSG inserting .ttc-deleted-tag AND mutating DOM)
+  watchEnv.api.processIrcMessageData('@login=alice;target-msg-id=alice-msg-1 :tmi.twitch.tv CLEARMSG #sample_channel :hi there\r\n', ws)
+  const tagNode = aliceLine.line.querySelector('.ttc-deleted-tag')
+  assert.ok(tagNode)
+  watchEnv.api.captureMutations([{ addedNodes: [tagNode], removedNodes: [], target: aliceLine.body }], wState.history)
+  watchEnv.api.captureMutations([{ addedNodes: [], removedNodes: [], target: aliceLine.line }], wState.history)
+  assert.equal(wState.button.getAttribute('data-watch-online'), null, 'deleting/mutating old watched line must not mark parted user online')
+  assert.equal(chimeCount, 0)
+
+  // 3. Slate fallback ignores placeholder + zero-width chars and falls through when selection === null or insertText is a no-op
+  const room = env.document.body.appendChild(new env.Element('div'))
+  room.className = 'stream-chat'
+  const chatInput = room.appendChild(new env.Element('div'))
+  chatInput.className = 'chat-input'
+  const wysiwyg = chatInput.appendChild(new env.Element('div'))
+  wysiwyg.setAttribute('data-a-target', 'chat-wysiwyg-input')
+  const editor = wysiwyg.appendChild(new env.Element('div'))
+  editor.setAttribute('contenteditable', 'true')
+  const placeholder = editor.appendChild(new env.Element('span'))
+  placeholder.setAttribute('data-slate-placeholder', 'true')
+  placeholder.textContent = '傳送訊息'
+  const zw = editor.appendChild(new env.Element('span'))
+  zw.textContent = '\uFEFF'
+
+  const picker = chatInput.appendChild(new env.Element('div'))
+  picker.setAttribute('data-a-target', 'emote-picker')
+
+  let insertTextCalls = 0
+  const execCalls = []
+  env.document.execCommand = (cmd, _ui, value) => {
+    execCalls.push([cmd, value])
+    return true
+  }
+  const slateModel = {
+    selection: null,
+    children: [{ children: [{ text: '' }] }],
+    insertText() { insertTextCalls++ },
+  }
+  editor.__reactFiber$test = { memoizedProps: { editor: slateModel } }
+  assert.equal(env.api.insertEmoteIntoChatInput('Kappa', picker), true)
+  assert.equal(insertTextCalls, 0, 'skips Slate insertText when selection is null')
+  assert.deepEqual(execCalls, [['insertText', 'Kappa ']], 'no leading space when only placeholder + FEFF exist')
+
+  // Non-null selection whose insertText leaves Slate leaves unchanged also falls through
+  slateModel.selection = { anchor: { path: [0, 0], offset: 0 }, focus: { path: [0, 0], offset: 0 } }
+  assert.equal(env.api.insertEmoteIntoChatInput('PogChamp', picker), true)
+  assert.equal(insertTextCalls, 1)
+  assert.deepEqual(execCalls.at(-1), ['insertText', 'PogChamp '])
+
+  // 4. Empty favorites clears data-ttc-fav without scanning native emotes
+  const nativeMarkedBtn = picker.appendChild(new env.Element('button'))
+  nativeMarkedBtn.setAttribute('data-a-target', 'emote-picker-emote')
+  nativeMarkedBtn.setAttribute('data-ttc-fav', 'true')
+  env.api.syncNativePickerFavoriteMarks(picker, new Set())
+  assert.equal(nativeMarkedBtn.getAttribute('data-ttc-fav'), null)
+
+  // 5. Pinned streamers stay in negative order bands (keeping footer control at order 0 last) and reset when empty
+  const nav = env.document.body.appendChild(new env.Element('div'))
+  nav.className = 'side-nav'
+  const followedSection = nav.appendChild(new env.Element('div'))
+  followedSection.setAttribute('data-test-selector', 'followed-section')
+  const listWrap = followedSection.appendChild(new env.Element('div'))
+  const liveRow = listWrap.appendChild(new env.Element('div'))
+  const liveCard = liveRow.appendChild(new env.Element('div'))
+  liveCard.className = 'side-nav-card'
+  const liveLink = liveCard.appendChild(new env.Element('a'))
+  liveLink.setAttribute('href', '/live_order_test')
+  liveLink.appendChild(new env.Element('div')).className = 'side-nav-card__avatar'
+  const liveStatus = liveCard.appendChild(new env.Element('span'))
+  liveStatus.setAttribute('data-a-target', 'side-nav-live-status')
+  liveStatus.textContent = '100'
+  const offRow = listWrap.appendChild(new env.Element('div'))
+  const offCard = offRow.appendChild(new env.Element('div'))
+  offCard.className = 'side-nav-card'
+  const offLink = offCard.appendChild(new env.Element('a'))
+  offLink.setAttribute('href', '/off_pinned_test')
+  offLink.appendChild(new env.Element('div')).className = 'side-nav-card__avatar side-nav-card__avatar--offline'
+  const footerBtn = listWrap.appendChild(new env.Element('button'))
+  footerBtn.textContent = '顯示更多'
+
+  env.api.togglePinnedStreamer('off_pinned_test')
+  env.api.syncPinnedStreamers()
+  assert.ok(Number(liveRow.style.order) < 0, 'live card uses negative order band')
+  assert.ok(Number(offRow.style.order) < 0, 'offline card uses negative order band below footer order 0')
+  assert.ok(Number(liveRow.style.order) < Number(offRow.style.order), 'live stays ahead of pinned offline')
+  assert.equal(footerBtn.style.order || '', '', 'footer control keeps default order')
+  env.api.togglePinnedStreamer('off_pinned_test')
+  env.api.syncPinnedStreamers()
+  assert.equal(liveRow.style.order, '')
+  assert.equal(offRow.style.order, '', 'unpinning all streamers clears inline order')
 })
