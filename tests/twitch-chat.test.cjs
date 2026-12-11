@@ -230,6 +230,9 @@ function boot({ saved, blocked = false, trustedTypes = false, withResizeObserver
     recomputeWatchMatches, noteWatchChatSpeech, formatWatchRoleLabel,
     syncWatchDocumentTitle, triggerWatchButtonPulse,
     gqlSessionHeaders, buildCommunityGqlHeaders, playCommunityWatchSound,
+    processIrcMessageData, parseIrcTags, formatDeletedLabel, deletedMessages,
+    FAVORITE_EMOTES_KEY, loadFavoriteEmotes, saveFavoriteEmotes, toggleFavoriteEmote,
+    extractEmoteFromElement, syncEmotePickers, insertEmoteIntoChatInput, handleEmoteContextMenu,
     setPanelLayer, positionFilterPanel, createPanel, setEnabled, refresh, unmount, releaseMessageViews,
     get mounted() { return mounted },
     setMounted: state => { mounted = state }
@@ -578,10 +581,11 @@ test('Twitch chat: reflect native message changes without retaining live source 
   const history = env.api.getHistory('sample_channel')
   const { line, body } = env.message('mod', 'original', 'Moderator')
   env.api.captureLine(line, history)
-  body.innerHTML = '訊息已刪除'
+  body.innerHTML = 'edited'
+  body.textContent = 'edited'
   env.api.captureLine(line, history)
   assert.equal(history.messages.length, 1)
-  assert.equal(history.messages[0].view.children.at(-1).innerHTML, '訊息已刪除')
+  assert.equal(history.messages[0].view.children.at(-1).innerHTML, 'edited')
   assert.equal('body' in history.messages[0], false)
   assert.equal('author' in history.messages[0], false)
 })
@@ -5500,4 +5504,225 @@ test('Twitch compact archiveTree and packed _savedTree strings with eager restor
   assert.equal(state.history.messages.length, 225)
 
   env.api.unmount()
+})
+
+test('Twitch deleted messages: always-on IRC CLEARMSG/CLEARCHAT retention, native marking, archive persistence, and DOM placeholder fallback', async () => {
+  const database = fakeIndexedDB()
+  const nowTime = Date.now()
+  const env = boot({ database, now: () => nowTime })
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  const modMsg = env.message('mod_a', 'important mod note', 'Moderator', 'msg-mod-1')
+  const viewerMsg = env.message('viewer_a', 'hello twitch', '', 'msg-viewer-1')
+  const banMsg = env.message('viewer_b', 'bad words', '', 'msg-ban-1')
+  const modTimeoutMsg = env.message('mod_b', 'timed out message', 'Moderator', 'msg-to-1')
+  scroller.appendChild(modMsg.line)
+  scroller.appendChild(viewerMsg.line)
+  scroller.appendChild(banMsg.line)
+  scroller.appendChild(modTimeoutMsg.line)
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await state.history.restorePromise
+
+  // IRC CLEARMSG is stripped from Twitch WS stream and marks both native chat and retained filter record
+  const ws = { url: 'wss://irc-ws.chat.twitch.tv', readyState: 1, send() {}, addEventListener() {} }
+  const clearMsgFrame = '@login=viewer_a;target-msg-id=msg-viewer-1;tmi-sent-ts=1 :tmi.twitch.tv CLEARMSG #sample_channel :hello twitch\r\n'
+  assert.equal(env.api.processIrcMessageData(clearMsgFrame, ws), '')
+  assert.equal(viewerMsg.line.classList.contains('ttc-deleted-line'), true)
+  assert.equal(viewerMsg.line.querySelector('.ttc-deleted-tag').textContent, '（已刪除）')
+
+  // Retained filtered message preserves original body when CLEARMSG arrives
+  const clearModFrame = '@login=mod_a;target-msg-id=msg-mod-1 :tmi.twitch.tv CLEARMSG #sample_channel :important mod note\r\n'
+  assert.equal(env.api.processIrcMessageData(clearModFrame, ws), '')
+  assert.equal(modMsg.line.classList.contains('ttc-deleted-line'), true)
+  const modRecord = state.history.ids.get('msg-mod-1')
+  assert.equal(modRecord.deletedReason, 'deleted')
+  assert.equal(modRecord.view.classList.contains('ttc-deleted-message'), true)
+  assert.equal(modRecord.view.querySelector('.ttc-deleted-tag').textContent, '（已刪除）')
+  assert.equal(modRecord.view.textContent.includes('important mod note'), true)
+
+  // IRC CLEARCHAT timeout (600s -> 10 分鐘) & permaban strip & mark existing lines; room-wide /clear passes through
+  const timeoutFrame = '@ban-duration=600;room-id=1 :tmi.twitch.tv CLEARCHAT #sample_channel :mod_b\r\n'
+  assert.equal(env.api.processIrcMessageData(timeoutFrame, ws), '')
+  assert.equal(modTimeoutMsg.line.querySelector('.ttc-deleted-tag').textContent, '（已禁言 10 分鐘）')
+  const modToRecord = state.history.ids.get('msg-to-1')
+  assert.equal(modToRecord.deletedReason, 'timeout')
+  assert.equal(modToRecord.deletedDuration, 600)
+  assert.equal(modToRecord.view.querySelector('.ttc-deleted-tag').textContent, '（已禁言 10 分鐘）')
+
+  const permabanFrame = '@room-id=1 :tmi.twitch.tv CLEARCHAT #sample_channel :viewer_b\r\n'
+  assert.equal(env.api.processIrcMessageData(permabanFrame, ws), '')
+  assert.equal(banMsg.line.querySelector('.ttc-deleted-tag').textContent, '（已永久封鎖）')
+
+  const roomClearFrame = '@room-id=1 :tmi.twitch.tv CLEARCHAT #sample_channel\r\n'
+  assert.equal(env.api.processIrcMessageData(roomClearFrame, ws), roomClearFrame)
+
+  // DOM placeholder fallback preserves previously captured message text & emotes
+  const fallbackMsg = env.message('mod_a', 'keep original emote', 'Moderator', 'msg-fallback-1')
+  const img = fallbackMsg.body.appendChild(new env.Element('img'))
+  img.setAttribute('src', 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0')
+  img.setAttribute('alt', 'Kappa')
+  scroller.appendChild(fallbackMsg.line)
+  env.api.captureLine(fallbackMsg.line, state.history)
+  fallbackMsg.body.replaceChildren()
+  fallbackMsg.body.textContent = '<message deleted>'
+  assert.equal(env.api.captureLine(fallbackMsg.line, state.history), true)
+  const fallbackRec = state.history.ids.get('msg-fallback-1')
+  assert.equal(fallbackRec.deletedReason, 'deleted')
+  assert.equal(fallbackRec.view.textContent.includes('keep original emote'), true)
+  assert.ok(fallbackRec.view.querySelector('img'))
+  assert.equal(fallbackRec.view.querySelector('.ttc-deleted-tag').textContent, '（已刪除）')
+
+  // Search still matches original text and ignores deleted tag label
+  env.api.setEnabled(state, true)
+  state.history.search = 'important'
+  env.api.renderMessages(state, true)
+  assert.equal(state.list.children.length, 1)
+  state.history.search = '已刪除'
+  env.api.renderMessages(state, true)
+  assert.equal(state.list.children.length, 0)
+  state.history.search = ''
+
+  // Persist to IndexedDB and restore deleted metadata/badges cleanly in a fresh tab
+  await env.api.flushHistory(state.history)
+  env.api.unmount()
+  assert.equal(modMsg.line.classList.contains('ttc-deleted-line'), false)
+  assert.equal(modMsg.line.querySelector('.ttc-deleted-tag'), null)
+
+  const fresh = boot({ database, now: () => nowTime })
+  const freshHistory = fresh.api.getHistory('sample_channel')
+  await freshHistory.restorePromise
+  const restoredMod = freshHistory.ids.get('msg-mod-1')
+  const restoredTo = freshHistory.ids.get('msg-to-1')
+  assert.equal(restoredMod.deletedReason, 'deleted')
+  assert.equal(restoredMod.view.classList.contains('ttc-deleted-message'), true)
+  assert.equal(restoredMod.view.querySelectorAll('.ttc-deleted-tag').length, 1)
+  assert.equal(restoredMod.view.textContent.includes('important mod note'), true)
+  assert.equal(restoredTo.deletedReason, 'timeout')
+  assert.equal(restoredTo.deletedDuration, 600)
+  assert.equal(restoredTo.view.querySelector('.ttc-deleted-tag').textContent, '（已禁言 10 分鐘）')
+})
+
+test('Twitch favorite emotes: right-click toggle, picker injection, search filter, persistence, and input insertion', () => {
+  const env = boot({ trustedTypes: true })
+  const room = env.document.body.appendChild(new env.Element('div'))
+  room.className = 'stream-chat'
+  const chatInput = room.appendChild(new env.Element('div'))
+  chatInput.className = 'chat-input'
+  const fieldWrap = chatInput.appendChild(new env.Element('div'))
+  fieldWrap.className = 'chat-input__textarea'
+  const inputField = fieldWrap.appendChild(new env.Element('input'))
+  inputField.value = 'hi'
+  inputField.selectionStart = 2
+  inputField.selectionEnd = 2
+
+  const picker = room.appendChild(new env.Element('div'))
+  picker.setAttribute('data-a-target', 'emote-picker')
+  const pickerSearch = picker.appendChild(new env.Element('input'))
+  const scrollArea = picker.appendChild(new env.Element('div'))
+  scrollArea.className = 'emote-picker__scrollable-area'
+  const section = scrollArea.appendChild(new env.Element('div'))
+  section.className = 'emote-grid-section'
+
+  const makePickerEmote = (code, id) => {
+    const btn = section.appendChild(new env.Element('button'))
+    btn.setAttribute('type', 'button')
+    btn.setAttribute('data-a-target', 'emote-picker-emote')
+    btn.setAttribute('data-a-emote-id', id)
+    btn.setAttribute('aria-label', code)
+    const img = btn.appendChild(new env.Element('img'))
+    img.setAttribute('alt', code)
+    img.setAttribute('src', `https://static-cdn.jtvnw.net/emoticons/v2/${id}/default/dark/1.0`)
+    return { btn, img }
+  }
+  const kappa = makePickerEmote('Kappa', '25')
+  const pog = makePickerEmote('PogChamp', '305954156')
+
+  // Initial sync places empty favorites section above native emote section without innerHTML
+  env.api.syncEmotePickers(true)
+  const favSection = scrollArea.firstChild
+  assert.equal(favSection.className, 'ttc-fav-emotes')
+  assert.equal(scrollArea.children[1], section)
+  assert.equal(favSection.querySelector('.ttc-fav-empty').hidden, false)
+
+  // Right-click on non-emote element does not preventDefault
+  const nonEmoteBtn = picker.appendChild(new env.Element('button'))
+  let defaultPrevented = false
+  env.api.handleEmoteContextMenu({ target: nonEmoteBtn, preventDefault() { defaultPrevented = true } })
+  assert.equal(defaultPrevented, false)
+
+  // Right-click on Kappa img adds it to favorites, prevents default, and marks native button
+  env.api.handleEmoteContextMenu({ target: kappa.img, preventDefault() { defaultPrevented = true } })
+  assert.equal(defaultPrevented, true)
+  assert.equal(kappa.btn.getAttribute('data-ttc-fav'), 'true')
+  assert.equal(pog.btn.getAttribute('data-ttc-fav'), null)
+  assert.equal(favSection.querySelector('.ttc-fav-title').textContent, '★ 我的最愛（1）')
+  assert.equal(favSection.querySelectorAll('.ttc-fav-emote-btn').length, 1)
+
+  // Right-click on PogChamp adds it; picker search filters favorite grid
+  env.api.handleEmoteContextMenu({ target: pog.btn, preventDefault() {} })
+  assert.equal(favSection.querySelectorAll('.ttc-fav-emote-btn').length, 2)
+  pickerSearch.value = 'pog'
+  pickerSearch.listeners.get('input')()
+  assert.equal(favSection.querySelectorAll('.ttc-fav-emote-btn').length, 1)
+  assert.equal(favSection.querySelector('.ttc-fav-emote-btn').getAttribute('data-emote-code'), 'PogChamp')
+  pickerSearch.value = ''
+  pickerSearch.listeners.get('input')()
+
+  // Clicking favorite button delegates to native picker button if present
+  let nativeClicks = 0
+  kappa.btn.click = () => { nativeClicks++ }
+  favSection.querySelector('.ttc-fav-emote-btn').listeners.get('click')({})
+  assert.equal(nativeClicks, 1)
+
+  // When native button is absent (e.g. virtualized/other tab), fallback inserts into chat input with spacing
+  assert.equal(env.api.insertEmoteIntoChatInput('LUL', picker), true)
+  assert.equal(inputField.value, 'hi LUL ')
+
+  // Slate Fiber fallback inserts via editor.insertText
+  const slateWrap = chatInput.appendChild(new env.Element('div'))
+  slateWrap.setAttribute('data-a-target', 'chat-wysiwyg-input')
+  const slateDiv = slateWrap.appendChild(new env.Element('div'))
+  slateDiv.setAttribute('contenteditable', 'true')
+  slateDiv.textContent = 'abc'
+  const insertedCalls = []
+  slateDiv.__reactFiber$test = {
+    memoizedProps: { editor: { children: [{}], insertText(text) { insertedCalls.push(text) } } },
+  }
+  assert.equal(env.api.insertEmoteIntoChatInput('LUL', picker), true)
+  assert.deepEqual(insertedCalls, [' LUL '])
+
+  // Right-click on favorite button removes emote from favorites
+  const favBtn = favSection.querySelector('.ttc-fav-emote-btn')
+  let favPrevented = false
+  env.api.handleEmoteContextMenu({ target: favBtn, preventDefault() { favPrevented = true } })
+  assert.equal(favPrevented, true)
+  assert.equal(env.api.loadFavoriteEmotes().map(e => e.code).join(','), 'PogChamp')
+
+  // Persistence survives fresh boot & cross-tab storage sync, and blocked storage falls back safely
+  const savedRaw = env.storage.get(env.api.FAVORITE_EMOTES_KEY)
+  assert.ok(savedRaw)
+  const fresh = boot({ saved: undefined })
+  fresh.storage.set(fresh.api.FAVORITE_EMOTES_KEY, savedRaw)
+  assert.deepEqual([...fresh.api.loadFavoriteEmotes().map(e => e.code)], ['PogChamp'])
+  fresh.storage.set(fresh.api.FAVORITE_EMOTES_KEY, JSON.stringify([
+    { code: 'Kappa', id: '25', src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0' },
+  ]))
+  fresh.listeners.get('storage')({ key: fresh.api.FAVORITE_EMOTES_KEY })
+  assert.deepEqual([...fresh.api.loadFavoriteEmotes().map(e => e.code)], ['Kappa'])
+
+  const blockedEnv = boot({ blocked: true })
+  assert.equal(blockedEnv.api.toggleFavoriteEmote({
+    code: 'Kappa',
+    id: '25',
+    src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0',
+  }).added, true)
+  assert.deepEqual([...blockedEnv.api.loadFavoriteEmotes().map(e => e.code)], ['Kappa'])
 })

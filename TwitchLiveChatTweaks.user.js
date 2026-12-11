@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.14.11
+// @version     0.15.0
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
-// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
+// @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供右鍵收藏的「我的最愛」貼圖區，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
 // @author      Derek
 // @match       *://www.twitch.tv/*
 // @run-at      document-start
@@ -19,8 +19,12 @@
   const USER_SELECTOR = '[data-a-target="chat-message-username"], .chat-author__display-name, [data-test-selector="message-author"], [data-test-selector="message-username"]'
   const BODY_SELECTOR = '[data-a-target="chat-line-message-body"], [data-test-selector="message-text"]'
   const STORAGE_KEY = 'twitch-live-chat-tweaks-settings-v1'
+  const FAVORITE_EMOTES_KEY = 'twitch-live-chat-tweaks-favorite-emotes-v1'
+  const MAX_FAVORITE_EMOTES = 200
+  const EMOTE_PICKER_SELECTOR = '[data-a-target="emote-picker"], .emote-picker'
   const MAX_CHANNELS = 5
   const MAX_DISPLAY_NAMES = 500
+  const MAX_DELETED_CACHE = 500
   const RENDER_BATCH_SIZE = 200
   const LOAD_MORE_THRESHOLD = 160
   const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
@@ -38,6 +42,8 @@
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
   const IRC_MEMBERSHIP_LINE = /^:([a-z0-9_]{1,25})![a-z0-9_]+@[a-z0-9_]+\.tmi\.twitch\.tv (JOIN|PART) #([a-z0-9_]{1,25})$/i
   const IRC_WELCOME_LINE = /^:tmi\.twitch\.tv 001 ([a-z0-9_]{1,25})\b/i
+  const IRC_CLEARMSG_LINE = /^(?:@([^\r\n ]+) )?:tmi\.twitch\.tv CLEARMSG #([a-z0-9_]{1,25})(?: :.*)?$/i
+  const IRC_CLEARCHAT_USER_LINE = /^(?:@([^\r\n ]+) )?:tmi\.twitch\.tv CLEARCHAT #([a-z0-9_]{1,25}) :([a-z0-9_]{1,25})\s*$/i
   const MAX_VOD_START_CACHE = 50
   const SAVE_DEBOUNCE_MS = 500
   const ARCHIVE_PRUNE_INTERVAL_MS = 10 * 60 * 1000
@@ -62,6 +68,7 @@
   const vodStartCache = new Map()
   const vodStartRequests = new Map()
   const communityWatchStates = new Map()
+  const deletedMessages = new Map()
   const ircMembershipSockets = new WeakSet()
   const ircFilteredEvents = new WeakMap()
   const activeIrcSockets = new Set()
@@ -78,6 +85,7 @@
   let internalGqlFetchDepth = 0
   let notifyCommunityIntegrityReady = () => {}
   let onIrcMembershipEvent = () => {}
+  let onIrcMessageDelete = () => {}
   let hasActiveWatchUsers = () => false
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
@@ -317,10 +325,66 @@
     }
   }
 
+  const parseIrcTags = rawTags => {
+    const tags = new Map()
+    if (typeof rawTags !== 'string' || !rawTags) return tags
+    for (const part of rawTags.split(';')) {
+      if (!part) continue
+      const eq = part.indexOf('=')
+      const key = (eq === -1 ? part : part.slice(0, eq)).trim()
+      if (!key) continue
+      const rawVal = eq === -1 ? '' : part.slice(eq + 1)
+      const value = rawVal.replace(/\\([s:\\rn])/g, (_, ch) => {
+        if (ch === 's') return ' '
+        if (ch === ':') return ';'
+        if (ch === 'r') return '\r'
+        if (ch === 'n') return '\n'
+        return '\\'
+      })
+      tags.set(key, value)
+    }
+    return tags
+  }
+
+  const formatDeletedDuration = seconds => {
+    const total = Math.max(1, Math.floor(seconds))
+    if (total < 60) return `${total} 秒`
+    if (total < 3600) {
+      const mins = Math.floor(total / 60)
+      const secs = total % 60
+      return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分鐘`
+    }
+    const hours = Math.floor(total / 3600)
+    const mins = Math.floor((total % 3600) / 60)
+    return mins > 0 ? `${hours} 小時 ${mins} 分` : `${hours} 小時`
+  }
+
+  const formatDeletedLabel = (reason, duration = null) => {
+    if (reason === 'timeout') {
+      return Number.isFinite(duration) && duration > 0
+        ? `已禁言 ${formatDeletedDuration(duration)}`
+        : '已禁言'
+    }
+    if (reason === 'ban') return '已永久封鎖'
+    return '已刪除'
+  }
+
+  const recordDeletedMessage = (msgId, info) => {
+    const id = typeof msgId === 'string' ? msgId.trim() : ''
+    if (!id || !info) return
+    deletedMessages.delete(id)
+    deletedMessages.set(id, info)
+    if (deletedMessages.size > MAX_DELETED_CACHE) {
+      deletedMessages.delete(deletedMessages.keys().next().value)
+    }
+  }
+
   const processIrcMessageData = (raw, target) => {
     trackIrcSocket(target)
     requestIrcMembershipCap(target)
-    if (!raw.includes(' 001 ') && !(raw.includes('#') && / (?:JOIN|PART) #/i.test(raw))) return raw
+    const hasWatchLine = raw.includes(' 001 ') || (raw.includes('#') && / (?:JOIN|PART) #/i.test(raw))
+    const hasClearLine = raw.includes('#') && / (?:CLEARMSG|CLEARCHAT) #/i.test(raw)
+    if (!hasWatchLine && !hasClearLine) return raw
     const hadTrailingCrlf = raw.endsWith('\r\n')
     const lines = raw.split('\r\n')
     if (hadTrailingCrlf && lines.at(-1) === '') lines.pop()
@@ -332,6 +396,29 @@
         const selfLogin = String(welcomeMatch[1] || '').trim().toLowerCase()
         if (/^[a-z0-9_]{1,25}$/.test(selfLogin)) ircCurrentUser = selfLogin
         kept.push(line)
+        continue
+      }
+      const clearMsgMatch = IRC_CLEARMSG_LINE.exec(line)
+      if (clearMsgMatch) {
+        const tags = parseIrcTags(clearMsgMatch[1] || '')
+        const channel = String(clearMsgMatch[2] || '').trim().toLowerCase()
+        const msgId = String(tags.get('target-msg-id') || '').trim()
+        const login = normalizeLogin(tags.get('login') || '')
+        onIrcMessageDelete({ type: 'clearmsg', channel, msgId, login, reason: 'deleted', duration: null })
+        stripped = true
+        continue
+      }
+      const clearChatMatch = IRC_CLEARCHAT_USER_LINE.exec(line)
+      if (clearChatMatch) {
+        const tags = parseIrcTags(clearChatMatch[1] || '')
+        const channel = String(clearChatMatch[2] || '').trim().toLowerCase()
+        const login = normalizeLogin(clearChatMatch[3] || '')
+        const rawDuration = tags.get('ban-duration')
+        const duration = rawDuration != null && /^\d+$/.test(rawDuration) && Number(rawDuration) > 0
+          ? Number(rawDuration) : null
+        const reason = duration ? 'timeout' : 'ban'
+        onIrcMessageDelete({ type: 'clearchat', channel, msgId: '', login, reason, duration })
+        stripped = true
         continue
       }
       const match = IRC_MEMBERSHIP_LINE.exec(line)
@@ -405,6 +492,14 @@
       node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child)
     }
     return node
+  }
+  const nextSiblingElement = node => {
+    if (!node) return null
+    if ('nextElementSibling' in node) return node.nextElementSibling
+    const siblings = node.parentElement?.children
+    if (!siblings) return null
+    const index = siblings.indexOf(node)
+    return index !== -1 ? (siblings[index + 1] || null) : null
   }
   const element = (tag, attributes, children) => buildElement(tag, attributes, children, false)
   const svgElement = (tag, attributes, children) => buildElement(tag, attributes, children, true)
@@ -827,6 +922,8 @@
     broadcastAt: Number.isFinite(record.broadcastAt) ? record.broadcastAt : null,
     moderator: record.moderator, broadcaster: record.broadcaster, vip: record.vip,
     reply: sanitizeReply(record.reply),
+    deletedReason: record.deletedReason || '',
+    deletedDuration: Number.isFinite(record.deletedDuration) && record.deletedDuration > 0 ? Math.floor(record.deletedDuration) : null,
     fingerprint: record.fingerprint, tree: record._hasView === false && record._savedTree ? unpackSavedTree(record._savedTree) : archiveTree(record.view),
   })
   const validArchiveRecord = (saved, scope) => saved && saved.scope === scope &&
@@ -1129,6 +1226,7 @@
       this._hasView = true
       this._savedTree = null
       syncRecordTime(this, this._history)
+      syncDeletedView(this)
       return view
     },
     set(next) {
@@ -1165,6 +1263,9 @@
     const vodOffset = hasVodOffset(saved) ? Math.floor(saved.vodOffset) : null
     const broadcastAt = Number.isFinite(saved.broadcastAt) ? saved.broadcastAt : null
     const authorMeta = treeAuthorMeta(savedTree)
+    const deletedReason = ['deleted', 'timeout', 'ban'].includes(saved.deletedReason) ? saved.deletedReason : ''
+    const deletedDuration = deletedReason === 'timeout' && Number.isFinite(saved.deletedDuration) && saved.deletedDuration > 0
+      ? Math.floor(saved.deletedDuration) : null
     const fingerprint = typeof saved.fingerprint === 'string' && !saved.fingerprint.startsWith('h:') && saved.fingerprint.includes('\n')
       ? hashFingerprint(saved.fingerprint)
       : saved.fingerprint
@@ -1173,7 +1274,7 @@
       vodOffset, broadcastAt,
       order: Number.isSafeInteger(saved.order) ? saved.order : 0,
       moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
-      reply,
+      reply, deletedReason, deletedDuration,
       fingerprint, retained: true,
       _savedTree: packSavedTree(savedTree), _hydratedView: null, _hasView: false,
       _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history,
@@ -1300,6 +1401,12 @@
               currentTime.setAttribute('title', `${formatDateKey(current.createdAt)} ${currentTime.textContent}`)
             }
             viewDates.set(current.view, formatDateKey(current.createdAt))
+          }
+          if (item.deletedReason && !current.deletedReason) {
+            current.deletedReason = ['deleted', 'timeout', 'ban'].includes(item.deletedReason) ? item.deletedReason : ''
+            current.deletedDuration = current.deletedReason === 'timeout' && Number.isFinite(item.deletedDuration) && item.deletedDuration > 0
+              ? Math.floor(item.deletedDuration) : null
+            syncDeletedView(current)
           }
           current._searchText = ''
           saveRecord(history, current)
@@ -1638,7 +1745,7 @@
     }
   }
 
-  const readMessage = (line, channel, history = null, isVod = false) => {
+  const getLineAuthorParts = line => {
     const author = $(USER_SELECTOR, line)
     // Use the author's badges only: quoted replies can contain another user's badges.
     const authorLink = author?.closest?.('.video-chat__message-author')
@@ -1652,9 +1759,26 @@
       loginFromHref(author?.closest?.('a')?.getAttribute('href') || $$('a', authorContainer || line).find(a => a.getAttribute('href'))?.getAttribute('href')) ||
       ''
     ).toLowerCase()
+    return { author, authorContainer, user }
+  }
+
+  const getLineMessageBody = (line, authorContainer) => {
     const contentParent = $('[data-a-target="chat-message-text"], .text-fragment, .chat-line__message--emote-button, [data-a-target="chat-message-mention"], .mention-fragment', line)?.parentElement ||
       $('.video-chat__message', line)?.lastElementChild
-    const body = $(BODY_SELECTOR, line) || (contentParent && contentParent !== authorContainer ? contentParent : null)
+    return $(BODY_SELECTOR, line) || (contentParent && contentParent !== authorContainer ? contentParent : null)
+  }
+
+  const getLineMessageId = (line, user = '', fiber = getReactFiber(line)) => {
+    const direct = line?.getAttribute?.('data-id') || line?.getAttribute?.('data-message-id') ||
+      line?.getAttribute?.('data-a-id') || line?.id || ''
+    if (direct) return direct
+    const fiberMsg = readFiberMessage(line, user, fiber)
+    return typeof fiberMsg?.id === 'string' ? fiberMsg.id : ''
+  }
+
+  const readMessage = (line, channel, history = null, isVod = false) => {
+    const { author, authorContainer, user } = getLineAuthorParts(line)
+    const body = getLineMessageBody(line, authorContainer)
     if (!user || !author || !body || body.contains?.(author)) return null
     const badges = $$('[data-a-target="chat-badge"] img, img.chat-badge', authorContainer).filter(badge => !body.contains?.(badge))
     const moderator = badges.some(badge =>
@@ -1672,10 +1796,7 @@
     const fiberMsg = readFiberMessage(line, user, fiber)
     const vodLine = Boolean(isVod || line.matches?.('.vod-message') || (!(history?.channel && !history.channel.startsWith('vod:')) && line.closest?.('.video-chat')))
     const vodMeta = vodLine ? readVodMeta(line, user, fiber) : null
-    const id = line.getAttribute('data-id') || line.getAttribute('data-message-id') || line.getAttribute('data-a-id') || line.id ||
-      (typeof fiberMsg?.id === 'string' ? fiberMsg.id : '') ||
-      vodMeta?.id ||
-      ''
+    const id = getLineMessageId(line, user, fiber) || vodMeta?.id || ''
     const rawReply = fiberMsg?.reply && typeof fiberMsg.reply === 'object' ? fiberMsg.reply : null
     const domReply = vodLine ? null : readDomReply(line, authorContainer, body)
     let reply = null
@@ -1782,6 +1903,85 @@
     }
   }
 
+  const syncDeletedView = record => {
+    if (!record || record._hasView === false || !record.view) return
+    const reason = ['deleted', 'timeout', 'ban'].includes(record.deletedReason) ? record.deletedReason : ''
+    record.view.classList?.toggle('ttc-deleted-message', Boolean(reason))
+    const existing = $('.ttc-deleted-tag', record.view)
+    if (!reason) {
+      existing?.remove()
+      return
+    }
+    const label = `（${formatDeletedLabel(reason, record.deletedDuration)}）`
+    if (existing) {
+      existing.textContent = label
+      existing.setAttribute('data-ttc-deleted', reason)
+      return
+    }
+    const tag = element('span', {
+      class: 'ttc-deleted-tag',
+      'data-ttc-deleted': reason,
+    }, [label])
+    record.view.appendChild(tag)
+  }
+
+  const applyNativeDeletedMark = (line, info) => {
+    if (!line?.classList || !info) return false
+    const reason = ['deleted', 'timeout', 'ban'].includes(info.reason) ? info.reason : 'deleted'
+    line.classList.add('ttc-deleted-line')
+    const { authorContainer } = getLineAuthorParts(line)
+    const body = getLineMessageBody(line, authorContainer)
+    const parent = body?.parentElement || line
+    const label = `（${formatDeletedLabel(reason, info.duration)}）`
+    const existing = $('.ttc-deleted-tag', line)
+    if (existing) {
+      existing.textContent = label
+      existing.setAttribute('data-ttc-deleted', reason)
+      return true
+    }
+    const tag = element('span', {
+      class: 'ttc-deleted-tag',
+      'data-ttc-deleted': reason,
+    }, [label])
+    if (body && body.parentElement === parent) parent.insertBefore(tag, nextSiblingElement(body))
+    else parent.appendChild(tag)
+    return true
+  }
+
+  const clearNativeDeletedMarks = root => {
+    if (!root) return
+    root.classList?.remove('ttc-deleted-line')
+    for (const line of $$('.ttc-deleted-line', root)) line.classList?.remove('ttc-deleted-line')
+    for (const tag of $$('.ttc-deleted-tag', root)) tag.remove()
+  }
+
+  const markRecordDeleted = (record, reason = 'deleted', duration = null, history = null) => {
+    if (!record || !record.retained) return false
+    const nextReason = ['deleted', 'timeout', 'ban'].includes(reason) ? reason : 'deleted'
+    const nextDuration = nextReason === 'timeout' && Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : null
+    if (record.deletedReason === nextReason && (record.deletedDuration || null) === nextDuration) return false
+    record.deletedReason = nextReason
+    record.deletedDuration = nextDuration
+    record._searchText = ''
+    if (record._hasView !== false) syncDeletedView(record)
+    if (history) {
+      history.dirty?.add(record)
+      saveRecord(history, record)
+    }
+    return true
+  }
+
+  const DELETED_PLACEHOLDER_TEXT_RE = /^(?:<)?(?:message deleted|訊息已刪除|消息已删除|メッセージが削除されました|메시지가 삭제되었습니다)(?:>)?$/i
+
+  const isDeletedPlaceholder = (line, body) => {
+    if (!line || !body) return false
+    if (line.matches?.('.chat-line__message--deleted')) return true
+    if ($('[data-a-target="chat-deleted-message-placeholder"], .chat-line__message--deleted', line)) return true
+    if ($('img', body)) return false
+    const text = String(body.textContent || '').trim()
+    return Boolean(text && DELETED_PLACEHOLDER_TEXT_RE.test(text))
+  }
+
   const matchesTarget = (target, settings) =>
     Boolean(target?.user) &&
     !getLoginSet(settings.excludedUsers).has(target.user) && Boolean(
@@ -1872,10 +2072,17 @@
       else syncVodMentionHighlights(mounted?.history === history ? mounted.scroller : null, history)
     }
     if (!isVod && isLiveMutation) noteWatchChatSpeech(message, history)
+    const deletedInfo = message.id ? deletedMessages.get(message.id) : null
+    if (deletedInfo) applyNativeDeletedMark(line, deletedInfo)
     const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)
     // Only retain messages matching the active filter so unchecked roles and
     // excluded accounts do not bloat retained history.
     if (!(previous?.retained && previous.user === message.user) && !matchesFilter(message, history.settings)) return false
+    if (previous && previous.user === message.user && previous.retained && isDeletedPlaceholder(line, message.body)) {
+      history.nodes.set(line, previous)
+      applyNativeDeletedMark(line, { reason: 'deleted', duration: null })
+      return markRecordDeleted(previous, 'deleted', null, history)
+    }
     const replyKey = message.reply
       ? `${message.reply.parentId}\n${message.reply.parentUser}\n${message.reply.parentDisplayName}\n${message.reply.parentText}\n${message.reply.parentDeleted}\n${message.reply.parentModerator}\n${message.reply.parentBroadcaster}\n${message.reply.parentVip}`
       : ''
@@ -1883,6 +2090,7 @@
     const fingerprint = hashFingerprint(rawFingerprint)
     if (previous && (previous.fingerprint === fingerprint || previous.fingerprint === rawFingerprint)) {
       history.nodes.set(line, previous)
+      if (deletedInfo) markRecordDeleted(previous, deletedInfo.reason, deletedInfo.duration, history)
       return false
     }
     const createdAt = previous && previous.user === message.user && previous.retained ? previous.createdAt : Date.now()
@@ -1903,17 +2111,28 @@
         nextTime.setAttribute('datetime', new Date(createdAt).toISOString())
         nextTime.setAttribute('title', `${formatDateKey(createdAt)} ${nextTime.textContent}`)
       }
+      const nextDeletedReason = deletedInfo?.reason || previous.deletedReason || ''
+      const nextDeletedDuration = nextDeletedReason === 'timeout'
+        ? (deletedInfo?.duration ?? previous.deletedDuration ?? null)
+        : null
       record = Object.assign(previous, { moderator: message.moderator,
-        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt, _searchText: '', view, fingerprint })
+        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt,
+        deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
+        _searchText: '', view, fingerprint })
+      if (nextDeletedReason) syncDeletedView(record)
     } else {
+      const nextDeletedReason = deletedInfo?.reason || ''
+      const nextDeletedDuration = nextDeletedReason === 'timeout' ? (deletedInfo?.duration ?? null) : null
       record = Object.assign(Object.create(ChatRecordProto), {
         id: message.id, user: message.user, moderator: message.moderator,
         broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt,
+        deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
         _searchText: '', _savedTree: null, _hydratedView: view, _hasView: true, _history: history,
         fingerprint, retained: true,
         storageId: message.id || `${pageKey}-${++anonymousMessage}`,
         createdAt, order: ++messageOrder,
       })
+      if (nextDeletedReason) syncDeletedView(record)
       const tail = history.messages.at(-1)
       history.messages.push(record)
       if (hasVodOffset(record) && tail && compareRecords(record, tail) < 0) history.messages.sort(compareRecords)
@@ -1979,7 +2198,7 @@
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes || []) collectMessageLines(node, lines, stopAt)
       const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-      if (target?.closest?.('.ttc-panel, .ttc-watch-banner')) continue
+      if (target?.closest?.('.ttc-panel, .ttc-watch-banner, .ttc-deleted-tag')) continue
       const line = rootMessageLine(target, stopAt)
       if (line) lines.add(line)
     }
@@ -2024,7 +2243,8 @@
     if (typeof node.text === 'string') return stripSearchMentions(node.text)
     const tag = String(node.tag || '').toLowerCase()
     if (tag === 'img') return ''
-    if (hasClassInTree(node, 'mention-fragment') || attrInTree(node, 'data-a-target') === 'chat-message-mention') return ''
+    if (hasClassInTree(node, 'mention-fragment') || attrInTree(node, 'data-a-target') === 'chat-message-mention' ||
+      hasClassInTree(node, 'ttc-deleted-tag')) return ''
     return (Array.isArray(node.children) ? node.children : [])
       .map(child => extractSavedTreeSearchText(child, depth + 1))
       .filter(Boolean)
@@ -2034,7 +2254,7 @@
     if (!node) return ''
     if (node.nodeType === 3 || node.tagName === '#text') return stripSearchMentions(node.textContent)
     if (node.nodeType !== 1) return ''
-    if (node.matches?.('.mention-fragment, [data-a-target="chat-message-mention"]')) return ''
+    if (node.matches?.('.mention-fragment, [data-a-target="chat-message-mention"], .ttc-deleted-tag')) return ''
     if ((node.localName || node.tagName || '').toLowerCase() === 'img') return ''
     return [...(node.childNodes || [])].map(extractSearchBodyText).filter(Boolean).join(' ')
   }
@@ -2044,7 +2264,7 @@
     if (record._hasView === false && record._savedTree) {
       const savedTree = unpackSavedTree(record._savedTree)
       for (const child of Array.isArray(savedTree?.children) ? savedTree.children : []) {
-        if (hasClassInTree(child, 'ttc-time') || hasClassInTree(child, 'ttc-reply')) continue
+        if (hasClassInTree(child, 'ttc-time') || hasClassInTree(child, 'ttc-reply') || hasClassInTree(child, 'ttc-deleted-tag')) continue
         if (String(child.tag || '').toLowerCase() === 'strong') {
           parts.push(formatAuthorLabel(treeText(child), record.user))
         } else {
@@ -2053,7 +2273,7 @@
       }
     } else {
       for (const node of [...(record.view?.childNodes || [])]) {
-        if (node.matches?.('.ttc-time, .ttc-reply')) continue
+        if (node.matches?.('.ttc-time, .ttc-reply, .ttc-deleted-tag')) continue
         if (node.nodeType === 1 && (node.localName || node.tagName || '').toLowerCase() === 'strong') {
           parts.push(node.textContent)
         } else {
@@ -3407,6 +3627,494 @@
     }
   }
 
+  let pendingDeletedFrame = 0
+
+  const syncDeletedLinesInScroller = (scroller, matchFn, info) => {
+    if (!scroller) return false
+    const lines = new Set()
+    collectMessageLines(scroller, lines, scroller.parentElement || null)
+    let matched = false
+    for (const line of lines) {
+      if (!matchFn(line)) continue
+      applyNativeDeletedMark(line, info)
+      const id = getLineMessageId(line)
+      if (id && !deletedMessages.has(id)) recordDeletedMessage(id, info)
+      matched = true
+    }
+    return matched
+  }
+
+  onIrcMessageDelete = ({ type, channel, msgId = '', login = '', reason = 'deleted', duration = null } = {}) => {
+    if (!channel || channel.startsWith('vod:')) return
+    const info = {
+      reason: ['deleted', 'timeout', 'ban'].includes(reason) ? reason : 'deleted',
+      duration: reason === 'timeout' && Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : null,
+      at: Date.now(),
+    }
+    if (type === 'clearmsg' && msgId) recordDeletedMessage(msgId, info)
+    const activeState = mounted?.history?.channel === channel ? mounted : null
+    if (activeState?.scroller) {
+      if (type === 'clearmsg' && msgId) {
+        const hit = syncDeletedLinesInScroller(activeState.scroller, line => getLineMessageId(line) === msgId, info)
+        if (!hit && !pendingDeletedFrame && typeof requestAnimationFrame === 'function') {
+          pendingDeletedFrame = requestAnimationFrame(() => {
+            pendingDeletedFrame = 0
+            if (mounted?.history?.channel !== channel || !mounted.scroller) return
+            syncDeletedLinesInScroller(mounted.scroller, line => getLineMessageId(line) === msgId, info)
+          })
+        }
+      } else if (type === 'clearchat' && login) {
+        syncDeletedLinesInScroller(activeState.scroller, line => getLineAuthorParts(line).user === login, info)
+      }
+    }
+    const history = histories.get(channel)
+    if (!history) return
+    let updated = false
+    if (type === 'clearmsg' && msgId) {
+      const record = history.ids?.get(msgId)
+      if (record) updated = markRecordDeleted(record, info.reason, info.duration, history) || updated
+    } else if (type === 'clearchat' && login) {
+      for (const record of history.messages) {
+        if (record.user === login && record.retained && !record.deletedReason) {
+          updated = markRecordDeleted(record, info.reason, info.duration, history) || updated
+        }
+      }
+    }
+    if (updated && activeState) scheduleMessageRender(activeState)
+  }
+
+  let favoriteEmotesCache = null
+  let favoriteEmotesRevision = 0
+  let favoritePickerSyncFrame = 0
+  let favoriteStatusTimer = 0
+  let lastFavoriteStatus = null
+  const boundPickerInputs = new WeakSet()
+
+  const sanitizeFavoriteEmote = raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const code = typeof raw.code === 'string' ? raw.code.trim() : ''
+    if (!code || code.length > 100 || /[\r\n]/.test(code)) return null
+    const src = safeArchiveUrl(raw.src)
+    if (!src) return null
+    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 120) : ''
+    const srcset = safeSrcset(raw.srcset || '')
+    return { code, id, src, srcset }
+  }
+
+  const loadFavoriteEmotes = () => {
+    if (favoriteEmotesCache) return favoriteEmotesCache.map(item => ({ ...item }))
+    try {
+      const parsed = JSON.parse(localStorage.getItem(FAVORITE_EMOTES_KEY) || '[]')
+      if (!Array.isArray(parsed)) {
+        favoriteEmotesCache = []
+        return []
+      }
+      const seen = new Set()
+      const clean = []
+      for (const item of parsed) {
+        const sanitized = sanitizeFavoriteEmote(item)
+        if (!sanitized || seen.has(sanitized.code)) continue
+        seen.add(sanitized.code)
+        clean.push(sanitized)
+        if (clean.length >= MAX_FAVORITE_EMOTES) break
+      }
+      favoriteEmotesCache = clean
+      return clean.map(item => ({ ...item }))
+    } catch (_) {
+      favoriteEmotesCache = favoriteEmotesCache || []
+      return favoriteEmotesCache.map(item => ({ ...item }))
+    }
+  }
+
+  const saveFavoriteEmotes = list => {
+    const seen = new Set()
+    const next = []
+    for (const item of Array.isArray(list) ? list : []) {
+      const sanitized = sanitizeFavoriteEmote(item)
+      if (!sanitized || seen.has(sanitized.code)) continue
+      seen.add(sanitized.code)
+      next.push(sanitized)
+      if (next.length >= MAX_FAVORITE_EMOTES) break
+    }
+    favoriteEmotesCache = next
+    favoriteEmotesRevision++
+    try {
+      localStorage.setItem(FAVORITE_EMOTES_KEY, JSON.stringify(next))
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  const toggleFavoriteEmote = emote => {
+    const current = loadFavoriteEmotes()
+    const code = typeof emote === 'string' ? emote.trim() : String(emote?.code || '').trim()
+    if (!code) return { added: false, list: current }
+    const existingIndex = current.findIndex(item => item.code === code)
+    if (existingIndex !== -1) {
+      const next = current.filter((_, index) => index !== existingIndex)
+      saveFavoriteEmotes(next)
+      return { added: false, list: next }
+    }
+    const sanitized = sanitizeFavoriteEmote(emote)
+    if (!sanitized) return { added: false, list: current }
+    const next = [...current.slice(-(MAX_FAVORITE_EMOTES - 1)), sanitized]
+    saveFavoriteEmotes(next)
+    return { added: true, list: next }
+  }
+
+  const showFavoriteStatus = text => {
+    clearTimeout(favoriteStatusTimer)
+    favoriteStatusTimer = 0
+    if (!text) {
+      lastFavoriteStatus = null
+      return
+    }
+    lastFavoriteStatus = { text, expiresAt: Date.now() + 2000 }
+    favoriteStatusTimer = setTimeout(() => {
+      favoriteStatusTimer = 0
+      lastFavoriteStatus = null
+      syncEmotePickers(true)
+    }, 2000)
+  }
+
+  const extractEmoteFromElement = node => {
+    if (!node || node.nodeType !== 1) return null
+    const btn = node.closest?.('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]')
+    if (!btn || btn.closest?.('.ttc-fav-emotes, [role="tablist"], .emote-picker__tabs, .emote-picker__header')) return null
+    const img = btn.tagName?.toLowerCase() === 'img' ? btn : $('img', btn)
+    if (!img) return null
+    const src = String(img.getAttribute?.('src') || '').trim()
+    const isKnownEmote = Boolean(
+      btn.matches?.('[data-a-target="emote-picker-emote"], .emote-button, .emote-picker__emote-link') ||
+      img.matches?.('.emote-picker__emote-image, .chat-image') ||
+      btn.getAttribute?.('data-a-emote-id') ||
+      btn.getAttribute?.('data-a-emote-name') ||
+      btn.getAttribute?.('data-emote-name') ||
+      /(?:static-cdn\.jtvnw\.net\/emoticons\/|cdn\.7tv\.app\/emote\/|cdn\.betterttv\.net\/emote\/|cdn\.frankerfacez\.com\/emote\/)/i.test(src)
+    )
+    if (!isKnownEmote) return null
+    const code = String(
+      img.getAttribute?.('alt') ||
+      btn.getAttribute?.('data-a-emote-name') ||
+      btn.getAttribute?.('data-emote-name') ||
+      btn.getAttribute?.('aria-label') ||
+      ''
+    ).trim()
+    const srcIdMatch = src.match(/\/emoticons\/v2\/([^/?#]+)\//i)
+    const id = String(
+      btn.getAttribute?.('data-a-emote-id') ||
+      img.getAttribute?.('data-a-emote-id') ||
+      srcIdMatch?.[1] ||
+      ''
+    ).trim()
+    return sanitizeFavoriteEmote({
+      code,
+      id,
+      src,
+      srcset: img.getAttribute?.('srcset') || '',
+    })
+  }
+
+  const findEmoteListHost = picker => {
+    if (!picker) return null
+    const sections = $$('.emote-grid-section, [data-a-target="emote-picker-emote-grid"], [data-test-selector="emote-picker-section"]', picker)
+    const firstSection = sections.find(section => !section.closest?.('.ttc-fav-emotes'))
+    if (firstSection?.parentElement) {
+      return { container: firstSection.parentElement, before: firstSection }
+    }
+    const scrollArea = $('.emote-picker__tab-content, .emote-picker__scrollable-area, [data-a-target="emote-picker-scrollable-area"]', picker)
+    if (scrollArea) {
+      const inner = $('.simplebar-content', scrollArea) || scrollArea
+      return { container: inner, before: inner.firstChild || null }
+    }
+    const buttons = $$('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]', picker)
+    const firstBtn = buttons.find(btn => !btn.closest?.('.ttc-fav-emotes') && extractEmoteFromElement(btn))
+    if (firstBtn) {
+      let host = firstBtn.parentElement
+      let before = firstBtn
+      for (let depth = 0; depth < 2 && host?.parentElement && host.parentElement !== picker; depth++) {
+        before = host
+        host = host.parentElement
+      }
+      if (host) return { container: host, before }
+    }
+    return null
+  }
+
+  const getPickerSearchQuery = picker => {
+    if (!picker) return ''
+    const input = $('input', picker)
+    return normalizeSearch(input?.value || '')
+  }
+
+  const findChatInputHost = picker => {
+    const room = picker?.closest?.('.stream-chat, .chat-room, .chat-input') || document
+    const chatInput = $('.chat-input', room) || room
+    const wysiwyg = $('[data-a-target="chat-wysiwyg-input"]', chatInput)
+    const editable = (wysiwyg && ($('[contenteditable="true"]', wysiwyg) || (wysiwyg.getAttribute?.('contenteditable') === 'true' ? wysiwyg : null))) ||
+      $('[data-slate-editor="true"]', chatInput) ||
+      $('[contenteditable="true"]', chatInput)
+    if (editable && !editable.closest?.('.ttc-panel')) return { type: 'editable', node: editable }
+    const textarea = $('.chat-input__textarea', chatInput)
+    const field = (textarea && ($('textarea', textarea) || $('input', textarea))) ||
+      $('[data-a-target="chat-input"]', chatInput) ||
+      $('textarea', chatInput) ||
+      $('input', chatInput)
+    if (field && !field.closest?.('.ttc-panel')) return { type: 'field', node: field }
+    return null
+  }
+
+  const findSlateEditorInstance = node => {
+    let current = getReactFiber(node)
+    for (let step = 0; step < 25 && current; step++, current = current.return) {
+      for (const cand of [current.memoizedProps?.editor, current.memoizedState, current.stateNode]) {
+        if (cand && typeof cand.insertText === 'function' && Array.isArray(cand.children)) return cand
+      }
+    }
+    return null
+  }
+
+  const computeEmoteInsertionText = (beforeText, code) => {
+    const prefix = beforeText && !/\s$/.test(beforeText) ? ' ' : ''
+    return `${prefix}${code} `
+  }
+
+  const insertEmoteIntoChatInput = (code, picker = null, clickEvent = null) => {
+    const cleanCode = String(code || '').trim()
+    if (!cleanCode) return false
+    if (picker) {
+      for (const candidate of $$('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]', picker)) {
+        if (candidate.closest?.('.ttc-fav-emotes')) continue
+        const extracted = extractEmoteFromElement(candidate)
+        if (extracted && extracted.code === cleanCode) {
+          if (typeof MouseEvent === 'function' && typeof candidate.dispatchEvent === 'function') {
+            candidate.dispatchEvent(new MouseEvent('click', {
+              bubbles: true,
+              cancelable: true,
+              shiftKey: Boolean(clickEvent?.shiftKey),
+            }))
+            return true
+          }
+          if (typeof candidate.click === 'function') {
+            candidate.click()
+            return true
+          }
+          const clickListener = candidate.listeners?.get?.('click')
+          if (typeof clickListener === 'function') {
+            clickListener({ shiftKey: Boolean(clickEvent?.shiftKey) })
+            return true
+          }
+        }
+      }
+    }
+    const target = findChatInputHost(picker)
+    if (!target) return false
+    if (target.type === 'editable') {
+      const editor = target.node
+      editor.focus?.()
+      const currentText = String(editor.textContent || '')
+      const text = computeEmoteInsertionText(currentText, cleanCode)
+      const slateEditor = findSlateEditorInstance(editor)
+      if (slateEditor) {
+        try {
+          slateEditor.insertText(text)
+          return true
+        } catch (_) {}
+      }
+      if (typeof InputEvent === 'function' && typeof editor.dispatchEvent === 'function') {
+        try {
+          editor.dispatchEvent(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          }))
+          if (String(editor.textContent || '') !== currentText) return true
+        } catch (_) {}
+      }
+      if (typeof document.execCommand === 'function') {
+        try {
+          if (document.execCommand('insertText', false, text) || String(editor.textContent || '') !== currentText) {
+            return true
+          }
+        } catch (_) {}
+      }
+      if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function' && typeof editor.dispatchEvent === 'function') {
+        try {
+          const dt = new DataTransfer()
+          dt.setData('text/plain', text)
+          editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+          return true
+        } catch (_) {}
+      }
+      return false
+    }
+    const field = target.node
+    field.focus?.()
+    const value = String(field.value || '')
+    const start = Number.isInteger(field.selectionStart) ? field.selectionStart : value.length
+    const end = Number.isInteger(field.selectionEnd) ? field.selectionEnd : start
+    const insertion = computeEmoteInsertionText(value.slice(0, start), cleanCode)
+    const nextValue = `${value.slice(0, start)}${insertion}${value.slice(end)}`
+    const proto = typeof HTMLTextAreaElement === 'function' && field instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : (typeof HTMLInputElement === 'function' ? HTMLInputElement.prototype : null)
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null
+    if (setter) setter.call(field, nextValue)
+    else field.value = nextValue
+    if (typeof field.setSelectionRange === 'function') {
+      const caret = start + insertion.length
+      try { field.setSelectionRange(caret, caret) } catch (_) {}
+    }
+    if (typeof Event === 'function' && typeof field.dispatchEvent === 'function') {
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    return true
+  }
+
+  const syncNativePickerFavoriteMarks = (picker, favCodes) => {
+    for (const candidate of $$('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]', picker)) {
+      if (candidate.closest?.('.ttc-fav-emotes')) continue
+      const extracted = extractEmoteFromElement(candidate)
+      if (!extracted) continue
+      if (favCodes.has(extracted.code)) candidate.setAttribute('data-ttc-fav', 'true')
+      else candidate.removeAttribute('data-ttc-fav')
+    }
+  }
+
+  const renderFavoritesSection = (picker, force = false) => {
+    if (!picker) return false
+    const searchInput = $('input', picker)
+    if (searchInput && !boundPickerInputs.has(searchInput)) {
+      boundPickerInputs.add(searchInput)
+      searchInput.addEventListener('input', () => renderFavoritesSection(picker, true))
+    }
+    const host = findEmoteListHost(picker)
+    if (!host?.container) return false
+    const favorites = loadFavoriteEmotes()
+    const favCodes = new Set(favorites.map(item => item.code))
+    const query = getPickerSearchQuery(picker)
+    const filtered = query
+      ? favorites.filter(item => normalizeSearch(item.code).includes(query))
+      : favorites
+    const statusText = lastFavoriteStatus && Date.now() < lastFavoriteStatus.expiresAt ? lastFavoriteStatus.text : ''
+    let section = $('.ttc-fav-emotes', picker)
+    const stateKey = `${favoriteEmotesRevision}|${query}|${statusText}`
+    if (!section) {
+      section = element('div', { class: 'ttc-fav-emotes', role: 'region', 'aria-label': '我的最愛貼圖' }, [
+        element('div', { class: 'ttc-fav-header' }, [
+          element('span', { class: 'ttc-fav-title' }, ['★ 我的最愛']),
+          element('span', { class: 'ttc-fav-status', 'aria-live': 'polite' }),
+        ]),
+        element('p', { class: 'ttc-fav-empty' }, ['右鍵點選下方貼圖可加入最愛']),
+        element('div', { class: 'ttc-fav-grid' }),
+      ])
+    }
+    const { container, before } = host
+    const targetBefore = before && before !== section && before.parentElement === container
+      ? before
+      : (container.firstChild && container.firstChild !== section ? container.firstChild : null)
+    if (section.parentElement !== container) {
+      container.insertBefore(section, targetBefore)
+    } else if (before && before.parentElement === container && nextSiblingElement(section) !== before && before !== section) {
+      container.insertBefore(section, before)
+    }
+    syncNativePickerFavoriteMarks(picker, favCodes)
+    if (!force && section._ttcFavStateKey === stateKey) return true
+    section._ttcFavStateKey = stateKey
+    const title = $('.ttc-fav-title', section)
+    if (title) title.textContent = favorites.length > 0 ? `★ 我的最愛（${favorites.length}）` : '★ 我的最愛'
+    const status = $('.ttc-fav-status', section)
+    if (status) status.textContent = statusText
+    const empty = $('.ttc-fav-empty', section)
+    const grid = $('.ttc-fav-grid', section)
+    if (empty) {
+      if (favorites.length === 0) {
+        empty.textContent = '右鍵點選下方貼圖可加入最愛'
+        empty.hidden = false
+        empty.removeAttribute('hidden')
+      } else if (filtered.length === 0) {
+        empty.textContent = '沒有符合搜尋的最愛貼圖'
+        empty.hidden = false
+        empty.removeAttribute('hidden')
+      } else {
+        empty.hidden = true
+        empty.setAttribute('hidden', '')
+      }
+    }
+    if (grid) {
+      grid.replaceChildren()
+      grid.hidden = filtered.length === 0
+      if (filtered.length === 0) grid.setAttribute('hidden', '')
+      else grid.removeAttribute('hidden')
+      for (const emote of filtered) {
+        const imgAttrs = {
+          class: 'ttc-fav-emote-img',
+          src: emote.src,
+          alt: '',
+          loading: 'lazy',
+        }
+        if (emote.srcset) imgAttrs.srcset = emote.srcset
+        const btn = element('button', {
+          type: 'button',
+          class: 'ttc-fav-emote-btn',
+          'data-emote-code': emote.code,
+          'aria-label': `${emote.code}（右鍵移除最愛）`,
+          title: `${emote.code}（左鍵插入／右鍵移除最愛）`,
+        }, [
+          element('img', imgAttrs),
+        ])
+        btn.addEventListener('click', event => insertEmoteIntoChatInput(emote.code, picker, event))
+        grid.appendChild(btn)
+      }
+    }
+    return true
+  }
+
+  const syncEmotePickers = (force = false) => {
+    for (const picker of $$(EMOTE_PICKER_SELECTOR)) {
+      renderFavoritesSection(picker, force)
+    }
+  }
+
+  const scheduleEmotePickerSync = () => {
+    if (favoritePickerSyncFrame) return
+    if (typeof requestAnimationFrame !== 'function') {
+      syncEmotePickers(false)
+      return
+    }
+    favoritePickerSyncFrame = requestAnimationFrame(() => {
+      favoritePickerSyncFrame = 0
+      syncEmotePickers(false)
+    })
+  }
+
+  const handleEmoteContextMenu = event => {
+    const target = event?.target
+    if (!target || target.nodeType !== 1) return
+    const favBtn = target.closest?.('.ttc-fav-emote-btn')
+    if (favBtn) {
+      const code = String(favBtn.getAttribute?.('data-emote-code') || '').trim()
+      if (!code) return
+      event.preventDefault?.()
+      const picker = favBtn.closest?.(EMOTE_PICKER_SELECTOR)
+      toggleFavoriteEmote(code)
+      showFavoriteStatus(`已移除 ${code}`)
+      if (picker) renderFavoritesSection(picker, true)
+      else syncEmotePickers(true)
+      return
+    }
+    const picker = target.closest?.(EMOTE_PICKER_SELECTOR)
+    if (!picker) return
+    const emote = extractEmoteFromElement(target)
+    if (!emote) return
+    event.preventDefault?.()
+    const result = toggleFavoriteEmote(emote)
+    showFavoriteStatus(result.added ? `已加入 ${emote.code}` : `已移除 ${emote.code}`)
+    renderFavoritesSection(picker, true)
+  }
+
   const syncCommunityWatch = (state, { immediate = false } = {}) => {
     if (!state?.history) return
     const channel = state.history.channel || ''
@@ -4130,6 +4838,7 @@
     mounted.host.classList.remove('ttc-host', 'ttc-active')
     mounted.scroller.classList.remove('ttc-source')
     clearVodMentionHighlights(mounted.scroller)
+    clearNativeDeletedMarks(mounted.scroller)
     mounted = null
     syncWatchDocumentTitle(null)
   }
@@ -4388,6 +5097,31 @@
       .ttc-target-list button { flex-shrink: 0; padding: 3px 8px; background: var(--color-background-button-text-hover, #ffffff22); color: inherit; font-size: 11px; }
       .ttc-target-empty, .ttc-target-status { margin: 6px 0 0; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
       .ttc-target-status:empty { display: none; }
+      .ttc-deleted-line > *, .ttc-deleted-message { opacity: 0.68; }
+      .ttc-deleted-line [data-a-target="chat-line-message-body"],
+      .ttc-deleted-line [data-test-selector="message-text"],
+      .ttc-deleted-message > :not(.ttc-time):not(.ttc-reply):not(.ttc-deleted-tag):not(strong):not(img) { text-decoration: line-through; }
+      .ttc-deleted-tag { display: inline-block; margin-left: 6px; padding: 0 4px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 11px; line-height: 1.4; text-decoration: none !important; vertical-align: baseline; }
+      .ttc-fav-emotes { padding: 8px 10px; margin-bottom: 6px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
+      .ttc-fav-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-fav-status { font-size: 11px; font-weight: 400; color: var(--color-text-link, #bf94ff); }
+      .ttc-fav-empty { margin: 4px 0 0; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-fav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(34px, 1fr)); gap: 4px; margin-top: 6px; }
+      .ttc-fav-emote-btn { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 32px; min-block-size: 32px; padding: 3px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
+      .ttc-fav-emote-btn:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.14)); }
+      .ttc-fav-emote-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-fav-emote-img { max-width: 28px; max-height: 28px; object-fit: contain; pointer-events: none; }
+      [data-ttc-fav="true"] { position: relative; }
+      [data-ttc-fav="true"]::after { content: '★'; content: '★' / ''; position: absolute; top: 1px; right: 2px; font-size: 9px; line-height: 1; color: #f59e0b; pointer-events: none; }
+      @media (prefers-contrast: more) {
+        .ttc-deleted-tag, .ttc-fav-emotes { border-color: currentColor; }
+        .ttc-fav-emote-btn:focus-visible { outline: 2px solid currentColor; }
+      }
+      @media (forced-colors: active) {
+        .ttc-deleted-tag { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-fav-emotes { border-bottom-color: ButtonText; }
+        .ttc-fav-emote-btn:focus-visible { outline: 2px solid Highlight; }
+      }
       .right-column--below .chat-room__content > :has(~ [class*="chat-list--"]),
       .right-column--below .chat-room__notifications,
       .right-column--below .chat-room__overlay,
@@ -4397,7 +5131,13 @@
     ;(document.head || document.documentElement).appendChild(style)
     window.addEventListener('storage', event => {
       if (event.key === STORAGE_KEY || event.key === null) syncSettings()
+      if (event.key === FAVORITE_EMOTES_KEY || event.key === null) {
+        favoriteEmotesCache = null
+        favoriteEmotesRevision++
+        syncEmotePickers(true)
+      }
     })
+    document.addEventListener('contextmenu', handleEmoteContextMenu)
     const handleViewportScroll = event => {
       if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
@@ -4412,14 +5152,26 @@
     window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
     document.addEventListener('fullscreenchange', schedulePanelPosition)
     const observer = new MutationObserver(mutations => {
+      if (mutations.some(mutation => {
+        const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
+        if (el?.closest?.('.ttc-fav-emotes')) return false
+        return Boolean(el?.closest?.(EMOTE_PICKER_SELECTOR) ||
+          [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 &&
+            (node.matches?.(EMOTE_PICKER_SELECTOR) || $(EMOTE_PICKER_SELECTOR, node) ||
+              node.matches?.('.emote-grid-section, [data-a-target="emote-picker-emote-grid"], [data-test-selector="emote-picker-section"], [data-a-target="emote-picker-emote"]') ||
+              $('[data-a-target="emote-picker-emote"]', node))))
+      })) {
+        scheduleEmotePickerSync()
+      }
       if (mounted?.button.isConnected && mounted.panel.isConnected &&
         mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
       if (mutations.some(mutation => {
         const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
+        return !element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')
       })) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
+    syncEmotePickers(true)
     window.addEventListener('popstate', scheduleRefresh)
     try {
       const hist = window.history || (typeof history !== 'undefined' ? history : null)

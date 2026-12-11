@@ -28,6 +28,12 @@
   .chat-input__buttons-container button { color: #fff; background: #9147ff; border: 0; border-radius: 999px; padding: 4px 10px; cursor: pointer; }
   .fixture-tools { margin-top: 20px; display: flex; gap: 8px; flex-wrap: wrap; }
   .fixture-overlay { position: fixed; z-index: 2147483647; left: 32px; top: 170px; box-sizing: border-box; width: 320px; height: 220px; padding: 20px; background: #71412d; }
+  .fixture-emote-picker { margin-top: 8px; padding: 8px; border: 1px solid #45454a; border-radius: 6px; background: #1f1f23; }
+  .fixture-emote-picker input { box-sizing: border-box; width: 100%; margin-bottom: 6px; padding: 4px 8px; color: inherit; background: #303034; border: 1px solid #45454a; border-radius: 4px; }
+  .fixture-emote-picker .emote-grid-section { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 4px; }
+  .fixture-emote-picker button[data-a-target="emote-picker-emote"] { padding: 4px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
+  .fixture-emote-picker button[data-a-target="emote-picker-emote"]:hover { background: #ffffff22; }
+  .fixture-emote-picker button[data-a-target="emote-picker-emote"] img { width: 28px; height: 28px; display: block; }
 </style>
 <h2>聊天室測試頁</h2>
 <div class="right-column">
@@ -48,7 +54,18 @@
           <div class="chat-input__textarea"><input aria-label="傳送訊息" placeholder="傳送訊息（測試頁不傳送）"></div>
           <div class="chat-input__buttons-container" data-test-selector="chat-input-buttons-container">
             <span>◆ 0 ○ 43.4萬</span>
-            <span><button type="button">聊天</button></span>
+            <span><button id="emote-picker-toggle" type="button">貼圖</button> <button type="button">聊天</button></span>
+          </div>
+          <div class="fixture-emote-picker" data-a-target="emote-picker" hidden>
+            <input type="search" aria-label="搜尋貼圖" placeholder="搜尋貼圖">
+            <div class="emote-picker__scrollable-area">
+              <div class="emote-grid-section">
+                <button type="button" data-a-target="emote-picker-emote" data-a-emote-id="25" aria-label="Kappa"><img alt="Kappa" src="https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0"></button>
+                <button type="button" data-a-target="emote-picker-emote" data-a-emote-id="305954156" aria-label="PogChamp"><img alt="PogChamp" src="https://static-cdn.jtvnw.net/emoticons/v2/305954156/default/dark/1.0"></button>
+                <button type="button" data-a-target="emote-picker-emote" data-a-emote-id="425618" aria-label="LUL"><img alt="LUL" src="https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0"></button>
+                <button type="button" data-a-target="emote-picker-emote" data-a-emote-id="64138" aria-label="SeemsGood"><img alt="SeemsGood" src="https://static-cdn.jtvnw.net/emoticons/v2/64138/default/dark/1.0"></button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -67,6 +84,7 @@
   <button id="ordinary-reply-excluded">一般用戶回覆排除用戶</button>
   <button id="burst">批次新增 100 則管理員訊息</button>
   <button id="edit-last">修改最後一則訊息</button>
+  <button id="delete-last">模擬刪除最後一則訊息</button>
   <button id="prune">清空原聊天室 DOM</button>
   <button id="remount">重建聊天室</button>
   <button id="navigate">切換頻道</button>
@@ -143,6 +161,21 @@
   document.getElementById('edit-last').onclick = () => {
     const message = scroller().lastElementChild?.querySelector('[data-a-target="chat-line-message-body"]')
     if (message) message.textContent = '已更新的訊息'
+  }
+  document.getElementById('delete-last').onclick = () => {
+    const message = scroller().lastElementChild?.querySelector('[data-a-target="chat-line-message-body"]')
+    if (message) message.textContent = '訊息已刪除'
+  }
+  document.getElementById('emote-picker-toggle').onclick = () => {
+    const picker = document.querySelector('[data-a-target="emote-picker"]')
+    if (picker) picker.hidden = !picker.hidden
+  }
+  for (const btn of document.querySelectorAll('[data-a-target="emote-picker-emote"]')) {
+    btn.addEventListener('click', () => {
+      const input = document.querySelector('.chat-input__textarea input')
+      const code = btn.getAttribute('aria-label') || ''
+      if (input && code) input.value = (input.value && !/\s$/.test(input.value) ? input.value + ' ' : input.value) + code + ' '
+    })
   }
   document.getElementById('prune').onclick = () => scroller().replaceChildren()
   document.getElementById('remount').onclick = () => {
