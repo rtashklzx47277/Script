@@ -173,7 +173,7 @@
         moderators: stored.moderators !== false,
         broadcaster: stored.broadcaster !== false,
         vip: stored.vip !== false,
-        replies: stored.replies !== false,
+        replies: true,
         vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
         watchSound: stored.watchSound !== false,
         watchDesktopNotify: stored.watchDesktopNotify === true,
@@ -202,7 +202,7 @@
       moderators: legacyGlobal?.moderators ?? !entries.some((entry) => entry.moderators === false),
       broadcaster: legacyGlobal?.broadcaster ?? !entries.some((entry) => entry.broadcaster === false),
       vip: legacyGlobal?.vip ?? !entries.some((entry) => entry.vip === false),
-      replies: legacyGlobal?.replies ?? !entries.some((entry) => entry.replies === false),
+      replies: true,
       vodTimeMode: normalizeVodTimeMode(
         legacyGlobal?.vodTimeMode ??
           entries.find((entry) => entry.vodTimeMode === 'broadcast')?.vodTimeMode

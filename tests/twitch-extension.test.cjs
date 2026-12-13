@@ -224,9 +224,22 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.1')
+  assert.equal(manifest.version, '1.0.2')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads', 'notifications'])
   assert.equal(manifest.host_permissions, undefined)
+
+  // Verify no .js file appears in multiple content_scripts blocks (prevents Chromium deduplication)
+  const seenContentScripts = new Set()
+  for (const cs of manifest.content_scripts) {
+    for (const file of cs.js) {
+      assert.equal(
+        seenContentScripts.has(file),
+        false,
+        `Duplicate content script path across blocks: ${file}`
+      )
+      seenContentScripts.add(file)
+    }
+  }
 
   // Verify no legacy CustomEvent cross-world bridge remains in twitch-extension/
   for (const rel of [
@@ -309,7 +322,9 @@ test('shared/config.js normalizes ranges, sanitizes paths, and migrates legacy c
     shroud: { users: ['Bob', 'alice'], excludedUsers: ['Troll1'], watchUsers: ['@ModOne'] },
   })
   assert.equal(chat.moderators, false)
+  assert.equal(chat.replies, true)
   assert.equal(chat.vodTimeMode, 'broadcast')
+  assert.equal(configApi.normalizeChatSettings({ replies: false }).replies, true)
   assert.deepEqual(chat.users, ['alice', 'bob'])
   assert.deepEqual(chat.excludedUsers, ['troll1'])
   assert.deepEqual(chat.watchUsers, ['modone'])
@@ -492,14 +507,11 @@ function createDualWorldHarness({
     clearTimeout: fakeTimers.clearTimeout,
   })
 
-  runScript('shared/config.js', {
+  // Do NOT inject shared/config.js into mainWin (matches real manifest.json MAIN world)
+  runScript('content/main-runtime.js', {
     ...mainWin,
     Date,
     URL,
-  })
-
-  runScript('content/main-runtime.js', {
-    ...mainWin,
     setTimeout: fakeTimers.setTimeout,
     clearTimeout: fakeTimers.clearTimeout,
   })
@@ -1175,13 +1187,17 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
   assert.match(notifyCalls[0].message, /mod_friend/)
   assert.ok(statusCalls.some((s) => s.channel === 'shroud' && s.count === 1))
 
-  // Toggling a chat setting checkbox triggers ext.saveChatSettings
+  // Toggling a chat setting checkbox triggers ext.saveChatSettings, and replies checkbox is removed (always true)
+  assert.equal(doc.querySelector('[name="replies"]'), null)
+  assert.ok(doc.querySelector('[name="broadcaster"]'))
+  assert.ok(doc.querySelector('[name="moderators"]'))
   const vipToggle = doc.querySelector('[name="vip"]')
   assert.ok(vipToggle)
   vipToggle.checked = false
   vipToggle.dispatchEvent({ type: 'change' })
   assert.ok(savedCalls.chatSettings.length >= 1)
   assert.equal(savedCalls.chatSettings.at(-1).vip, false)
+  assert.equal(savedCalls.chatSettings.at(-1).replies, true)
 
   // VOD emote fetch offset fix works while enabled, bypasses when disabled
   currentPath = '/videos/987654'

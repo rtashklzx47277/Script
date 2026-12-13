@@ -584,7 +584,7 @@
     moderators: settings.moderators !== false,
     broadcaster: settings.broadcaster !== false,
     vip: settings.vip !== false,
-    replies: settings.replies !== false,
+    replies: true,
     vodTimeMode: normalizeVodTimeMode(settings.vodTimeMode),
     watchSound: settings.watchSound !== false,
     watchDesktopNotify: settings.watchDesktopNotify === true,
@@ -605,7 +605,7 @@
           moderators: stored.moderators !== false,
           broadcaster: stored.broadcaster !== false,
           vip: stored.vip !== false,
-          replies: stored.replies !== false,
+          replies: true,
           vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
           watchSound: stored.watchSound !== false,
           watchDesktopNotify: stored.watchDesktopNotify === true,
@@ -623,7 +623,7 @@
         moderators: legacyGlobal?.moderators ?? legacyChannel?.moderators ?? !entries.some(entry => entry.moderators === false),
         broadcaster: legacyGlobal?.broadcaster ?? legacyChannel?.broadcaster ?? !entries.some(entry => entry.broadcaster === false),
         vip: legacyGlobal?.vip ?? legacyChannel?.vip ?? !entries.some(entry => entry.vip === false),
-        replies: legacyGlobal?.replies ?? legacyChannel?.replies ?? !entries.some(entry => entry.replies === false),
+        replies: true,
         vodTimeMode: normalizeVodTimeMode(legacyGlobal?.vodTimeMode ?? legacyChannel?.vodTimeMode ?? entries.find(entry => entry.vodTimeMode === 'broadcast')?.vodTimeMode),
         watchSound: true,
         watchDesktopNotify: false,
@@ -642,7 +642,7 @@
       moderators: history.settings.moderators !== false,
       broadcaster: history.settings.broadcaster !== false,
       vip: history.settings.vip !== false,
-      replies: history.settings.replies !== false,
+      replies: true,
       vodTimeMode: normalizeVodTimeMode(history.settings.vodTimeMode),
       watchSound: history.settings.watchSound !== false,
       watchDesktopNotify: history.settings.watchDesktopNotify === true,
@@ -4956,10 +4956,6 @@
               element('input', { type: 'checkbox', id: 'ttc-role-vip', name: 'vip' }),
               element('label', { for: 'ttc-role-vip' }, ['VIP']),
             ]),
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-role-replies', name: 'replies' }),
-              element('label', { for: 'ttc-role-replies' }, ['回覆篩選目標']),
-            ]),
           ]),
           element('div', { class: 'ttc-target-modes', role: 'group', 'aria-label': '帳號篩選方式' }, [
             element('button', { type: 'button', class: 'ttc-mode-include' }, ['＋ 包含']),
@@ -5049,12 +5045,10 @@
     const moderators = $('[name="moderators"]', panel)
     const broadcaster = $('[name="broadcaster"]', panel)
     const vip = $('[name="vip"]', panel)
-    const replies = $('[name="replies"]', panel)
     const users = $('[name="users"]', panel)
     moderators.checked = state.history.settings.moderators
     broadcaster.checked = state.history.settings.broadcaster
     vip.checked = state.history.settings.vip
-    replies.checked = state.history.settings.replies
     state.status = $('.ttc-target-status', panel)
     state.targetMode = 'include'
     const listEqual = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]))
@@ -5092,8 +5086,8 @@
     $('.ttc-vod-time-offset', panel).addEventListener('click', () => setVodTimeMode('offset'))
     $('.ttc-vod-time-broadcast', panel).addEventListener('click', () => setVodTimeMode('broadcast'))
     const applyRoles = () => state.updateSettings({ ...state.history.settings,
-      moderators: moderators.checked, broadcaster: broadcaster.checked, vip: vip.checked, replies: replies.checked })
-    for (const input of [moderators, broadcaster, vip, replies]) input.addEventListener('change', applyRoles)
+      moderators: moderators.checked, broadcaster: broadcaster.checked, vip: vip.checked, replies: true })
+    for (const input of [moderators, broadcaster, vip]) input.addEventListener('change', applyRoles)
     $('.ttc-users', panel).addEventListener('submit', event => {
       event.preventDefault()
       const mode = state.targetMode === 'exclude' || state.targetMode === 'watch' ? state.targetMode : 'include'
@@ -5356,8 +5350,6 @@
     $('[name="moderators"]', panel).checked = history.settings.moderators
     $('[name="broadcaster"]', panel).checked = history.settings.broadcaster
     $('[name="vip"]', panel).checked = history.settings.vip
-    const repliesInput = $('[name="replies"]', panel)
-    if (repliesInput) repliesInput.checked = history.settings.replies
     const watchSoundInput = $('[name="watch-sound"]', panel)
     if (watchSoundInput) watchSoundInput.checked = history.settings.watchSound !== false
     const watchDesktopInput = $('[name="watch-desktop-notify"]', panel)
