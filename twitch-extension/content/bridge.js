@@ -8,8 +8,9 @@
   if (!configApi) return
 
   const {
-    EVENT_TO_BRIDGE,
-    EVENT_TO_MAIN,
+    BRIDGE_CHANNEL,
+    BRIDGE_DIR_TO_MAIN,
+    BRIDGE_DIR_TO_BRIDGE,
     LOCAL_STORAGE_KEYS,
     STORAGE_KEYS,
     DEFAULT_EXT_CONFIG,
@@ -29,12 +30,20 @@
 
   const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
+  const getTargetOrigin = () =>
+    typeof location !== 'undefined' && location.origin && location.origin !== 'null'
+      ? location.origin
+      : '*'
+
   const sendToMain = (payload) => {
     try {
-      document.dispatchEvent(
-        new CustomEvent(EVENT_TO_MAIN, {
-          detail: JSON.stringify(payload),
-        })
+      window.postMessage(
+        {
+          __twitchTweaksBridge: BRIDGE_CHANNEL,
+          direction: BRIDGE_DIR_TO_MAIN,
+          payload,
+        },
+        getTargetOrigin()
       )
     } catch (_) {}
   }
@@ -122,6 +131,7 @@
     } catch (_) {}
     try {
       localData = await chrome.storage.local.get([
+        STORAGE_KEYS.extConfigFallback,
         STORAGE_KEYS.chatSettingsFallback,
         STORAGE_KEYS.pinnedStreamersFallback,
         STORAGE_KEYS.favoriteEmotes,
@@ -130,7 +140,13 @@
     } catch (_) {}
 
     const migratedKeys = []
-    snapshot.extConfig = normalizeExtConfig(syncData?.[STORAGE_KEYS.extConfig])
+    const extEntry = readSyncWithFallback(
+      syncData,
+      localData,
+      STORAGE_KEYS.extConfig,
+      STORAGE_KEYS.extConfigFallback
+    )
+    snapshot.extConfig = normalizeExtConfig(extEntry.value)
 
     const chatEntry = readSyncWithFallback(
       syncData,
@@ -225,13 +241,17 @@
     }
   }
 
-  document.addEventListener(EVENT_TO_BRIDGE, (event) => {
-    let payload
-    try {
-      payload = typeof event?.detail === 'string' ? JSON.parse(event.detail) : null
-    } catch (_) {
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return
+    const data = event.data
+    if (
+      !data ||
+      data.__twitchTweaksBridge !== BRIDGE_CHANNEL ||
+      data.direction !== BRIDGE_DIR_TO_BRIDGE
+    ) {
       return
     }
+    const payload = data.payload
     if (!payload || typeof payload !== 'object') return
 
     const { type, requestId } = payload
@@ -346,11 +366,20 @@
         if (!changes || typeof changes !== 'object') return
         const changedKeys = []
 
-        if (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfig)) {
-          const next = normalizeExtConfig(changes[STORAGE_KEYS.extConfig].newValue)
-          if (!jsonEqual(snapshot.extConfig, next)) {
-            snapshot.extConfig = next
-            changedKeys.push('extConfig')
+        if (
+          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfig)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfigFallback))
+        ) {
+          const change =
+            areaName === 'sync'
+              ? changes[STORAGE_KEYS.extConfig]
+              : changes[STORAGE_KEYS.extConfigFallback]
+          if (change && change.newValue !== undefined) {
+            const next = normalizeExtConfig(change.newValue)
+            if (!jsonEqual(snapshot.extConfig, next)) {
+              snapshot.extConfig = next
+              changedKeys.push('extConfig')
+            }
           }
         }
 

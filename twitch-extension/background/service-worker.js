@@ -52,9 +52,19 @@
 
   const handleInstalled = async () => {
     try {
-      const stored = await chrome.storage.sync.get([STORAGE_KEYS.extConfig])
-      if (stored?.[STORAGE_KEYS.extConfig] === undefined) {
-        await chrome.storage.sync.set({ [STORAGE_KEYS.extConfig]: { ...DEFAULT_EXT_CONFIG } })
+      const [syncStored, localStored] = await Promise.all([
+        chrome.storage.sync.get([STORAGE_KEYS.extConfig]),
+        chrome.storage.local.get([STORAGE_KEYS.extConfigFallback]),
+      ])
+      if (
+        syncStored?.[STORAGE_KEYS.extConfig] === undefined &&
+        localStored?.[STORAGE_KEYS.extConfigFallback] === undefined
+      ) {
+        try {
+          await chrome.storage.sync.set({ [STORAGE_KEYS.extConfig]: { ...DEFAULT_EXT_CONFIG } })
+        } catch (_) {
+          await chrome.storage.local.set({ [STORAGE_KEYS.extConfigFallback]: { ...DEFAULT_EXT_CONFIG } })
+        }
       }
     } catch (error) {
       console.warn('[Twitch Tweaks] onInstalled init failed:', error)

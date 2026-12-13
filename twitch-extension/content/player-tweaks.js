@@ -1596,6 +1596,10 @@
           hideTooltip(player)
         }
       }
+      for (const slot of $$('[data-twitch-player-tweaks-slot="live-catchup"]', player)) {
+        slot.hidden = true
+        slot.setAttribute?.('hidden', '')
+      }
       return
     }
 
@@ -2064,6 +2068,17 @@
         stopLiveCatchup(player, '', true)
       } else {
         runLiveCatchupStep(player)
+      }
+    }
+    if (!cfg.playerEnabled || !cfg.wheelVolumeEnabled) {
+      for (const player of $$(PLAYER_SELECTOR)) {
+        const state = playerStates.get(player)
+        if (state) {
+          clearTimeout(state.volumeBarTimer)
+          state.volumeBarTimer = 0
+          state.persistentBarText = ''
+          if (state.volumeBar) state.volumeBar.dataset.visible = 'false'
+        }
       }
     }
     if (!cfg.playerEnabled) {

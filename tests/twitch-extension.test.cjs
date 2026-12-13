@@ -224,8 +224,21 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
+  assert.equal(manifest.version, '1.0.1')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads', 'notifications'])
   assert.equal(manifest.host_permissions, undefined)
+
+  // Verify no legacy CustomEvent cross-world bridge remains in twitch-extension/
+  for (const rel of [
+    'shared/config.js',
+    'content/bridge.js',
+    'content/main-runtime.js',
+  ]) {
+    const src = fs.readFileSync(path.join(EXT_DIR, rel), 'utf8')
+    assert.equal(src.includes('CustomEvent'), false, `${rel} should not use CustomEvent`)
+    assert.equal(src.includes('EVENT_TO_MAIN'), false, `${rel} should not use EVENT_TO_MAIN`)
+    assert.equal(src.includes('EVENT_TO_BRIDGE'), false, `${rel} should not use EVENT_TO_BRIDGE`)
+  }
 
   // Verify service worker and popup exist
   assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.background.service_worker)))
@@ -433,40 +446,39 @@ function createDualWorldHarness({
     removeItem: (k) => localMap.delete(k),
   }
 
-  const docListeners = new Map()
-  const docMock = {
-    addEventListener: (type, fn) => {
-      if (!docListeners.has(type)) docListeners.set(type, new Set())
-      docListeners.get(type).add(fn)
-    },
-    dispatchEvent: (evt) => {
-      const set = docListeners.get(evt.type)
-      if (set) {
-        for (const fn of [...set]) fn(evt)
-      }
-      return true
-    },
-  }
+  const mainMessageListeners = new Set()
+  const bridgeMessageListeners = new Set()
 
-  class CustomEventMock {
-    constructor(type, init = {}) {
-      this.type = type
-      this.detail = init.detail
-    }
+  const broadcastMessage = (data) => {
+    const cloned = data === undefined ? undefined : JSON.parse(JSON.stringify(data))
+    queueMicrotask(() => {
+      for (const fn of [...mainMessageListeners]) {
+        fn({ data: structuredClone(cloned), source: mainWin, origin: 'https://www.twitch.tv' })
+      }
+      for (const fn of [...bridgeMessageListeners]) {
+        fn({ data: structuredClone(cloned), source: bridgeWin, origin: 'https://www.twitch.tv' })
+      }
+    })
   }
 
   const mainWin = {
     localStorage: localStorageMock,
-    CustomEvent: CustomEventMock,
-    document: docMock,
+    location: { origin: 'https://www.twitch.tv', href: 'https://www.twitch.tv/shroud' },
+    addEventListener: (type, fn) => {
+      if (type === 'message') mainMessageListeners.add(fn)
+    },
+    postMessage: (data) => broadcastMessage(data),
   }
   mainWin.window = mainWin
   mainWin.globalThis = mainWin
 
   const bridgeWin = {
     localStorage: localStorageMock,
-    CustomEvent: CustomEventMock,
-    document: docMock,
+    location: { origin: 'https://www.twitch.tv', href: 'https://www.twitch.tv/shroud' },
+    addEventListener: (type, fn) => {
+      if (type === 'message') bridgeMessageListeners.add(fn)
+    },
+    postMessage: (data) => broadcastMessage(data),
     chrome,
     __TWITCH_TWEAKS_CONFIG__: configApi,
   }
@@ -492,7 +504,7 @@ function createDualWorldHarness({
     clearTimeout: fakeTimers.clearTimeout,
   })
 
-  return { mainWin, bridgeWin, localMap, docMock, fakeTimers }
+  return { mainWin, bridgeWin, localMap, mainMessageListeners, bridgeMessageListeners, fakeTimers }
 }
 
 test('bridge migrates legacy localStorage once, restores cleared localStorage, and falls back on sync quota', async () => {
@@ -547,23 +559,59 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
     1
   )
 
-  // Live storage.onChanged propagates extConfig to main-runtime without reload
+  // Live storage.onChanged propagates extConfig (including unchecks) to main-runtime without reload
   const observed = []
-  harness2.mainWin.__twitchTweaksExt.onConfigChange((cfg) => observed.push(cfg.vodClockFormat))
+  const observedPlayerEnabled = []
+  harness2.mainWin.__twitchTweaksExt.onConfigChange((cfg) => {
+    observed.push(cfg.vodClockFormat)
+    observedPlayerEnabled.push(cfg.playerEnabled)
+  })
   await chrome.storage.sync.set({
-    [configApi.STORAGE_KEYS.extConfig]: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 4 },
+    [configApi.STORAGE_KEYS.extConfig]: {
+      ...configApi.DEFAULT_EXT_CONFIG,
+      vodClockFormat: 4,
+      playerEnabled: false,
+    },
   })
   await flushMicrotasks()
   assert.deepEqual(observed, [4])
+  assert.deepEqual(observedPlayerEnabled, [false])
 
-  // Sync quota error falls back to chrome.storage.local
+  // Foreign message events (wrong source or missing channel marker) must be ignored
+  for (const fn of harness2.mainMessageListeners) {
+    fn({
+      source: {},
+      data: {
+        __twitchTweaksBridge: configApi.BRIDGE_CHANNEL,
+        direction: configApi.BRIDGE_DIR_TO_MAIN,
+        payload: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 6 } },
+      },
+    })
+    fn({
+      source: harness2.mainWin,
+      data: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 6 } },
+    })
+  }
+  await flushMicrotasks()
+  assert.equal(harness2.mainWin.__twitchTweaksExt.getConfig().vodClockFormat, 4)
+
+  // Sync quota error falls back to chrome.storage.local for both pinnedStreamers and extConfig
   chrome.storage.sync.setFailOnSet(true)
   harness2.mainWin.__twitchTweaksExt.savePinnedStreamers(['fallback_pin'])
+  await chrome.storage.local.set({
+    [configApi.STORAGE_KEYS.extConfigFallback]: {
+      ...configApi.DEFAULT_EXT_CONFIG,
+      vodClockFormat: 5,
+      chatEnabled: false,
+    },
+  })
   await flushMicrotasks()
   assert.deepEqual(
     plain(chrome.storage.local._store.get(configApi.STORAGE_KEYS.pinnedStreamersFallback)),
     ['fallback_pin']
   )
+  assert.equal(harness2.mainWin.__twitchTweaksExt.getConfig().vodClockFormat, 5)
+  assert.equal(harness2.mainWin.__twitchTweaksExt.getConfig().chatEnabled, false)
 
   // Screenshot preparation round-trip & timeout fallback
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -816,10 +864,13 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
   assert.match(clockEl.textContent, /^\(Sun 13\/12\/2026 10:00:10\)$/)
   assert.ok(Math.abs(gainNodeRef.gain.value - 1.1) < 1e-9)
 
-  // Disable wheelVolumeEnabled resets gain to 1 without disconnecting audio
+  // Disable wheelVolumeEnabled resets gain to 1 without disconnecting audio and hides volume bar
+  const volumeBarEl = player.querySelector('.twitch-player-tweaks-volume-bar')
+  assert.equal(volumeBarEl.dataset.visible, 'true')
   extCfg = { ...extCfg, wheelVolumeEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(gainNodeRef.gain.value, 1)
+  assert.equal(volumeBarEl.dataset.visible, 'false')
 
   // Disable screenshotEnabled removes screenshot slot, re-enable restores it
   extCfg = { ...extCfg, screenshotEnabled: false }

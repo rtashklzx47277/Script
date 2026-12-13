@@ -1,8 +1,9 @@
 ;(() => {
   'use strict'
 
-  const EVENT_TO_BRIDGE = 'twitch-tweaks:to-bridge'
-  const EVENT_TO_MAIN = 'twitch-tweaks:to-main'
+  const BRIDGE_CHANNEL = 'twitch-tweaks-bridge-v1'
+  const BRIDGE_DIR_TO_MAIN = 'to-main'
+  const BRIDGE_DIR_TO_BRIDGE = 'to-bridge'
 
   const LOCAL_STORAGE_KEYS = Object.freeze({
     chatSettings: 'twitch-live-chat-tweaks-settings-v1',
@@ -12,6 +13,7 @@
 
   const STORAGE_KEYS = Object.freeze({
     extConfig: 'extConfig',
+    extConfigFallback: 'extConfigFallback',
     chatSettings: 'chatSettings',
     pinnedStreamers: 'pinnedStreamers',
     favoriteEmotes: 'favoriteEmotes',
@@ -304,8 +306,9 @@
   }
 
   const api = Object.freeze({
-    EVENT_TO_BRIDGE,
-    EVENT_TO_MAIN,
+    BRIDGE_CHANNEL,
+    BRIDGE_DIR_TO_MAIN,
+    BRIDGE_DIR_TO_BRIDGE,
     LOCAL_STORAGE_KEYS,
     STORAGE_KEYS,
     SESSION_KEYS,

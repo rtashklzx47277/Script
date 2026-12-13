@@ -7,8 +7,9 @@
   if (!configApi) return
 
   const {
-    EVENT_TO_BRIDGE,
-    EVENT_TO_MAIN,
+    BRIDGE_CHANNEL,
+    BRIDGE_DIR_TO_MAIN,
+    BRIDGE_DIR_TO_BRIDGE,
     DEFAULT_EXT_CONFIG,
     normalizeExtConfig,
     normalizeChatSettings,
@@ -32,12 +33,20 @@
 
   const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
+  const getTargetOrigin = () =>
+    typeof location !== 'undefined' && location.origin && location.origin !== 'null'
+      ? location.origin
+      : '*'
+
   const sendToBridge = (payload) => {
     try {
-      document.dispatchEvent(
-        new CustomEvent(EVENT_TO_BRIDGE, {
-          detail: JSON.stringify(payload),
-        })
+      window.postMessage(
+        {
+          __twitchTweaksBridge: BRIDGE_CHANNEL,
+          direction: BRIDGE_DIR_TO_BRIDGE,
+          payload,
+        },
+        getTargetOrigin()
       )
       return true
     } catch (_) {
@@ -53,13 +62,17 @@
     entry.resolve(result)
   }
 
-  document.addEventListener(EVENT_TO_MAIN, (event) => {
-    let payload
-    try {
-      payload = typeof event?.detail === 'string' ? JSON.parse(event.detail) : null
-    } catch (_) {
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return
+    const data = event.data
+    if (
+      !data ||
+      data.__twitchTweaksBridge !== BRIDGE_CHANNEL ||
+      data.direction !== BRIDGE_DIR_TO_MAIN
+    ) {
       return
     }
+    const payload = data.payload
     if (!payload || typeof payload !== 'object') return
 
     if (payload.type === 'BRIDGE_RESPONSE') {

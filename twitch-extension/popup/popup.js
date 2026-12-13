@@ -198,8 +198,12 @@
       extConfig = normalizeExtConfig(nextConfig)
       syncDisabledStates()
       try {
-        await chrome.storage.sync.set({ [STORAGE_KEYS.extConfig]: extConfig })
-        setStatus(msg)
+        const target = await writeSyncWithFallback(
+          STORAGE_KEYS.extConfig,
+          STORAGE_KEYS.extConfigFallback,
+          extConfig
+        )
+        setStatus(target === 'failed' ? '儲存設定失敗。' : msg)
       } catch (_) {
         setStatus('儲存設定失敗。')
       }
@@ -249,6 +253,7 @@
       } catch (_) {}
       try {
         localData = await chrome.storage.local.get([
+          STORAGE_KEYS.extConfigFallback,
           STORAGE_KEYS.chatSettingsFallback,
           STORAGE_KEYS.pinnedStreamersFallback,
           STORAGE_KEYS.favoriteEmotes,
@@ -256,7 +261,13 @@
         ])
       } catch (_) {}
 
-      extConfig = normalizeExtConfig(syncData?.[STORAGE_KEYS.extConfig])
+      const rawExtConfig = readSyncWithFallback(
+        syncData,
+        localData,
+        STORAGE_KEYS.extConfig,
+        STORAGE_KEYS.extConfigFallback
+      )
+      extConfig = normalizeExtConfig(rawExtConfig)
       const rawChat = readSyncWithFallback(
         syncData,
         localData,
@@ -366,9 +377,18 @@
     try {
       chrome.storage?.onChanged?.addListener((changes, areaName) => {
         let updated = false
-        if (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfig)) {
-          extConfig = normalizeExtConfig(changes[STORAGE_KEYS.extConfig].newValue)
-          updated = true
+        if (
+          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfig)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfigFallback))
+        ) {
+          const change =
+            areaName === 'sync'
+              ? changes[STORAGE_KEYS.extConfig]
+              : changes[STORAGE_KEYS.extConfigFallback]
+          if (change && change.newValue !== undefined) {
+            extConfig = normalizeExtConfig(change.newValue)
+            updated = true
+          }
         }
         if (
           (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettings)) ||
