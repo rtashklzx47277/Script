@@ -224,7 +224,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.4')
+  assert.equal(manifest.version, '1.0.5')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1215,6 +1215,45 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.ok(doc.querySelector('.ttc-watch-refresh'))
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
+
+  // Style A message panel + segmented view switcher + inline search clear button
+  const viewSwitch = doc.querySelector('.ttc-view-switch')
+  const viewMsgsBtn = doc.querySelector('.ttc-view-messages')
+  const viewTargetsBtn = doc.querySelector('.ttc-target-summary')
+  const targetSettingsEl = doc.querySelector('.ttc-targets')
+  const msgSearchWrap = doc.querySelector('.ttc-message-search')
+  const msgSearchInput = doc.querySelector('[name="search-messages"]')
+  const msgSearchClear = doc.querySelector('.ttc-search-clear')
+  assert.ok(viewSwitch && viewMsgsBtn && viewTargetsBtn && msgSearchClear)
+  assert.equal(viewMsgsBtn.textContent, '篩選訊息')
+  assert.equal(viewTargetsBtn.textContent, '目標設定')
+  assert.equal(viewMsgsBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(viewTargetsBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(targetSettingsEl.hidden, true)
+  assert.equal(msgSearchClear.hidden, true)
+
+  viewTargetsBtn.dispatchEvent({ type: 'click' })
+  assert.equal(targetSettingsEl.hidden, false)
+  assert.equal(msgSearchWrap.hidden, true)
+  assert.equal(viewTargetsBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(viewTargetsBtn.getAttribute('aria-expanded'), 'true')
+  assert.equal(viewMsgsBtn.getAttribute('aria-pressed'), 'false')
+
+  viewMsgsBtn.dispatchEvent({ type: 'click' })
+  assert.equal(targetSettingsEl.hidden, true)
+  assert.equal(msgSearchWrap.hidden, false)
+  assert.equal(viewMsgsBtn.getAttribute('aria-pressed'), 'true')
+
+  msgSearchInput.value = 'raiki'
+  msgSearchInput.dispatchEvent({ type: 'input' })
+  assert.equal(msgSearchClear.hidden, false)
+  msgSearchClear.dispatchEvent({ type: 'click' })
+  assert.equal(msgSearchInput.value, '')
+  assert.equal(msgSearchClear.hidden, true)
+
+  assert.match(styleEl.textContent, /\.ttc-view-switch\s*\{/)
+  assert.match(styleEl.textContent, /\.ttc-panel \.ttc-latest\s*\{[^}]*border-radius:\s*999px;/)
+  assert.match(styleEl.textContent, /\.ttc-replies-toggle\s*\{[^}]*border-radius:\s*999px;/)
 
   // Toggling chat role checkboxes (Style B + Verified) persists settings, and replies checkbox is removed
   assert.equal(doc.querySelector('[name="replies"]'), null)

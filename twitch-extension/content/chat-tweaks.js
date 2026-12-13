@@ -3555,6 +3555,10 @@
     banner.hidden = false
   }
 
+  const syncMessageSearchClear = state => {
+    if (state?.messageSearchClear) state.messageSearchClear.hidden = !(state.messageSearch?.value)
+  }
+
   const syncWatchBarActive = state => {
     if (!state?.watchBar) return
     const currentSearch = normalizeSearch(state.history?.search)
@@ -3605,6 +3609,7 @@
           const nextQuery = normalizeSearch(state.history.search) === item.login ? '' : item.login
           state.history.search = nextQuery
           if (state.messageSearch) state.messageSearch.value = nextQuery
+          syncMessageSearchClear(state)
           state.readerScrollIntent = false
           state.history.follow = true
           renderCommunityWatchBadge(state)
@@ -4795,6 +4800,7 @@
     }
     if (enabled) {
       if (state.messageSearch) state.messageSearch.value = state.history.search || ''
+      syncMessageSearchClear(state)
       const savedAnchor = !state.history.follow ? state.savedReaderAnchor : null
       state.savedReaderAnchor = null
       if (state.history.follow) {
@@ -4889,12 +4895,16 @@
     const panel = element('section', { class: 'ttc-panel', 'aria-label': '指定用戶聊天室' }, [
       element('div', { class: 'ttc-toolbar' }, [
         element('div', { class: 'ttc-options' }, [
-          element('button', {
-            type: 'button',
-            class: 'ttc-target-summary',
-            'aria-controls': 'ttc-target-settings',
-            'aria-expanded': 'false',
-          }, ['目標用戶']),
+          element('div', { class: 'ttc-view-switch', role: 'group', 'aria-label': '面板檢視切換' }, [
+            element('button', { type: 'button', class: 'ttc-view-messages', 'aria-pressed': 'true' }, ['篩選訊息']),
+            element('button', {
+              type: 'button',
+              class: 'ttc-target-summary',
+              'aria-controls': 'ttc-target-settings',
+              'aria-expanded': 'false',
+              'aria-pressed': 'false',
+            }, ['目標設定']),
+          ]),
           element('div', {
             class: 'ttc-vod-time-modes',
             role: 'group',
@@ -4909,6 +4919,9 @@
         element('div', { class: 'ttc-watch-bar', 'aria-label': '社群監控在線名單', hidden: '' }),
         element('search', { class: 'ttc-message-search' }, [
           element('label', { class: 'ttc-visually-hidden', for: 'ttc-input-search-messages' }, ['搜尋聊天紀錄']),
+          svgElement('svg', { class: 'ttc-search-icon', width: '14', height: '14', viewBox: '0 0 20 20', 'aria-hidden': 'true' }, [
+            svgElement('path', { fill: 'currentColor', 'fill-rule': 'evenodd', 'clip-rule': 'evenodd', d: 'M8.5 3a5.5 5.5 0 1 0 3.473 9.765l3.631 3.631a.75.75 0 1 0 1.06-1.06l-3.63-3.632A5.5 5.5 0 0 0 8.5 3ZM4.5 8.5a4 4 0 1 1 8 0 4 4 0 0 1-8 0Z' }),
+          ]),
           element('input', {
             id: 'ttc-input-search-messages',
             type: 'search',
@@ -4919,6 +4932,13 @@
             autocapitalize: 'none',
             spellcheck: 'false',
           }),
+          element('button', {
+            type: 'button',
+            class: 'ttc-search-clear',
+            'aria-label': '清除搜尋',
+            title: '清除搜尋',
+            hidden: '',
+          }, ['×']),
         ]),
         element('div', { class: 'ttc-targets', id: 'ttc-target-settings', hidden: '' }, [
           element('div', { class: 'ttc-roles' }, [
@@ -5011,18 +5031,33 @@
     state.watchBar = $('.ttc-watch-bar', panel)
     state.latest = $('.ttc-latest', panel)
     state.messageSearch = $('[name="search-messages"]', panel)
+    state.messageSearchClear = $('.ttc-search-clear', panel)
     state.messageSearch.value = state.history.search || ''
+    syncMessageSearchClear(state)
     state.messageSearch.addEventListener('input', () => {
       state.history.search = state.messageSearch.value
       state.readerScrollIntent = false
       state.history.follow = true
       syncWatchBarActive(state)
+      syncMessageSearchClear(state)
       clearTimeout(state.searchTimer)
       state.searchTimer = 0
       if (!state.history.enabled) return
       const run = () => renderMessages(state, true)
       if (!state.history.search.trim() || state.history.messages.length <= 1000) run()
       else state.searchTimer = setTimeout(() => { state.searchTimer = 0; if (mounted === state && state.history.enabled) run() }, 120)
+    })
+    state.messageSearchClear?.addEventListener('click', () => {
+      state.messageSearch.value = ''
+      state.history.search = ''
+      state.readerScrollIntent = false
+      state.history.follow = true
+      clearTimeout(state.searchTimer)
+      state.searchTimer = 0
+      syncWatchBarActive(state)
+      syncMessageSearchClear(state)
+      if (state.history.enabled) renderMessages(state, true)
+      state.messageSearch.focus?.()
     })
     const moderators = $('[name="moderators"]', panel)
     const broadcaster = $('[name="broadcaster"]', panel)
@@ -5105,14 +5140,18 @@
     $('[name="search-users"]', panel).addEventListener('input', () => renderTargets(state))
     const targetSettings = $('.ttc-targets', panel)
     const targetButton = $('.ttc-target-summary', panel)
+    const messagesButton = $('.ttc-view-messages', panel)
     const setTargetsOpen = open => {
       targetSettings.hidden = !open
       targetButton.setAttribute('aria-expanded', String(open))
+      targetButton.setAttribute('aria-pressed', String(open))
+      messagesButton?.setAttribute('aria-pressed', String(!open))
       panel.classList.toggle('ttc-managing', open)
       $('.ttc-message-search', panel).hidden = open
     }
     state.setTargetsOpen = setTargetsOpen
-    targetButton.addEventListener('click', () => setTargetsOpen(targetSettings.hidden))
+    messagesButton?.addEventListener('click', () => setTargetsOpen(false))
+    targetButton.addEventListener('click', () => setTargetsOpen(true))
     setTargetsOpen(false)
     renderTargets(state)
     renderVodTimeMode(state)
@@ -5337,10 +5376,20 @@
       .ttc-active > .ttc-source, .ttc-active.ttc-source { visibility: hidden; pointer-events: none; }
       .ttc-panel { position: absolute; inset: 0; z-index: 2147483647; visibility: visible; pointer-events: auto; display: flex; flex-direction: column; box-sizing: border-box; min-height: 0; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: var(--color-text-base, #efeff1); background: var(--color-background-base, #18181b); font-size: 13px; }
       .ttc-panel [hidden]:not([hidden="until-found" i]), .ttc-panel[hidden] { display: none !important; }
-      .ttc-toolbar { flex: 0 0 auto; padding: 10px; border-bottom: 1px solid var(--color-border-base, #ffffff22); }
+      .ttc-toolbar { flex: 0 0 auto; padding: 10px 10px 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); }
       .ttc-options { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; font-size: 12px; }
-      .ttc-message-search { display: block; margin-top: 8px; }
-      .ttc-message-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font: inherit; }
+      .ttc-view-switch { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 6px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); }
+      .ttc-panel .ttc-view-switch button { display: inline-flex; align-items: center; justify-content: center; padding: 3px 8px; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ttc-panel .ttc-view-switch button:hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+      .ttc-panel .ttc-view-switch button[aria-pressed="true"] { color: #fff; background: #9147ff; }
+      .ttc-managing .ttc-vod-time-modes { display: none !important; }
+      .ttc-message-search { position: relative; display: flex; align-items: center; margin-top: 8px; }
+      .ttc-search-icon { position: absolute; inset-inline-start: 8px; width: 14px; height: 14px; color: var(--color-text-alt-2, #adadb8); pointer-events: none; }
+      .ttc-message-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 28px; padding: 4px 26px 4px 28px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 6px; color: inherit; background: transparent; font: inherit; font-size: 12px; }
+      .ttc-message-search input[type="search"]::-webkit-search-cancel-button { display: none; }
+      .ttc-message-search input[type="search"]:focus { border-color: #9147ff; }
+      .ttc-panel .ttc-search-clear { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 14px; line-height: 1; cursor: pointer; }
+      .ttc-panel .ttc-search-clear:hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.12)); }
       .ttc-managing .ttc-message-search { display: none; }
       .ttc-roles { display: flex; align-items: center; justify-content: space-between; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; flex-shrink: 0; padding: 6px 0; margin-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
       .ttc-roles::-webkit-scrollbar { display: none; }
@@ -5359,7 +5408,7 @@
       .ttc-role[data-role="verified"] .ttc-role-dot::after { content: '✓'; content: '✓' / ''; font-size: 7.5px; font-weight: 700; line-height: 1; color: var(--color-background-base, #18181b); opacity: 0.7; }
       .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot { background: #9147ff; }
       .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot::after { color: #ffffff; opacity: 1; }
-      .ttc-count { margin-left: auto; flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-count { margin-left: auto; flex-shrink: 0; padding: 2px 7px; border-radius: 4px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 11px; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--color-text-alt-2, #adadb8); }
       .ttc-users { display: flex; align-items: center; gap: 6px; }
       .ttc-users label { white-space: nowrap; }
       .ttc-users input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font-size: 12px; }
@@ -5367,9 +5416,9 @@
       .ttc-users input, .ttc-users button[type="submit"] { box-sizing: border-box; height: 30px; font: inherit; }
       .ttc-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; font-weight: 600; line-height: 1; }
       .ttc-users button[type="submit"]:hover { background: #772ce8; }
-      .ttc-empty { padding: 16px 12px; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-empty { padding: 24px 16px; text-align: center; font-size: 12px; line-height: 1.5; color: var(--color-text-alt-2, #adadb8); }
       .ttc-history-status { margin: 0; padding: 8px 12px; color: var(--color-text-alt-2, #adadb8); font-size: 12px; }
-      .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: rgba(255, 255, 255, 0.45); --ttc-scrollbar-track: transparent; scrollbar-color: var(--ttc-scrollbar-thumb) var(--ttc-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
+      .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: rgba(255, 255, 255, 0.28); --ttc-scrollbar-track: transparent; scrollbar-color: var(--ttc-scrollbar-thumb) var(--ttc-scrollbar-track); scrollbar-width: thin; overscroll-behavior: contain; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line { background: rgba(245, 158, 11, 0.16); background: color-mix(in srgb, #f59e0b 16%, transparent); box-shadow: inset 3px 0 0 #f59e0b; border-radius: 4px; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line:hover { background: rgba(245, 158, 11, 0.24); background: color-mix(in srgb, #f59e0b 24%, transparent); }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.14)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 14%, transparent); box-shadow: inset 3px 0 0 var(--color-text-link, #9147ff); border-radius: 4px; }
@@ -5381,46 +5430,47 @@
         :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line { outline: 2px solid currentColor; outline-offset: -2px; box-shadow: inset 4px 0 0 #f59e0b; }
         :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { outline: 1px solid currentColor; outline-offset: -1px; box-shadow: inset 4px 0 0 currentColor; }
       }
-      .ttc-list { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; }
-      .ttc-message { padding: 5px 10px; overflow-wrap: anywhere; line-height: 1.6; content-visibility: auto; contain-intrinsic-size: auto none auto 30px; }
+      .ttc-list { flex: 1; min-height: 0; overflow: auto; padding: 2px 0; }
+      .ttc-message { padding: 6px 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.07)); overflow-wrap: anywhere; line-height: 1.55; content-visibility: auto; contain-intrinsic-size: auto none auto 32px; }
       .ttc-message.ttc-has-reply { contain-intrinsic-size: auto none auto 52px; }
-      .ttc-thread, .ttc-reply-group { padding: 5px 10px; content-visibility: auto; contain-intrinsic-size: auto none auto 30px; }
-      .ttc-thread:hover, .ttc-reply-group:hover { background: var(--color-background-button-text-hover, #ffffff11); }
-      .ttc-thread-head { overflow-wrap: anywhere; line-height: 1.6; }
-      .ttc-thread-head > .ttc-message { display: inline; padding: 0; content-visibility: visible; contain-intrinsic-size: auto; }
+      .ttc-thread, .ttc-reply-group { padding: 6px 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.07)); content-visibility: auto; contain-intrinsic-size: auto none auto 32px; }
+      .ttc-thread:hover, .ttc-reply-group:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); }
+      .ttc-thread-head { overflow-wrap: anywhere; line-height: 1.55; }
+      .ttc-thread-head > .ttc-message { display: inline; padding: 0; border-bottom: 0; content-visibility: visible; contain-intrinsic-size: auto; }
       .ttc-thread-head > .ttc-message:hover { background: transparent; }
       .ttc-thread-head > .ttc-message > :last-child:not(.ttc-reply) { display: inline; }
-      .ttc-reply { display: flex; align-items: baseline; gap: 4px; margin-bottom: 2px; padding-left: 6px; border-left: 2px solid var(--color-border-base, #ffffff33); color: var(--color-text-alt-2, #adadb8); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+      .ttc-reply { display: flex; align-items: baseline; gap: 4px; margin-bottom: 3px; padding-left: 6px; border-left: 2px solid var(--color-border-base, rgba(255, 255, 255, 0.24)); color: var(--color-text-alt-2, #adadb8); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
       .ttc-reply::before { content: '↩'; content: '↩' / ''; flex: 0 0 auto; opacity: 0.85; }
       .ttc-reply-text { flex: 1; min-inline-size: 0; }
       .ttc-reply-author { font-weight: 600; }
       .ttc-reply-deleted { font-style: italic; }
       .ttc-orphan-tag { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: var(--color-background-button-text-hover, #ffffff18); font-size: 10px; line-height: 1.4; vertical-align: baseline; }
-      .ttc-replies-toggle { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 5px; border: 0; border-radius: 4px; color: var(--color-text-link, #bf94ff); background: transparent; font: inherit; font-size: 12px; font-weight: 600; line-height: 1.4; white-space: nowrap; vertical-align: baseline; cursor: pointer; user-select: none; }
-      .ttc-replies-toggle:hover { background: var(--color-background-button-text-hover, #ffffff18); }
+      .ttc-replies-toggle { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 7px; border: 0; border-radius: 999px; color: var(--color-text-link, #bf94ff); background: rgba(145, 71, 255, 0.16); font: inherit; font-size: 11px; font-weight: 600; line-height: 1.4; white-space: nowrap; vertical-align: baseline; cursor: pointer; user-select: none; }
+      .ttc-replies-toggle:hover { background: rgba(145, 71, 255, 0.28); }
       .ttc-replies-toggle:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
-      .ttc-replies-toggle::before { content: '▸'; content: '▸' / ''; display: inline-block; flex-shrink: 0; font-size: 11px; line-height: 1; }
+      .ttc-replies-toggle::before { content: '▸'; content: '▸' / ''; display: inline-block; flex-shrink: 0; font-size: 10px; line-height: 1; }
       .ttc-replies-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
       @media (prefers-reduced-motion: no-preference) {
         .ttc-replies-toggle::before { transition: transform 0.15s ease; }
       }
-      .ttc-replies-list { margin: 4px 0 2px 12px; padding-left: 8px; border-left: 2px solid var(--color-border-base, #ffffff33); }
-      .ttc-replies-list > .ttc-message { padding: 3px 6px; }
+      .ttc-replies-list { margin: 5px 0 2px 8px; padding-left: 10px; border-left: 2px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); }
+      .ttc-replies-list > .ttc-message { padding: 3px 6px; border-bottom: 0; }
       .ttc-replies-list > .ttc-message.ttc-has-reply { contain-intrinsic-size: auto none auto 30px; }
       .ttc-replies-list > .ttc-message > .ttc-reply { display: none; }
-      .ttc-message[data-date]::before, .ttc-thread[data-date]::before, .ttc-reply-group[data-date]::before { content: attr(data-date); display: block; margin: 2px 0 6px; padding: 2px 0 4px; border-bottom: 1px solid var(--color-border-base, #ffffff22); color: var(--color-text-alt-2, #adadb8); font-size: 11px; font-weight: 600; text-align: center; letter-spacing: 0.04em; }
-      .ttc-message:hover { background: var(--color-background-button-text-hover, #ffffff11); }
-      .ttc-time { margin-right: 6px; color: var(--color-text-alt-2, #adadb8); font-size: 10px; }
-      .ttc-message > img { width: 18px; height: 18px; margin-right: 3px; vertical-align: middle; }
-      .ttc-message .chat-image { max-height: 28px; vertical-align: middle; }
-      .ttc-latest { position: absolute; bottom: 8px; align-self: center; }
+      .ttc-message[data-date]::before, .ttc-thread[data-date]::before, .ttc-reply-group[data-date]::before { content: attr(data-date); display: block; margin: 0 0 6px; padding: 2px 0 5px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); color: var(--color-text-alt-2, #adadb8); font-size: 10.5px; font-weight: 600; text-align: center; letter-spacing: 0.06em; }
+      .ttc-message:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); }
+      .ttc-time { margin-right: 6px; color: var(--color-text-alt-2, #adadb8); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+      .ttc-message > img { width: 16px; height: 16px; margin-right: 3px; border-radius: 2px; vertical-align: text-bottom; }
+      .ttc-message .chat-image { max-height: 24px; vertical-align: middle; }
+      .ttc-message a { color: var(--color-text-link, #bf94ff); text-decoration: none; overflow-wrap: anywhere; }
+      .ttc-message a:hover { text-decoration: underline; }
+      .ttc-panel .ttc-latest { position: absolute; bottom: 10px; align-self: center; padding: 5px 12px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, rgba(24, 24, 27, 0.92)); backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32); font-size: 12px; font-weight: 600; }
+      .ttc-panel .ttc-latest::before { content: '↓ '; content: '↓ ' / ''; }
+      .ttc-panel .ttc-latest:hover { border-color: #9147ff; color: var(--color-text-link, #bf94ff); }
       .ttc-managing > .ttc-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; border-bottom: 0; }
       .ttc-managing > .ttc-empty, .ttc-managing > .ttc-list, .ttc-managing > .ttc-latest { display: none !important; }
       .ttc-options { flex-shrink: 0; }
       .ttc-managing .ttc-options { padding-bottom: 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
-      .ttc-panel .ttc-target-summary { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; padding: 0; color: var(--color-text-link, #bf94ff); background: transparent; white-space: nowrap; font: inherit; cursor: pointer; }
-      .ttc-target-summary::before { content: '▸'; content: '▸' / ''; }
-      .ttc-target-summary[aria-expanded="true"]::before { content: '▾'; content: '▾' / ''; }
       .ttc-targets { margin-top: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .ttc-targets > :not(.ttc-target-list) { flex-shrink: 0; }
       .ttc-target-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0 0 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
@@ -5492,7 +5542,7 @@
       .ttc-deleted-line [data-a-target="chat-line-message-body"],
       .ttc-deleted-line [data-test-selector="message-text"],
       .ttc-deleted-message > :not(.ttc-time):not(.ttc-reply):not(.ttc-deleted-tag):not(strong):not(img) { text-decoration: line-through; }
-      .ttc-deleted-tag { display: inline-block; margin-left: 6px; padding: 0 4px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 11px; line-height: 1.4; text-decoration: none !important; vertical-align: baseline; }
+      .ttc-deleted-tag { display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font-size: 10px; line-height: 1.4; text-decoration: none !important; vertical-align: baseline; }
       .ttc-fav-emotes { padding: 8px 10px; margin-bottom: 6px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
       .ttc-fav-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; color: var(--color-text-alt-2, #adadb8); }
       .ttc-fav-status { font-size: 11px; font-weight: 400; color: var(--color-text-link, #bf94ff); }
@@ -5519,15 +5569,18 @@
       .ttc-pin-streamer-btn[aria-pressed="true"] { color: #f59e0b; border-color: rgba(245, 158, 11, 0.55); }
       .ttc-pin-streamer-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       @media (prefers-contrast: more) {
-        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn { border-color: currentColor; }
+        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid currentColor; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
+        .ttc-panel .ttc-view-switch button[aria-pressed="true"] { outline: 1px solid currentColor; }
         .ttc-roles .ttc-role-input:checked + label { outline: 1px solid currentColor; }
         .ttc-roles .ttc-role-input:focus-visible + label { outline: 2px solid currentColor; }
         .ttc-panel .ttc-target-modes button[aria-pressed="true"] { border-bottom-width: 3px; }
         .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; }
       }
       @media (forced-colors: active) {
-        .ttc-deleted-tag, .ttc-pin-streamer-btn { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-view-switch { border-color: ButtonText; }
+        .ttc-panel .ttc-view-switch button[aria-pressed="true"] { background: Highlight; color: HighlightText; forced-color-adjust: none; }
         .ttc-pin-streamer-btn[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
         .ttc-fav-emotes { border-bottom-color: ButtonText; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid Highlight; }
