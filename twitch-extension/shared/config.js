@@ -51,6 +51,7 @@
     moderators: true,
     broadcaster: true,
     vip: true,
+    verified: true,
     replies: true,
     vodTimeMode: 'offset',
     watchSound: true,
@@ -160,6 +161,7 @@
       'moderators' in stored ||
       'broadcaster' in stored ||
       'vip' in stored ||
+      'verified' in stored ||
       'replies' in stored ||
       'vodTimeMode' in stored ||
       'watchSound' in stored ||
@@ -173,6 +175,7 @@
         moderators: stored.moderators !== false,
         broadcaster: stored.broadcaster !== false,
         vip: stored.vip !== false,
+        verified: stored.verified !== false,
         replies: true,
         vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
         watchSound: stored.watchSound !== false,
@@ -202,6 +205,7 @@
       moderators: legacyGlobal?.moderators ?? !entries.some((entry) => entry.moderators === false),
       broadcaster: legacyGlobal?.broadcaster ?? !entries.some((entry) => entry.broadcaster === false),
       vip: legacyGlobal?.vip ?? !entries.some((entry) => entry.vip === false),
+      verified: legacyGlobal?.verified ?? !entries.some((entry) => entry.verified === false),
       replies: true,
       vodTimeMode: normalizeVodTimeMode(
         legacyGlobal?.vodTimeMode ??

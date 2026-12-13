@@ -224,7 +224,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.2')
+  assert.equal(manifest.version, '1.0.3')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads', 'notifications'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -318,13 +318,18 @@ test('shared/config.js normalizes ranges, sanitizes paths, and migrates legacy c
 
   // Legacy per-channel + @global chat settings
   const chat = configApi.normalizeChatSettings({
-    '@global': { moderators: false, vodTimeMode: 'broadcast', users: ['@Alice'] },
+    '@global': { moderators: false, verified: false, vodTimeMode: 'broadcast', users: ['@Alice'] },
     shroud: { users: ['Bob', 'alice'], excludedUsers: ['Troll1'], watchUsers: ['@ModOne'] },
   })
   assert.equal(chat.moderators, false)
+  assert.equal(chat.vip, true)
+  assert.equal(chat.verified, false)
   assert.equal(chat.replies, true)
   assert.equal(chat.vodTimeMode, 'broadcast')
+  assert.equal(configApi.DEFAULT_CHAT_SETTINGS.verified, true)
   assert.equal(configApi.normalizeChatSettings({ replies: false }).replies, true)
+  assert.equal(configApi.normalizeChatSettings({ verified: false }).verified, false)
+  assert.equal(configApi.normalizeChatSettings({ vip: false }).verified, true)
   assert.deepEqual(chat.users, ['alice', 'bob'])
   assert.deepEqual(chat.excludedUsers, ['troll1'])
   assert.deepEqual(chat.watchUsers, ['modone'])
@@ -549,6 +554,7 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
   const synced = plain(mainWin.__twitchTweaksExt.getSyncedData())
   assert.equal(synced.hydrated, true)
   assert.equal(synced.chatSettings.vip, false)
+  assert.equal(synced.chatSettings.verified, true)
   assert.deepEqual(synced.chatSettings.users, ['targeta'])
   assert.deepEqual(synced.pinnedStreamers, ['streamer1', 'streamer2'])
   assert.equal(synced.favoriteEmotes.length, 1)
@@ -940,6 +946,14 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
       this.clientHeight = 100
       this.scrollTop = 0
     }
+    get attributes() {
+      const attrs = new Map(this.attrs)
+      if (this.className) attrs.set('class', this.className)
+      return [...attrs].map(([name, value]) => ({ name, value }))
+    }
+    get innerHTML() {
+      return this._textContent || this.children.map((c) => `<${c.tagName}>${c.innerHTML}</${c.tagName}>`).join('')
+    }
     get textContent() {
       return (this._textContent || '') + this.children.map((c) => c.textContent).join('')
     }
@@ -948,6 +962,10 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
       this.replaceChildren()
     }
     get firstChild() { return this.children[0] || null }
+    get childNodes() {
+      return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children]
+    }
+    get lastElementChild() { return this.children.at(-1) || null }
     get nextElementSibling() {
       const sibs = this.parentElement?.children
       if (!sibs) return null
@@ -995,7 +1013,10 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
         this.parentElement = null
       }
     }
-    replaceChildren() { for (const c of [...this.children]) c.remove() }
+    replaceChildren() {
+      for (const c of [...this.children]) c.remove?.()
+      this.children.length = 0
+    }
     setAttribute(k, v) {
       this.attrs.set(k, String(v))
       if (k === 'class') this.className = String(v)
@@ -1011,18 +1032,41 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
     dispatchEvent(evt) {
       for (const fn of this.listeners.get(evt.type) || []) fn(evt)
     }
+    cloneNode(deep = false) {
+      const copy = new El(this.tagName)
+      for (const [k, v] of this.attrs.entries()) copy.setAttribute(k, v)
+      copy._textContent = this._textContent
+      if (deep) {
+        for (const c of this.children) copy.appendChild(c.cloneNode(true))
+      }
+      return copy
+    }
     getBoundingClientRect() { return { left: 0, top: 0, right: 340, bottom: 500, width: 340, height: 500 } }
     matches(sel) {
-      return sel.split(',').some((p) => {
-        p = p.trim()
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
         if (!p || p === '*') return true
-        if (p.startsWith('#')) return this.id === p.slice(1) || this.getAttribute('id') === p.slice(1)
-        if (p.startsWith('.')) return (this.className || '').split(/\s+/).includes(p.slice(1))
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
         const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
-        if (attr) return attr[2] === undefined ? this.attrs.has(attr[1]) : this.getAttribute(attr[1]) === attr[2]
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
         const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
-        if (tagAttr) return this.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? this.attrs.has(tagAttr[2]) : this.getAttribute(tagAttr[2]) === tagAttr[3])
-        return p.toLowerCase() === this.tagName.toLowerCase()
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
+        if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
       })
     }
     closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
@@ -1187,17 +1231,107 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
   assert.match(notifyCalls[0].message, /mod_friend/)
   assert.ok(statusCalls.some((s) => s.channel === 'shroud' && s.count === 1))
 
-  // Toggling a chat setting checkbox triggers ext.saveChatSettings, and replies checkbox is removed (always true)
+  // Toggling chat role checkboxes (Style B + Verified) persists settings, and replies checkbox is removed
   assert.equal(doc.querySelector('[name="replies"]'), null)
   assert.ok(doc.querySelector('[name="broadcaster"]'))
   assert.ok(doc.querySelector('[name="moderators"]'))
+  assert.equal(doc.querySelectorAll('.ttc-roles .ttc-role-dot').length, 4)
+  assert.equal(doc.querySelector('.ttc-mode-include').textContent, '包含 0')
+  assert.equal(doc.querySelector('.ttc-mode-exclude').textContent, '排除 0')
+  assert.equal(doc.querySelector('.ttc-mode-watch').textContent, '監控 1')
+
+  // Style B high-density target list uses compact '×' remove button
+  doc.querySelector('.ttc-mode-watch').dispatchEvent({ type: 'click' })
+  const removeWatchBtn = doc.querySelector('.ttc-target-list .ttc-target-remove')
+  assert.ok(removeWatchBtn)
+  assert.equal(removeWatchBtn.textContent, '×')
+  assert.equal(removeWatchBtn.getAttribute('aria-label'), '移除 mod_friend')
+  assert.equal(removeWatchBtn.getAttribute('title'), '移除 mod_friend')
+  doc.querySelector('.ttc-mode-include').dispatchEvent({ type: 'click' })
+
+  const verifiedToggle = doc.querySelector('[name="verified"]')
+  assert.ok(verifiedToggle)
+  assert.equal(verifiedToggle.checked, true)
+  verifiedToggle.checked = false
+  verifiedToggle.dispatchEvent({ type: 'change' })
+  assert.ok(savedCalls.chatSettings.length >= 1)
+  assert.equal(savedCalls.chatSettings.at(-1).verified, false)
+  assert.equal(savedCalls.chatSettings.at(-1).replies, true)
+
   const vipToggle = doc.querySelector('[name="vip"]')
   assert.ok(vipToggle)
   vipToggle.checked = false
   vipToggle.dispatchEvent({ type: 'change' })
-  assert.ok(savedCalls.chatSettings.length >= 1)
   assert.equal(savedCalls.chatSettings.at(-1).vip, false)
+  assert.equal(savedCalls.chatSettings.at(-1).verified, false)
   assert.equal(savedCalls.chatSettings.at(-1).replies, true)
+
+  // Twitch Verified badge detection (UUID in src / srcset, localized alt) filters & highlights native lines
+  const makeChatLine = ({ user, badgeSrc = '', badgeSrcset = '', badgeAlt = '', text = 'hi' }) => {
+    const line = doc.createElement('div')
+    line.className = 'chat-line__message'
+    const header = line.appendChild(doc.createElement('div'))
+    header.className = 'chat-line__username-container'
+    if (badgeSrc || badgeSrcset || badgeAlt) {
+      const badgeWrap = header.appendChild(doc.createElement('span'))
+      badgeWrap.setAttribute('data-a-target', 'chat-badge')
+      const badgeImg = badgeWrap.appendChild(doc.createElement('img'))
+      if (badgeSrc) badgeImg.setAttribute('src', badgeSrc)
+      if (badgeSrcset) badgeImg.setAttribute('srcset', badgeSrcset)
+      if (badgeAlt) badgeImg.setAttribute('alt', badgeAlt)
+    }
+    const author = header.appendChild(doc.createElement('span'))
+    author.setAttribute('data-a-target', 'chat-message-username')
+    author.setAttribute('data-a-user', user)
+    author.textContent = user
+    const msgBody = line.appendChild(doc.createElement('span'))
+    msgBody.setAttribute('data-a-target', 'chat-line-message-body')
+    msgBody.textContent = text
+    return line
+  }
+
+  const verifiedSrcLine = makeChatLine({
+    user: 'partner_src',
+    badgeSrc: 'https://static-cdn.jtvnw.net/badges/v1/d12a2e27-16f6-41d0-ab77-b780518f00a3/1',
+    text: 'hello from partner src',
+  })
+  const verifiedSrcsetLine = makeChatLine({
+    user: 'partner_srcset',
+    badgeSrcset: 'https://static-cdn.jtvnw.net/badges/v1/d12a2e27-16f6-41d0-ab77-b780518f00a3/2 2x',
+    text: 'hello from partner srcset',
+  })
+  const verifiedAltLine = makeChatLine({
+    user: 'partner_alt',
+    badgeSrc: 'https://example.com/custom-badge.png',
+    badgeAlt: '已驗證',
+    text: 'hello from partner alt',
+  })
+  const regularLine = makeChatLine({ user: 'regular_viewer', text: 'normal viewer message' })
+  for (const el of [verifiedSrcLine, verifiedSrcsetLine, verifiedAltLine, regularLine]) scroller.appendChild(el)
+
+  // Isolate to Verified-only filtering and enable filter view
+  doc.querySelector('[name="broadcaster"]').checked = false
+  doc.querySelector('[name="moderators"]').checked = false
+  verifiedToggle.checked = true
+  verifiedToggle.dispatchEvent({ type: 'change' })
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+
+  const filteredItems = doc.querySelectorAll('.ttc-list .ttc-message')
+  assert.equal(filteredItems.length, 3)
+  assert.ok(filteredItems.some((item) => item.textContent.includes('partner_src')))
+  assert.ok(filteredItems.some((item) => item.textContent.includes('partner_srcset')))
+  assert.ok(filteredItems.some((item) => item.textContent.includes('partner_alt')))
+  assert.equal(filteredItems.some((item) => item.textContent.includes('regular_viewer')), false)
+  assert.equal(verifiedSrcLine.classList.contains('ttc-vod-target-line'), true)
+  assert.equal(regularLine.classList.contains('ttc-vod-target-line'), false)
+
+  // Unchecking Verified removes target highlight and clears Verified messages from active view
+  verifiedToggle.checked = false
+  verifiedToggle.dispatchEvent({ type: 'change' })
+  assert.equal(verifiedSrcLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(doc.querySelectorAll('.ttc-list .ttc-message').length, 0)
+  // Close filter view and restore verified=true for subsequent checks
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
 
   // VOD emote fetch offset fix works while enabled, bypasses when disabled
   currentPath = '/videos/987654'

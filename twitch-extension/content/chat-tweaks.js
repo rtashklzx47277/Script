@@ -61,6 +61,7 @@
   const MODERATOR_BADGE = '3267646d-33f0-4b17-b3df-f923a41db1d0'
   const VIP_BADGE = 'b817aba4-fad8-49e2-b88a-7cc744dfa6ec'
   const BROADCASTER_BADGE = '5527c58c-fb7d-422d-b71b-f309dcb85cc1'
+  const VERIFIED_BADGE = 'd12a2e27-16f6-41d0-ab77-b780518f00a3'
   const RESERVED_PATHS = new Set(['directory', 'downloads', 'settings', 'subscriptions', 'wallet', 'inventory', 'videos', 'popout', 'moderator', 'search', 'p', 'jobs', 'turbo', 'prime'])
   const histories = new Map()
   const vodStartCache = new Map()
@@ -90,7 +91,7 @@
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
   const normalizeVodTimeMode = value => value === 'broadcast' ? 'broadcast' : 'offset'
-  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, replies: true, vodTimeMode: 'offset', watchSound: true, watchDesktopNotify: false, users: [], excludedUsers: [], watchUsers: [] })
+  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, verified: true, replies: true, vodTimeMode: 'offset', watchSound: true, watchDesktopNotify: false, users: [], excludedUsers: [], watchUsers: [] })
   let globalSettings = defaultSettings()
   let mounted = null
   let refreshTimer = 0
@@ -584,6 +585,7 @@
     moderators: settings.moderators !== false,
     broadcaster: settings.broadcaster !== false,
     vip: settings.vip !== false,
+    verified: settings.verified !== false,
     replies: true,
     vodTimeMode: normalizeVodTimeMode(settings.vodTimeMode),
     watchSound: settings.watchSound !== false,
@@ -596,7 +598,7 @@
   const loadSettings = (channel = '') => {
     try {
       const stored = readSavedSettings()
-      const flat = 'moderators' in stored || 'broadcaster' in stored || 'vip' in stored || 'replies' in stored ||
+      const flat = 'moderators' in stored || 'broadcaster' in stored || 'vip' in stored || 'verified' in stored || 'replies' in stored ||
         'vodTimeMode' in stored || 'watchSound' in stored || 'watchDesktopNotify' in stored ||
         Array.isArray(stored.users) || Array.isArray(stored.excludedUsers) ||
         Array.isArray(stored.watchUsers)
@@ -605,6 +607,7 @@
           moderators: stored.moderators !== false,
           broadcaster: stored.broadcaster !== false,
           vip: stored.vip !== false,
+          verified: stored.verified !== false,
           replies: true,
           vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
           watchSound: stored.watchSound !== false,
@@ -623,6 +626,7 @@
         moderators: legacyGlobal?.moderators ?? legacyChannel?.moderators ?? !entries.some(entry => entry.moderators === false),
         broadcaster: legacyGlobal?.broadcaster ?? legacyChannel?.broadcaster ?? !entries.some(entry => entry.broadcaster === false),
         vip: legacyGlobal?.vip ?? legacyChannel?.vip ?? !entries.some(entry => entry.vip === false),
+        verified: legacyGlobal?.verified ?? legacyChannel?.verified ?? !entries.some(entry => entry.verified === false),
         replies: true,
         vodTimeMode: normalizeVodTimeMode(legacyGlobal?.vodTimeMode ?? legacyChannel?.vodTimeMode ?? entries.find(entry => entry.vodTimeMode === 'broadcast')?.vodTimeMode),
         watchSound: true,
@@ -642,6 +646,7 @@
       moderators: history.settings.moderators !== false,
       broadcaster: history.settings.broadcaster !== false,
       vip: history.settings.vip !== false,
+      verified: history.settings.verified !== false,
       replies: true,
       vodTimeMode: normalizeVodTimeMode(history.settings.vodTimeMode),
       watchSound: history.settings.watchSound !== false,
@@ -869,6 +874,7 @@
       parentModerator: reply.parentModerator === true,
       parentBroadcaster: reply.parentBroadcaster === true,
       parentVip: reply.parentVip === true,
+      parentVerified: reply.parentVerified === true,
     }
   }
   const stripLoginSuffix = (name, user) => {
@@ -878,7 +884,7 @@
     if (cleaned.toLowerCase().endsWith(suffix)) return cleaned.slice(0, -suffix.length).trim()
     return cleaned
   }
-  const rememberUser = (history, user, displayName, { moderator = false, broadcaster = false, vip = false, color = '' } = {}, settings = null) => {
+  const rememberUser = (history, user, displayName, { moderator = false, broadcaster = false, vip = false, verified = false, color = '' } = {}, settings = null) => {
     const login = normalizeLogin(user)
     if (!history || !login) return false
     let roleChanged = false
@@ -890,26 +896,28 @@
         moderator: Boolean(moderator),
         broadcaster: Boolean(broadcaster),
         vip: Boolean(vip),
+        verified: Boolean(verified),
         color: nextColor,
       }
-      if (nextRole.moderator || nextRole.broadcaster || nextRole.vip || nextColor) {
+      if (nextRole.moderator || nextRole.broadcaster || nextRole.vip || nextRole.verified || nextColor) {
         if (Boolean(prev?.moderator) !== nextRole.moderator ||
           Boolean(prev?.broadcaster) !== nextRole.broadcaster ||
-          Boolean(prev?.vip) !== nextRole.vip) {
+          Boolean(prev?.vip) !== nextRole.vip ||
+          Boolean(prev?.verified) !== nextRole.verified) {
           roleChanged = true
         }
         history.knownRoles.delete(login)
         history.knownRoles.set(login, nextRole)
         if (history.knownRoles.size > MAX_DISPLAY_NAMES) {
           for (const [key, entry] of history.knownRoles) {
-            if (!entry.moderator && !entry.broadcaster && !entry.vip) {
+            if (!entry.moderator && !entry.broadcaster && !entry.vip && !entry.verified) {
               history.knownRoles.delete(key)
               break
             }
           }
         }
       } else {
-        if (prev && (prev.moderator || prev.broadcaster || prev.vip)) roleChanged = true
+        if (prev && (prev.moderator || prev.broadcaster || prev.vip || prev.verified)) roleChanged = true
         history.knownRoles.delete(login)
       }
     }
@@ -931,6 +939,7 @@
       moderator: Boolean(moderator),
       broadcaster: Boolean(broadcaster),
       vip: Boolean(vip),
+      verified: Boolean(verified),
     }, settings))
   }
   const archiveRecord = (history, record) => ({
@@ -938,7 +947,7 @@
     createdAt: record.createdAt, order: record.order, expiresAt: record.createdAt + RETENTION_MS,
     vodOffset: hasVodOffset(record) ? Math.floor(record.vodOffset) : null,
     broadcastAt: Number.isFinite(record.broadcastAt) ? record.broadcastAt : null,
-    moderator: record.moderator, broadcaster: record.broadcaster, vip: record.vip,
+    moderator: record.moderator, broadcaster: record.broadcaster, vip: record.vip, verified: record.verified,
     reply: sanitizeReply(record.reply),
     deletedReason: record.deletedReason || '',
     deletedDuration: Number.isFinite(record.deletedDuration) && record.deletedDuration > 0 ? Math.floor(record.deletedDuration) : null,
@@ -1291,7 +1300,7 @@
       id: saved.id, storageId: saved.storageId, user: saved.user, createdAt: saved.createdAt,
       vodOffset, broadcastAt,
       order: Number.isSafeInteger(saved.order) ? saved.order : 0,
-      moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true,
+      moderator: saved.moderator === true, broadcaster: saved.broadcaster === true, vip: saved.vip === true, verified: saved.verified === true,
       reply, deletedReason, deletedDuration,
       fingerprint, retained: true,
       _savedTree: packSavedTree(savedTree), _hydratedView: null, _hasView: false,
@@ -1395,7 +1404,7 @@
         records[i] = null
         if (isVod && item.reply) {
           const isRoleOrTarget = item.moderator === true || item.broadcaster === true || item.vip === true ||
-            matchesTarget(item, history.settings)
+            item.verified === true || matchesTarget(item, history.settings)
           if (!isRoleOrTarget) {
             if (item.storageId) history.deleteQueue.add(item.storageId)
             continue
@@ -1462,6 +1471,7 @@
           moderator: record.moderator,
           broadcaster: record.broadcaster,
           vip: record.vip,
+          verified: record.verified,
           color: authorColor,
         })
       }
@@ -1477,11 +1487,13 @@
         const nextModerator = Boolean(record.reply.parentModerator || parentRecord?.moderator || known?.moderator)
         const nextBroadcaster = Boolean(record.reply.parentBroadcaster || (owner && resolvedUser === owner) || parentRecord?.broadcaster || known?.broadcaster)
         const nextVip = Boolean(record.reply.parentVip || parentRecord?.vip || known?.vip)
+        const nextVerified = Boolean(record.reply.parentVerified || parentRecord?.verified || known?.verified)
         if (nextParentId !== record.reply.parentId ||
           resolvedUser !== record.reply.parentUser ||
           nextModerator !== record.reply.parentModerator ||
           nextBroadcaster !== record.reply.parentBroadcaster ||
-          nextVip !== record.reply.parentVip) {
+          nextVip !== record.reply.parentVip ||
+          nextVerified !== record.reply.parentVerified) {
           record.reply = sanitizeReply({
             ...record.reply,
             parentId: nextParentId,
@@ -1489,6 +1501,7 @@
             parentModerator: nextModerator,
             parentBroadcaster: nextBroadcaster,
             parentVip: nextVip,
+            parentVerified: nextVerified,
           })
           syncReplyView(record)
           record._searchText = ''
@@ -1760,6 +1773,7 @@
         (Boolean(channel) && parentUser && parentUser === channel) ||
         (parentRecord ? parentRecord.broadcaster : known?.broadcaster)),
       parentVip: Boolean(existing?.parentVip || (parentRecord ? parentRecord.vip : known?.vip)),
+      parentVerified: Boolean(existing?.parentVerified || (parentRecord ? parentRecord.verified : known?.verified)),
     }
   }
 
@@ -1810,6 +1824,10 @@
       (badge.getAttribute('src') || '').includes(VIP_BADGE) ||
       (badge.getAttribute('srcset') || '').includes(VIP_BADGE) ||
       /^(vip|vip\s*(?:徽章|バッジ))$/i.test((badge.getAttribute('alt') || '').trim()))
+    const verified = badges.some(badge =>
+      (badge.getAttribute('src') || '').includes(VERIFIED_BADGE) ||
+      (badge.getAttribute('srcset') || '').includes(VERIFIED_BADGE) ||
+      /^(?:verified|partner|已驗證|驗證|已認證|認證|合作夥伴|認証済み|パートナー)(?:\s*(?:徽章|バッジ|badge))?$/i.test((badge.getAttribute('alt') || badge.getAttribute('aria-label') || '').trim()))
     const fiber = getReactFiber(line)
     const fiberMsg = readFiberMessage(line, user, fiber)
     const vodLine = Boolean(isVod || line.matches?.('.vod-message') || (!(history?.channel && !history.channel.startsWith('vod:')) && line.closest?.('.video-chat')))
@@ -1847,7 +1865,7 @@
       for (const raw of vodMeta?.mentions || []) pushVodMention(mentions, seenMentions, raw)
     }
     for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
-    return { user, moderator, broadcaster, vip, reply, author, body, badges, id,
+    return { user, moderator, broadcaster, vip, verified, reply, author, body, badges, id,
       vodOffset: vodMeta ? vodMeta.vodOffset : null,
       broadcastAt: vodMeta ? vodMeta.broadcastAt : null,
       mentions }
@@ -1876,6 +1894,7 @@
       moderator: roles.parentModerator,
       broadcaster: roles.parentBroadcaster,
       vip: roles.parentVip,
+      verified: roles.parentVerified,
     }, history.settings)
   }
 
@@ -2006,6 +2025,7 @@
       (settings.moderators && target.moderator) ||
       (settings.broadcaster && target.broadcaster) ||
       (settings.vip && target.vip) ||
+      (settings.verified && target.verified) ||
       getLoginSet(settings.users).has(target.user)
     )
 
@@ -2015,6 +2035,7 @@
       moderator: Boolean(reply.parentModerator),
       broadcaster: Boolean(reply.parentBroadcaster),
       vip: Boolean(reply.parentVip),
+      verified: Boolean(reply.parentVerified),
     }, settings)
 
   const matchesReplyTarget = (reply, settings) =>
@@ -2105,6 +2126,7 @@
       moderator: message.moderator,
       broadcaster: message.broadcaster,
       vip: message.vip,
+      verified: message.verified,
       color: message.author.style?.color || '',
     }, history.settings)
     applyVodMentionHighlight(line, message, owner, history, true)
@@ -2125,9 +2147,9 @@
       return markRecordDeleted(previous, 'deleted', null, history)
     }
     const replyKey = message.reply
-      ? `${message.reply.parentId}\n${message.reply.parentUser}\n${message.reply.parentDisplayName}\n${message.reply.parentText}\n${message.reply.parentDeleted}\n${message.reply.parentModerator}\n${message.reply.parentBroadcaster}\n${message.reply.parentVip}`
+      ? `${message.reply.parentId}\n${message.reply.parentUser}\n${message.reply.parentDisplayName}\n${message.reply.parentText}\n${message.reply.parentDeleted}\n${message.reply.parentModerator}\n${message.reply.parentBroadcaster}\n${message.reply.parentVip}\n${message.reply.parentVerified}`
       : ''
-    const rawFingerprint = `${message.user}\n${message.moderator}\n${message.broadcaster}\n${message.vip}\n${replyKey}\n${message.author.textContent}\n${message.body.innerHTML}`
+    const rawFingerprint = `${message.user}\n${message.moderator}\n${message.broadcaster}\n${message.vip}\n${message.verified}\n${replyKey}\n${message.author.textContent}\n${message.body.innerHTML}`
     const fingerprint = hashFingerprint(rawFingerprint)
     if (previous && (previous.fingerprint === fingerprint || previous.fingerprint === rawFingerprint)) {
       history.nodes.set(line, previous)
@@ -2157,7 +2179,7 @@
         ? (deletedInfo?.duration ?? previous.deletedDuration ?? null)
         : null
       record = Object.assign(previous, { moderator: message.moderator,
-        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt,
+        broadcaster: message.broadcaster, vip: message.vip, verified: message.verified, reply: message.reply, vodOffset, broadcastAt,
         deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
         _searchText: '', view, fingerprint })
       if (nextDeletedReason) syncDeletedView(record)
@@ -2166,7 +2188,7 @@
       const nextDeletedDuration = nextDeletedReason === 'timeout' ? (deletedInfo?.duration ?? null) : null
       record = Object.assign(Object.create(ChatRecordProto), {
         id: message.id, user: message.user, moderator: message.moderator,
-        broadcaster: message.broadcaster, vip: message.vip, reply: message.reply, vodOffset, broadcastAt,
+        broadcaster: message.broadcaster, vip: message.vip, verified: message.verified, reply: message.reply, vodOffset, broadcastAt,
         deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
         _searchText: '', _savedTree: null, _hydratedView: view, _hasView: true, _history: history,
         fingerprint, retained: true,
@@ -4835,9 +4857,9 @@
     const watchNote = $('.ttc-watch-note', panel)
     const watchMetaRow = $('.ttc-watch-meta-row', panel)
     const watchControls = $('.ttc-watch-controls', panel)
-    includeButton.textContent = `＋ 包含（${settings.users.length}）`
-    excludeButton.textContent = `－ 排除（${(settings.excludedUsers || []).length}）`
-    if (watchButton) watchButton.textContent = `◉ 監控（${(settings.watchUsers || []).length}）`
+    includeButton.textContent = `包含 ${settings.users.length}`
+    excludeButton.textContent = `排除 ${(settings.excludedUsers || []).length}`
+    if (watchButton) watchButton.textContent = `監控 ${(settings.watchUsers || []).length}`
     includeButton.setAttribute('aria-pressed', String(mode === 'include'))
     excludeButton.setAttribute('aria-pressed', String(exclude))
     watchButton?.setAttribute('aria-pressed', String(watch))
@@ -4864,7 +4886,9 @@
     for (const user of users) {
       const row = document.createElement('li')
       const name = document.createElement('span')
+      name.className = 'ttc-target-name'
       name.textContent = user
+      name.setAttribute('title', user)
       row.appendChild(name)
       const role = onlineRoles?.get(user)
       if (role) {
@@ -4872,8 +4896,10 @@
       }
       const remove = document.createElement('button')
       remove.type = 'button'
-      remove.textContent = '移除'
+      remove.className = 'ttc-target-remove'
+      remove.textContent = '×'
       remove.setAttribute('aria-label', `移除 ${user}`)
+      remove.setAttribute('title', `移除 ${user}`)
       remove.addEventListener('click', () => {
         state.updateSettings(changeTargetUsers(history.settings, user, true, mode),
           exclude ? `已取消排除 ${user}。` : (watch ? `已移除監控 ${user}。` : `已移除 ${user}。`))
@@ -4944,23 +4970,39 @@
         ]),
         element('div', { class: 'ttc-targets', id: 'ttc-target-settings', hidden: '' }, [
           element('div', { class: 'ttc-roles' }, [
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-role-broadcaster', name: 'broadcaster' }),
-              element('label', { for: 'ttc-role-broadcaster' }, ['Broadcaster']),
+            element('span', { class: 'ttc-role', 'data-role': 'broadcaster' }, [
+              element('input', { type: 'checkbox', class: 'ttc-role-input', id: 'ttc-role-broadcaster', name: 'broadcaster' }),
+              element('label', { for: 'ttc-role-broadcaster' }, [
+                element('span', { class: 'ttc-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Broadcaster']),
+              ]),
             ]),
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-role-moderators', name: 'moderators' }),
-              element('label', { for: 'ttc-role-moderators' }, ['Moderator']),
+            element('span', { class: 'ttc-role', 'data-role': 'moderators' }, [
+              element('input', { type: 'checkbox', class: 'ttc-role-input', id: 'ttc-role-moderators', name: 'moderators' }),
+              element('label', { for: 'ttc-role-moderators' }, [
+                element('span', { class: 'ttc-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Moderator']),
+              ]),
             ]),
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-role-vip', name: 'vip' }),
-              element('label', { for: 'ttc-role-vip' }, ['VIP']),
+            element('span', { class: 'ttc-role', 'data-role': 'vip' }, [
+              element('input', { type: 'checkbox', class: 'ttc-role-input', id: 'ttc-role-vip', name: 'vip' }),
+              element('label', { for: 'ttc-role-vip' }, [
+                element('span', { class: 'ttc-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['VIP']),
+              ]),
+            ]),
+            element('span', { class: 'ttc-role', 'data-role': 'verified' }, [
+              element('input', { type: 'checkbox', class: 'ttc-role-input', id: 'ttc-role-verified', name: 'verified' }),
+              element('label', { for: 'ttc-role-verified', title: '通過 Twitch 驗證的使用者（紫勾勾）' }, [
+                element('span', { class: 'ttc-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Verified']),
+              ]),
             ]),
           ]),
           element('div', { class: 'ttc-target-modes', role: 'group', 'aria-label': '帳號篩選方式' }, [
-            element('button', { type: 'button', class: 'ttc-mode-include' }, ['＋ 包含']),
-            element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['－ 排除']),
-            element('button', { type: 'button', class: 'ttc-mode-watch' }, ['◉ 監控']),
+            element('button', { type: 'button', class: 'ttc-mode-include' }, ['包含']),
+            element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['排除']),
+            element('button', { type: 'button', class: 'ttc-mode-watch' }, ['監控']),
           ]),
           element('p', { class: 'ttc-watch-note', hidden: '' }, ['獨立於發言篩選：每分鐘查詢直播 MOD／VIP，並即時偵測發言與 IRC 進出（小台未發言亦直接觸發）；有人在線時漏斗變綠並於首次上線音效提醒。']),
           element('div', { class: 'ttc-watch-meta-row', hidden: '' }, [
@@ -4979,21 +5021,21 @@
             ]),
           ]),
           element('form', { class: 'ttc-users' }, [
-            element('label', { for: 'ttc-input-users' }, ['新增帳號']),
+            element('label', { class: 'ttc-visually-hidden', for: 'ttc-input-users' }, ['新增帳號']),
             element('input', {
               id: 'ttc-input-users',
               type: 'text',
               name: 'users',
-              placeholder: '英文帳號',
+              placeholder: '＋ 新增 Twitch 帳號',
               autocomplete: 'off',
               autocorrect: 'off',
               autocapitalize: 'none',
               spellcheck: 'false',
             }),
-            element('button', { type: 'submit' }, ['新增']),
+            element('button', { type: 'submit' }, ['加入']),
           ]),
           element('search', { class: 'ttc-target-search' }, [
-            element('label', { for: 'ttc-input-search-users' }, ['搜尋帳號']),
+            element('label', { class: 'ttc-visually-hidden', for: 'ttc-input-search-users' }, ['搜尋帳號']),
             element('input', {
               id: 'ttc-input-search-users',
               type: 'search',
@@ -5045,10 +5087,12 @@
     const moderators = $('[name="moderators"]', panel)
     const broadcaster = $('[name="broadcaster"]', panel)
     const vip = $('[name="vip"]', panel)
+    const verified = $('[name="verified"]', panel)
     const users = $('[name="users"]', panel)
     moderators.checked = state.history.settings.moderators
     broadcaster.checked = state.history.settings.broadcaster
     vip.checked = state.history.settings.vip
+    verified.checked = state.history.settings.verified
     state.status = $('.ttc-target-status', panel)
     state.targetMode = 'include'
     const listEqual = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]))
@@ -5058,6 +5102,7 @@
       const filterChanged = Boolean(prev.moderators) !== Boolean(settings.moderators) ||
         Boolean(prev.broadcaster) !== Boolean(settings.broadcaster) ||
         Boolean(prev.vip) !== Boolean(settings.vip) ||
+        Boolean(prev.verified) !== Boolean(settings.verified) ||
         (prev.replies !== false) !== (settings.replies !== false) ||
         !listEqual(prev.users, settings.users) ||
         !listEqual(prev.excludedUsers, settings.excludedUsers)
@@ -5086,8 +5131,8 @@
     $('.ttc-vod-time-offset', panel).addEventListener('click', () => setVodTimeMode('offset'))
     $('.ttc-vod-time-broadcast', panel).addEventListener('click', () => setVodTimeMode('broadcast'))
     const applyRoles = () => state.updateSettings({ ...state.history.settings,
-      moderators: moderators.checked, broadcaster: broadcaster.checked, vip: vip.checked, replies: true })
-    for (const input of [moderators, broadcaster, vip]) input.addEventListener('change', applyRoles)
+      moderators: moderators.checked, broadcaster: broadcaster.checked, vip: vip.checked, verified: verified.checked, replies: true })
+    for (const input of [moderators, broadcaster, vip, verified]) input.addEventListener('change', applyRoles)
     $('.ttc-users', panel).addEventListener('submit', event => {
       event.preventDefault()
       const mode = state.targetMode === 'exclude' || state.targetMode === 'watch' ? state.targetMode : 'include'
@@ -5350,6 +5395,7 @@
     $('[name="moderators"]', panel).checked = history.settings.moderators
     $('[name="broadcaster"]', panel).checked = history.settings.broadcaster
     $('[name="vip"]', panel).checked = history.settings.vip
+    $('[name="verified"]', panel).checked = history.settings.verified
     const watchSoundInput = $('[name="watch-sound"]', panel)
     if (watchSoundInput) watchSoundInput.checked = history.settings.watchSound !== false
     const watchDesktopInput = $('[name="watch-desktop-notify"]', panel)
@@ -5422,18 +5468,30 @@
       .ttc-message-search { display: block; margin-top: 8px; }
       .ttc-message-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font: inherit; }
       .ttc-managing .ttc-message-search { display: none; }
-      .ttc-roles { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; flex-shrink: 0; margin-bottom: 12px; }
+      .ttc-roles { display: flex; align-items: center; gap: 4px 6px; flex-wrap: wrap; flex-shrink: 0; padding: 8px 0; margin-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
       .ttc-role { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-      .ttc-role label, .ttc-roles input { cursor: pointer; }
-      .ttc-roles input { width: 13px; height: 13px; margin: 0; accent-color: #9147ff; }
-      .ttc-roles input:focus-visible { outline-offset: 2px; }
-      .ttc-count { margin-left: auto; flex-shrink: 0; white-space: nowrap; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-roles .ttc-role { position: relative; gap: 0; }
+      .ttc-roles .ttc-role-input { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
+      .ttc-roles label { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 12px; font-weight: 500; line-height: 1.2; cursor: pointer; user-select: none; }
+      .ttc-roles label:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); color: var(--color-text-base, #efeff1); }
+      .ttc-roles .ttc-role-input:checked + label { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.12)); }
+      .ttc-roles .ttc-role-input:focus-visible + label { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-role-dot { display: inline-flex; align-items: center; justify-content: center; width: 8px; height: 8px; flex-shrink: 0; border-radius: 999px; background: var(--color-border-base, rgba(255, 255, 255, 0.28)); }
+      .ttc-role[data-role="broadcaster"] .ttc-role-input:checked + label .ttc-role-dot { background: #f59e0b; }
+      .ttc-role[data-role="moderators"] .ttc-role-input:checked + label .ttc-role-dot { background: #22c55e; }
+      .ttc-role[data-role="vip"] .ttc-role-input:checked + label .ttc-role-dot { background: #e879f9; }
+      .ttc-role[data-role="verified"] .ttc-role-dot { width: 12px; height: 12px; }
+      .ttc-role[data-role="verified"] .ttc-role-dot::after { content: '✓'; content: '✓' / ''; font-size: 8px; font-weight: 700; line-height: 1; color: var(--color-background-base, #18181b); opacity: 0.7; }
+      .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot { background: #9147ff; }
+      .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot::after { color: #ffffff; opacity: 1; }
+      .ttc-count { margin-left: auto; flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--color-text-alt-2, #adadb8); }
       .ttc-users { display: flex; align-items: center; gap: 6px; }
       .ttc-users label { white-space: nowrap; }
       .ttc-users input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font-size: 12px; }
       .ttc-toolbar button, .ttc-latest { padding: 6px 10px; border: 0; border-radius: 4px; color: #fff; background: #9147ff; cursor: pointer; }
       .ttc-users input, .ttc-users button[type="submit"] { box-sizing: border-box; height: 30px; font: inherit; }
-      .ttc-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 10px; border: 1px solid transparent; border-radius: 4px; font-weight: 600; line-height: 1; }
+      .ttc-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; font-weight: 600; line-height: 1; }
+      .ttc-users button[type="submit"]:hover { background: #772ce8; }
       .ttc-empty { padding: 16px 12px; color: var(--color-text-alt-2, #adadb8); }
       .ttc-history-status { margin: 0; padding: 8px 12px; color: var(--color-text-alt-2, #adadb8); font-size: 12px; }
       .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: rgba(255, 255, 255, 0.45); --ttc-scrollbar-track: transparent; scrollbar-color: var(--ttc-scrollbar-thumb) var(--ttc-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
@@ -5481,20 +5539,25 @@
       .ttc-message > img { width: 18px; height: 18px; margin-right: 3px; vertical-align: middle; }
       .ttc-message .chat-image { max-height: 28px; vertical-align: middle; }
       .ttc-latest { position: absolute; bottom: 8px; align-self: center; }
-      .ttc-managing > .ttc-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+      .ttc-managing > .ttc-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; border-bottom: 0; }
       .ttc-managing > .ttc-empty, .ttc-managing > .ttc-list, .ttc-managing > .ttc-latest { display: none !important; }
       .ttc-options { flex-shrink: 0; }
+      .ttc-managing .ttc-options { padding-bottom: 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
       .ttc-panel .ttc-target-summary { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; padding: 0; color: var(--color-text-link, #bf94ff); background: transparent; white-space: nowrap; font: inherit; cursor: pointer; }
       .ttc-target-summary::before { content: '▸'; content: '▸' / ''; }
       .ttc-target-summary[aria-expanded="true"]::before { content: '▾'; content: '▾' / ''; }
-      .ttc-targets { margin-top: 12px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+      .ttc-targets { margin-top: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .ttc-targets > :not(.ttc-target-list) { flex-shrink: 0; }
-      .ttc-target-modes { display: flex; gap: 6px; margin-bottom: 8px; }
-      .ttc-target-modes button { flex: 1; min-inline-size: 0; padding: 4px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 12px; white-space: nowrap; }
-      .ttc-target-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
+      .ttc-target-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0 0 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
+      .ttc-panel .ttc-target-modes button { min-inline-size: 0; padding: 8px 4px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 12px; font-weight: 600; white-space: nowrap; text-align: center; }
+      .ttc-panel .ttc-target-modes button:hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+      .ttc-panel .ttc-target-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); background: transparent; }
+      .ttc-panel .ttc-target-modes .ttc-mode-include[aria-pressed="true"] { border-bottom-color: #9147ff; }
+      .ttc-panel .ttc-target-modes .ttc-mode-exclude[aria-pressed="true"] { border-bottom-color: #ef4444; }
+      .ttc-panel .ttc-target-modes .ttc-mode-watch[aria-pressed="true"] { border-bottom-color: #22c55e; }
       .ttc-watch-note { margin: 0 0 6px; font-size: 11px; line-height: 1.4; color: var(--color-text-alt-2, #adadb8); }
       .ttc-watch-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-controls { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11px; color: var(--color-text-base, #efeff1); }
+      .ttc-watch-controls { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); font-size: 11px; color: var(--color-text-base, #efeff1); }
       .ttc-watch-controls input { width: 13px; height: 13px; margin: 0; accent-color: #9147ff; cursor: pointer; }
       .ttc-watch-sound-test { min-block-size: 22px; padding: 1px 7px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
       .ttc-watch-meta { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -5544,12 +5607,14 @@
       .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
       .ttc-vod-time-modes button { padding: 2px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; }
       .ttc-vod-time-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
-      .ttc-target-search { display: flex; align-items: center; gap: 6px; margin-top: 8px; white-space: nowrap; }
-      .ttc-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font-size: 12px; }
-      .ttc-target-list { list-style: none; padding: 0; margin: 6px 0 0; flex: 1; min-height: 40px; overflow-y: auto; }
-      .ttc-target-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; }
-      .ttc-target-list span { overflow-wrap: anywhere; }
-      .ttc-target-list button { flex-shrink: 0; padding: 3px 8px; background: var(--color-background-button-text-hover, #ffffff22); color: inherit; font-size: 11px; }
+      .ttc-target-search { display: flex; align-items: center; gap: 6px; margin-top: 6px; white-space: nowrap; }
+      .ttc-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; height: 28px; padding: 4px 8px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 4px; color: inherit; background: transparent; font-size: 12px; }
+      .ttc-target-list { list-style: none; padding: 0; margin: 8px 0 0; flex: 1; min-height: 40px; overflow-y: auto; scrollbar-width: thin; }
+      .ttc-target-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.08)); border-radius: 4px; font-size: 12px; }
+      .ttc-target-list li:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+      .ttc-target-list .ttc-target-name { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .ttc-panel .ttc-target-list .ttc-target-remove { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-alt-2, #adadb8); font-size: 15px; line-height: 1; opacity: 0.65; cursor: pointer; }
+      .ttc-panel .ttc-target-list li:hover .ttc-target-remove, .ttc-panel .ttc-target-list .ttc-target-remove:hover, .ttc-panel .ttc-target-list .ttc-target-remove:focus-visible { opacity: 1; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.14)); }
       .ttc-target-empty, .ttc-target-status { margin: 6px 0 0; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
       .ttc-target-status:empty { display: none; }
       .ttc-deleted-line > *, .ttc-deleted-message { opacity: 0.68; }
@@ -5585,12 +5650,20 @@
       @media (prefers-contrast: more) {
         .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn { border-color: currentColor; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
+        .ttc-roles .ttc-role-input:checked + label { outline: 1px solid currentColor; }
+        .ttc-roles .ttc-role-input:focus-visible + label { outline: 2px solid currentColor; }
+        .ttc-panel .ttc-target-modes button[aria-pressed="true"] { border-bottom-width: 3px; }
+        .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; }
       }
       @media (forced-colors: active) {
         .ttc-deleted-tag, .ttc-pin-streamer-btn { border-color: ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-pin-streamer-btn[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
         .ttc-fav-emotes { border-bottom-color: ButtonText; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid Highlight; }
+        .ttc-role-dot { border: 1px solid ButtonText; forced-color-adjust: none; }
+        .ttc-roles .ttc-role-input:checked + label { outline: 1px solid Highlight; }
+        .ttc-panel .ttc-target-modes button[aria-pressed="true"] { border-bottom-color: Highlight; color: Highlight; }
+        .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; color: ButtonText; }
       }
       .right-column--below .chat-room__content > :has(~ [class*="chat-list--"]),
       .right-column--below .chat-room__notifications,
