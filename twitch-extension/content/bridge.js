@@ -329,27 +329,6 @@
       return
     }
 
-    if (type === 'SHOW_WATCH_NOTIFICATION') {
-      ;(async () => {
-        const res = await safeSendMessage({
-          type: 'SHOW_WATCH_NOTIFICATION',
-          channel: payload.channel,
-          title: payload.title,
-          message: payload.message,
-          tag: payload.tag,
-        })
-        if (requestId) {
-          sendToMain({
-            type: 'BRIDGE_RESPONSE',
-            requestId,
-            ok: Boolean(res?.ok),
-            error: res?.error || '',
-          })
-        }
-      })()
-      return
-    }
-
     if (type === 'WATCH_STATUS_UPDATE') {
       safeSendMessage({
         type: 'WATCH_STATUS_UPDATE',

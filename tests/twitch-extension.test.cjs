@@ -224,8 +224,8 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.3')
-  assert.deepEqual(manifest.permissions, ['storage', 'downloads', 'notifications'])
+  assert.equal(manifest.version, '1.0.4')
+  assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
   // Verify no .js file appears in multiple content_scripts blocks (prevents Chromium deduplication)
@@ -346,7 +346,7 @@ test('shared/config.js normalizes ranges, sanitizes paths, and migrates legacy c
 // =========================================================================
 // 3. background/service-worker.js
 // =========================================================================
-test('service-worker handles install, download subfolder routing, notifications, and badges', async () => {
+test('service-worker handles install, download subfolder routing, and badges', async () => {
   const chrome = createChromeMock()
   let now = 1_700_000_000_000
   const RealDate = Date
@@ -419,26 +419,6 @@ test('service-worker handles install, download subfolder routing, notifications,
   })
   assert.equal(expiredRes.async, true)
   assert.equal(expiredRes.suggestion, undefined)
-
-  // Watch notification + click focuses window and tab
-  const notifRes = await chrome.runtime.sendMessage({
-    type: 'SHOW_WATCH_NOTIFICATION',
-    title: 'Twitch 監控上線（shroud）',
-    message: 'mod1 (MOD)',
-    tag: 'ttc-watch-shroud',
-  })
-  assert.equal(notifRes.ok, true)
-  assert.equal(chrome._notifications.get('ttc-watch-shroud').iconUrl, 'chrome-extension://mock-id/icons/icon-128.png')
-
-  await chrome._emitNotificationClicked('ttc-watch-shroud')
-  assert.deepEqual(plain(chrome._windowUpdates), [{ windowId: 7, props: { focused: true } }])
-  assert.deepEqual(plain(chrome._tabUpdates), [{ tabId: 42, props: { active: true } }])
-  assert.equal(chrome._notifications.has('ttc-watch-shroud'), false)
-
-  // Test notification
-  const testRes = await chrome.runtime.sendMessage({ type: 'TEST_NOTIFICATION' })
-  assert.equal(testRes.ok, true)
-  assert.equal(chrome._notifications.has(testRes.id), true)
 
   // Per-tab badge updates
   await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 2 })
@@ -919,12 +899,11 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
 // =========================================================================
 // 6. content/chat-tweaks.js
 // =========================================================================
-test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension notifications', async () => {
+test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch status', async () => {
   let extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
   const cfgListeners = new Set()
   const syncListeners = new Set()
   const savedCalls = { chatSettings: [], favoriteEmotes: [], pinnedStreamers: [] }
-  const notifyCalls = []
   const statusCalls = []
   let nowPerf = 1000
 
@@ -1180,7 +1159,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
     __twitchTweaksExt: {
       getConfig: () => ({ ...extCfg }),
       getSyncedData: () => ({
-        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, watchUsers: ['mod_friend'], watchDesktopNotify: true },
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, watchUsers: ['mod_friend'] },
         pinnedStreamers: ['shroud'],
         favoriteEmotes: [{ code: 'Kappa', id: '25', src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0', srcset: '' }],
         hydrated: true,
@@ -1190,8 +1169,6 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
       saveChatSettings: (v) => savedCalls.chatSettings.push(v),
       saveFavoriteEmotes: (v) => savedCalls.favoriteEmotes.push(v),
       savePinnedStreamers: (v) => savedCalls.pinnedStreamers.push(v),
-      canUseExtensionNotifications: () => extCfg.useExtensionNotifications !== false,
-      showWatchNotification: (payload) => { notifyCalls.push(payload); return true },
       updateWatchStatus: (channel, count) => statusCalls.push({ channel, count }),
     },
   }
@@ -1223,13 +1200,21 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension 
   const clearEvt1 = new MessageEventMock('@target-msg-id=m1;login=someone :tmi.twitch.tv CLEARMSG #shroud :bad msg', ircTarget)
   assert.equal(clearEvt1.data, '')
 
-  // IRC JOIN for watched user routes desktop notification through extension without window.Notification
+  // IRC JOIN for watched user updates watch status badge
   const watchJoinEvt = new MessageEventMock(':mod_friend!mod_friend@mod_friend.tmi.twitch.tv JOIN #shroud', ircTarget)
   assert.equal(watchJoinEvt.data, '')
-  assert.equal(notifyCalls.length, 1)
-  assert.equal(notifyCalls[0].channel, 'shroud')
-  assert.match(notifyCalls[0].message, /mod_friend/)
   assert.ok(statusCalls.some((s) => s.channel === 'shroud' && s.count === 1))
+
+  // Watch tab keeps only last-check time and compact refresh button; desktop notify/note/controls removed
+  assert.equal(doc.querySelector('.ttc-watch-note'), null)
+  assert.equal(doc.querySelector('.ttc-watch-controls'), null)
+  assert.equal(doc.querySelector('[name="watch-sound"]'), null)
+  assert.equal(doc.querySelector('[name="watch-desktop-notify"]'), null)
+  assert.equal(doc.querySelector('.ttc-watch-sound-test'), null)
+  assert.ok(doc.querySelector('.ttc-watch-meta-row'))
+  assert.ok(doc.querySelector('.ttc-watch-refresh'))
+  assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
+  assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
 
   // Toggling chat role checkboxes (Style B + Verified) persists settings, and replies checkbox is removed
   assert.equal(doc.querySelector('[name="replies"]'), null)
@@ -1381,7 +1366,6 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
         excludedUsers: ['troll'],
         watchUsers: ['mod1'],
         vodTimeMode: 'broadcast',
-        watchDesktopNotify: true,
       },
       [configApi.STORAGE_KEYS.pinnedStreamers]: ['streamer1'],
     },
@@ -1448,12 +1432,9 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
   })
   const chatEnabled = makeEl('input', 'chat-enabled')
   const chatOptions = makeEl('fieldset', 'chat-options')
-  makeEl('input', 'use-extension-notifications')
   makeEl('input', 'watch-sound')
-  makeEl('input', 'watch-desktop-notify')
   const vodTimeOffset = makeEl('input', 'vod-time-offset', { value: 'offset' })
   const vodTimeBroadcast = makeEl('input', 'vod-time-broadcast', { value: 'broadcast' })
-  const testNotifyBtn = makeEl('button', 'test-notify-btn')
   const resetBtn = makeEl('button', 'reset-btn')
 
   const doc = {
@@ -1462,14 +1443,6 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
     addEventListener: () => {},
     getElementById: (id) => elements.get(id) || null,
   }
-
-  let testNotified = false
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg.type === 'TEST_NOTIFICATION') {
-      testNotified = true
-      sendResponse({ ok: true })
-    }
-  })
 
   const fakeTimers = createFakeTimers()
   const ctx = runScript('popup/popup.js', {
@@ -1509,11 +1482,6 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
   await chatEnabled.dispatchEvent({ type: 'change' })
   await flushMicrotasks()
   assert.equal(chatOptions.disabled, true)
-
-  // Test notification button
-  await testNotifyBtn.dispatchEvent({ type: 'click' })
-  await flushMicrotasks()
-  assert.equal(testNotified, true)
 
   // Reset restores defaults without touching chat lists/favorites/pins
   await resetBtn.dispatchEvent({ type: 'click' })

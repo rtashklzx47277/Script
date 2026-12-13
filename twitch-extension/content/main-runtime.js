@@ -23,7 +23,6 @@
     vodClockEnabled: true,
     vodClockFormat: 1,
     chatEnabled: true,
-    useExtensionNotifications: true,
   })
 
   const DEFAULT_CHAT_SETTINGS = Object.freeze({
@@ -34,7 +33,6 @@
     replies: true,
     vodTimeMode: 'offset',
     watchSound: true,
-    watchDesktopNotify: false,
     users: [],
     excludedUsers: [],
     watchUsers: [],
@@ -99,7 +97,6 @@
       vodClockEnabled: src.vodClockEnabled !== false,
       vodClockFormat,
       chatEnabled: src.chatEnabled !== false,
-      useExtensionNotifications: src.useExtensionNotifications !== false,
     }
   }
 
@@ -128,7 +125,6 @@
       'replies' in stored ||
       'vodTimeMode' in stored ||
       'watchSound' in stored ||
-      'watchDesktopNotify' in stored ||
       Array.isArray(stored.users) ||
       Array.isArray(stored.excludedUsers) ||
       Array.isArray(stored.watchUsers)
@@ -142,7 +138,6 @@
         replies: true,
         vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
         watchSound: stored.watchSound !== false,
-        watchDesktopNotify: stored.watchDesktopNotify === true,
         users: normalizeUsers(stored.users),
         excludedUsers: normalizeUsers(stored.excludedUsers),
         watchUsers: normalizeUsers(stored.watchUsers),
@@ -175,7 +170,6 @@
           entries.find((entry) => entry.vodTimeMode === 'broadcast')?.vodTimeMode
       ),
       watchSound: true,
-      watchDesktopNotify: false,
       users: normalizeUsers(entries.flatMap((entry) => (Array.isArray(entry.users) ? entry.users : []))),
       excludedUsers: normalizeUsers(
         entries.flatMap((entry) => (Array.isArray(entry.excludedUsers) ? entry.excludedUsers : []))
@@ -419,17 +413,6 @@
           resolvePendingRequest(requestId, { ok: false, error: 'dispatch failed' })
         }
       })
-    },
-    canUseExtensionNotifications: () => extConfig.useExtensionNotifications !== false,
-    showWatchNotification: ({ channel, title, message, tag } = {}) => {
-      sendToBridge({
-        type: 'SHOW_WATCH_NOTIFICATION',
-        channel: String(channel || ''),
-        title: String(title || ''),
-        message: String(message || ''),
-        tag: String(tag || ''),
-      })
-      return true
     },
     updateWatchStatus: (channel, onlineCount) => {
       const ch = String(channel || '')

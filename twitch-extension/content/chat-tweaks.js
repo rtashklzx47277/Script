@@ -91,7 +91,7 @@
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
   const normalizeVodTimeMode = value => value === 'broadcast' ? 'broadcast' : 'offset'
-  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, verified: true, replies: true, vodTimeMode: 'offset', watchSound: true, watchDesktopNotify: false, users: [], excludedUsers: [], watchUsers: [] })
+  const defaultSettings = () => ({ moderators: true, broadcaster: true, vip: true, verified: true, replies: true, vodTimeMode: 'offset', watchSound: true, users: [], excludedUsers: [], watchUsers: [] })
   let globalSettings = defaultSettings()
   let mounted = null
   let refreshTimer = 0
@@ -589,7 +589,6 @@
     replies: true,
     vodTimeMode: normalizeVodTimeMode(settings.vodTimeMode),
     watchSound: settings.watchSound !== false,
-    watchDesktopNotify: settings.watchDesktopNotify === true,
     users: [...(settings.users || [])],
     excludedUsers: [...(settings.excludedUsers || [])],
     watchUsers: [...(settings.watchUsers || [])],
@@ -599,7 +598,7 @@
     try {
       const stored = readSavedSettings()
       const flat = 'moderators' in stored || 'broadcaster' in stored || 'vip' in stored || 'verified' in stored || 'replies' in stored ||
-        'vodTimeMode' in stored || 'watchSound' in stored || 'watchDesktopNotify' in stored ||
+        'vodTimeMode' in stored || 'watchSound' in stored ||
         Array.isArray(stored.users) || Array.isArray(stored.excludedUsers) ||
         Array.isArray(stored.watchUsers)
       if (flat) {
@@ -611,7 +610,6 @@
           replies: true,
           vodTimeMode: normalizeVodTimeMode(stored.vodTimeMode),
           watchSound: stored.watchSound !== false,
-          watchDesktopNotify: stored.watchDesktopNotify === true,
           users: normalizeUsers(Array.isArray(stored.users) ? stored.users.join(' ') : ''),
           excludedUsers: normalizeUsers(Array.isArray(stored.excludedUsers) ? stored.excludedUsers.join(' ') : ''),
           watchUsers: normalizeUsers(Array.isArray(stored.watchUsers) ? stored.watchUsers.join(' ') : ''),
@@ -630,7 +628,6 @@
         replies: true,
         vodTimeMode: normalizeVodTimeMode(legacyGlobal?.vodTimeMode ?? legacyChannel?.vodTimeMode ?? entries.find(entry => entry.vodTimeMode === 'broadcast')?.vodTimeMode),
         watchSound: true,
-        watchDesktopNotify: false,
         users: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.users) ? entry.users : []).join(' ')),
         excludedUsers: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.excludedUsers) ? entry.excludedUsers : []).join(' ')),
         watchUsers: normalizeUsers(entries.flatMap(entry => Array.isArray(entry.watchUsers) ? entry.watchUsers : []).join(' ')),
@@ -650,7 +647,6 @@
       replies: true,
       vodTimeMode: normalizeVodTimeMode(history.settings.vodTimeMode),
       watchSound: history.settings.watchSound !== false,
-      watchDesktopNotify: history.settings.watchDesktopNotify === true,
       users: normalizeUsers((history.settings.users || []).join(' ')),
       excludedUsers: normalizeUsers((history.settings.excludedUsers || []).join(' ')),
       watchUsers: normalizeUsers((history.settings.watchUsers || []).join(' ')),
@@ -2765,7 +2761,7 @@
     state.replyDrawers ||= new Map()
     state.openReplyThreads ||= new Set()
     state.targetReplyRefs ||= new Map()
-    const filterKey = JSON.stringify({ ...history.settings, watchUsers: undefined, watchSound: undefined, watchDesktopNotify: undefined })
+    const filterKey = JSON.stringify({ ...history.settings, watchUsers: undefined, watchSound: undefined })
     const contextChanged = state.renderedHistory !== history || state.filterKey !== filterKey
     if (contextChanged) state.renderLimit = RENDER_BATCH_SIZE
     state.renderLimit = Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE)
@@ -3255,7 +3251,6 @@
   }
 
   let triggerWatchButtonPulse = () => {}
-  let sendWatchDesktopNotification = () => {}
 
   const notifyNewOnlineUsers = (watchState, state = mounted) => {
     if (!watchState?.online?.length) return false
@@ -3266,9 +3261,6 @@
     const activeSettings = activeState?.history?.settings || globalSettings
     if (activeState) triggerWatchButtonPulse(activeState)
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
-    if (activeSettings?.watchDesktopNotify === true) {
-      sendWatchDesktopNotification(watchState.channel, newlyOnline, activeSettings)
-    }
     return true
   }
 
@@ -3490,36 +3482,6 @@
         if (mounted) syncWatchDocumentTitle(mounted)
       })
       watchTitleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true })
-    }
-  }
-
-  sendWatchDesktopNotification = (channel, newlyOnline, settings) => {
-    if (settings?.watchDesktopNotify !== true || !channel || !newlyOnline?.length) return false
-    if (ext?.canUseExtensionNotifications?.()) {
-      const body = newlyOnline.map(formatWatchNoticeItem).join('、')
-      return Boolean(ext.showWatchNotification({
-        channel,
-        title: `Twitch 監控上線（${channel}）`,
-        message: body,
-        tag: `ttc-watch-${channel}`,
-      }))
-    }
-    const NotificationCtor = (typeof window !== 'undefined' && window.Notification) ||
-      (typeof globalThis !== 'undefined' && globalThis.Notification) || null
-    if (typeof NotificationCtor !== 'function' || NotificationCtor.permission !== 'granted') return false
-    try {
-      const body = newlyOnline.map(formatWatchNoticeItem).join('、')
-      const note = new NotificationCtor(`Twitch 監控上線（${channel}）`, {
-        body,
-        tag: `ttc-watch-${channel}`,
-      })
-      note.onclick = () => {
-        try { window.focus?.() } catch (_) {}
-        try { note.close?.() } catch (_) {}
-      }
-      return true
-    } catch (_) {
-      return false
     }
   }
 
@@ -4854,26 +4816,16 @@
     const includeButton = $('.ttc-mode-include', panel)
     const excludeButton = $('.ttc-mode-exclude', panel)
     const watchButton = $('.ttc-mode-watch', panel)
-    const watchNote = $('.ttc-watch-note', panel)
     const watchMetaRow = $('.ttc-watch-meta-row', panel)
-    const watchControls = $('.ttc-watch-controls', panel)
     includeButton.textContent = `包含 ${settings.users.length}`
     excludeButton.textContent = `排除 ${(settings.excludedUsers || []).length}`
     if (watchButton) watchButton.textContent = `監控 ${(settings.watchUsers || []).length}`
     includeButton.setAttribute('aria-pressed', String(mode === 'include'))
     excludeButton.setAttribute('aria-pressed', String(exclude))
     watchButton?.setAttribute('aria-pressed', String(watch))
-    if (watchNote) watchNote.hidden = !watch
     if (watchMetaRow) {
       watchMetaRow.hidden = !(watch && !history.channel.startsWith('vod:'))
       renderWatchMeta(state)
-    }
-    if (watchControls) {
-      watchControls.hidden = !watch
-      const soundInput = $('[name="watch-sound"]', watchControls)
-      if (soundInput) soundInput.checked = settings.watchSound !== false
-      const desktopInput = $('[name="watch-desktop-notify"]', watchControls)
-      if (desktopInput) desktopInput.checked = settings.watchDesktopNotify === true
     }
     const query = $('[name="search-users"]', panel).value.trim().toLowerCase().replace(/^@/, '')
     const users = targets.filter(user => user.includes(query)).sort()
@@ -5004,21 +4956,9 @@
             element('button', { type: 'button', class: 'ttc-mode-exclude' }, ['排除']),
             element('button', { type: 'button', class: 'ttc-mode-watch' }, ['監控']),
           ]),
-          element('p', { class: 'ttc-watch-note', hidden: '' }, ['獨立於發言篩選：每分鐘查詢直播 MOD／VIP，並即時偵測發言與 IRC 進出（小台未發言亦直接觸發）；有人在線時漏斗變綠並於首次上線音效提醒。']),
           element('div', { class: 'ttc-watch-meta-row', hidden: '' }, [
             element('span', { class: 'ttc-watch-meta' }, ['尚未完成檢查']),
             element('button', { type: 'button', class: 'ttc-watch-refresh', 'aria-disabled': 'false' }, ['立即檢查']),
-          ]),
-          element('div', { class: 'ttc-watch-controls', hidden: '' }, [
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-watch-sound', name: 'watch-sound' }),
-              element('label', { for: 'ttc-watch-sound' }, ['提示音']),
-            ]),
-            element('button', { type: 'button', class: 'ttc-watch-sound-test' }, ['試聽']),
-            element('span', { class: 'ttc-role' }, [
-              element('input', { type: 'checkbox', id: 'ttc-watch-desktop-notify', name: 'watch-desktop-notify' }),
-              element('label', { for: 'ttc-watch-desktop-notify' }, ['桌面通知']),
-            ]),
           ]),
           element('form', { class: 'ttc-users' }, [
             element('label', { class: 'ttc-visually-hidden', for: 'ttc-input-users' }, ['新增帳號']),
@@ -5162,68 +5102,6 @@
       if (btn?.getAttribute?.('aria-disabled') === 'true') return
       pollCommunityWatch(state)
     })
-    const watchSoundInput = $('[name="watch-sound"]', panel)
-    const watchDesktopInput = $('[name="watch-desktop-notify"]', panel)
-    if (watchSoundInput) {
-      watchSoundInput.checked = state.history.settings.watchSound !== false
-      watchSoundInput.addEventListener('change', () => {
-        state.updateSettings(
-          { ...state.history.settings, watchSound: watchSoundInput.checked },
-          watchSoundInput.checked ? '已開啟上線提示音。' : '已靜音上線提示音。'
-        )
-      })
-    }
-    $('.ttc-watch-sound-test', panel)?.addEventListener('click', () => {
-      if (!playCommunityWatchSound({ force: true })) showTargetStatus(state, '無法播放提示音。')
-    })
-    if (watchDesktopInput) {
-      watchDesktopInput.checked = state.history.settings.watchDesktopNotify === true
-      watchDesktopInput.addEventListener('change', () => {
-        if (!watchDesktopInput.checked) {
-          state.updateSettings({ ...state.history.settings, watchDesktopNotify: false }, '已關閉桌面通知。')
-          return
-        }
-        if (ext?.canUseExtensionNotifications?.()) {
-          state.updateSettings({ ...state.history.settings, watchDesktopNotify: true }, '已開啟擴充功能桌面通知。')
-          return
-        }
-        const NotificationCtor = (typeof window !== 'undefined' && window.Notification) ||
-          (typeof globalThis !== 'undefined' && globalThis.Notification) || null
-        if (typeof NotificationCtor !== 'function') {
-          watchDesktopInput.checked = false
-          showTargetStatus(state, '此瀏覽器不支援桌面通知。')
-          return
-        }
-        if (NotificationCtor.permission === 'granted') {
-          state.updateSettings({ ...state.history.settings, watchDesktopNotify: true }, '已開啟桌面通知。')
-          return
-        }
-        if (NotificationCtor.permission === 'denied') {
-          watchDesktopInput.checked = false
-          showTargetStatus(state, '瀏覽器已封鎖通知權限，請於網址列允許通知。')
-          return
-        }
-        if (typeof NotificationCtor.requestPermission !== 'function') {
-          watchDesktopInput.checked = false
-          showTargetStatus(state, '無法要求桌面通知權限。')
-          return
-        }
-        Promise.resolve(NotificationCtor.requestPermission()).then(perm => {
-          if (mounted !== state) return
-          if (perm === 'granted') {
-            watchDesktopInput.checked = true
-            state.updateSettings({ ...state.history.settings, watchDesktopNotify: true }, '已開啟桌面通知。')
-          } else {
-            watchDesktopInput.checked = false
-            state.updateSettings({ ...state.history.settings, watchDesktopNotify: false }, '未授權桌面通知。')
-          }
-        }).catch(() => {
-          if (mounted !== state) return
-          watchDesktopInput.checked = false
-          showTargetStatus(state, '無法要求桌面通知權限。')
-        })
-      })
-    }
     $('[name="search-users"]', panel).addEventListener('input', () => renderTargets(state))
     const targetSettings = $('.ttc-targets', panel)
     const targetButton = $('.ttc-target-summary', panel)
@@ -5396,10 +5274,6 @@
     $('[name="broadcaster"]', panel).checked = history.settings.broadcaster
     $('[name="vip"]', panel).checked = history.settings.vip
     $('[name="verified"]', panel).checked = history.settings.verified
-    const watchSoundInput = $('[name="watch-sound"]', panel)
-    if (watchSoundInput) watchSoundInput.checked = history.settings.watchSound !== false
-    const watchDesktopInput = $('[name="watch-desktop-notify"]', panel)
-    if (watchDesktopInput) watchDesktopInput.checked = history.settings.watchDesktopNotify === true
     renderTargets(mounted)
     renderVodTimeMode(mounted)
     syncCommunityWatch(mounted)
@@ -5468,20 +5342,21 @@
       .ttc-message-search { display: block; margin-top: 8px; }
       .ttc-message-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font: inherit; }
       .ttc-managing .ttc-message-search { display: none; }
-      .ttc-roles { display: flex; align-items: center; gap: 4px 6px; flex-wrap: wrap; flex-shrink: 0; padding: 8px 0; margin-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
+      .ttc-roles { display: flex; align-items: center; justify-content: space-between; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; flex-shrink: 0; padding: 6px 0; margin-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
+      .ttc-roles::-webkit-scrollbar { display: none; }
       .ttc-role { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-      .ttc-roles .ttc-role { position: relative; gap: 0; }
+      .ttc-roles .ttc-role { position: relative; gap: 0; flex-shrink: 0; }
       .ttc-roles .ttc-role-input { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
-      .ttc-roles label { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 12px; font-weight: 500; line-height: 1.2; cursor: pointer; user-select: none; }
+      .ttc-roles label { display: inline-flex; align-items: center; gap: 4px; padding: 4px 5px; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 11px; font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; user-select: none; }
       .ttc-roles label:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); color: var(--color-text-base, #efeff1); }
       .ttc-roles .ttc-role-input:checked + label { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.12)); }
       .ttc-roles .ttc-role-input:focus-visible + label { outline: 2px solid #9147ff; outline-offset: 1px; }
-      .ttc-role-dot { display: inline-flex; align-items: center; justify-content: center; width: 8px; height: 8px; flex-shrink: 0; border-radius: 999px; background: var(--color-border-base, rgba(255, 255, 255, 0.28)); }
+      .ttc-role-dot { display: inline-flex; align-items: center; justify-content: center; width: 7px; height: 7px; flex-shrink: 0; border-radius: 999px; background: var(--color-border-base, rgba(255, 255, 255, 0.28)); }
       .ttc-role[data-role="broadcaster"] .ttc-role-input:checked + label .ttc-role-dot { background: #f59e0b; }
       .ttc-role[data-role="moderators"] .ttc-role-input:checked + label .ttc-role-dot { background: #22c55e; }
       .ttc-role[data-role="vip"] .ttc-role-input:checked + label .ttc-role-dot { background: #e879f9; }
-      .ttc-role[data-role="verified"] .ttc-role-dot { width: 12px; height: 12px; }
-      .ttc-role[data-role="verified"] .ttc-role-dot::after { content: '✓'; content: '✓' / ''; font-size: 8px; font-weight: 700; line-height: 1; color: var(--color-background-base, #18181b); opacity: 0.7; }
+      .ttc-role[data-role="verified"] .ttc-role-dot { width: 11px; height: 11px; }
+      .ttc-role[data-role="verified"] .ttc-role-dot::after { content: '✓'; content: '✓' / ''; font-size: 7.5px; font-weight: 700; line-height: 1; color: var(--color-background-base, #18181b); opacity: 0.7; }
       .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot { background: #9147ff; }
       .ttc-role[data-role="verified"] .ttc-role-input:checked + label .ttc-role-dot::after { color: #ffffff; opacity: 1; }
       .ttc-count { margin-left: auto; flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--color-text-alt-2, #adadb8); }
@@ -5555,15 +5430,11 @@
       .ttc-panel .ttc-target-modes .ttc-mode-include[aria-pressed="true"] { border-bottom-color: #9147ff; }
       .ttc-panel .ttc-target-modes .ttc-mode-exclude[aria-pressed="true"] { border-bottom-color: #ef4444; }
       .ttc-panel .ttc-target-modes .ttc-mode-watch[aria-pressed="true"] { border-bottom-color: #22c55e; }
-      .ttc-watch-note { margin: 0 0 6px; font-size: 11px; line-height: 1.4; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-watch-controls { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); font-size: 11px; color: var(--color-text-base, #efeff1); }
-      .ttc-watch-controls input { width: 13px; height: 13px; margin: 0; accent-color: #9147ff; cursor: pointer; }
-      .ttc-watch-sound-test { min-block-size: 22px; padding: 1px 7px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+      .ttc-watch-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); font-size: 11px; color: var(--color-text-alt-2, #adadb8); }
       .ttc-watch-meta { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .ttc-watch-refresh { flex-shrink: 0; min-block-size: 24px; padding: 2px 8px; border: 1px solid var(--color-border-base, #ffffff33); border-radius: 4px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, #ffffff22); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
-      .ttc-watch-refresh[aria-disabled="true"] { opacity: 0.6; cursor: default; }
-      .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
+      .ttc-panel .ttc-watch-refresh { flex-shrink: 0; min-block-size: 22px; padding: 2px 8px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.18)); border-radius: 4px; color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; cursor: pointer; }
+      .ttc-panel .ttc-watch-refresh[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+      .ttc-watch-chip:focus-visible, .ttc-panel .ttc-watch-refresh:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       .ttc-watch-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid transparent; background: #22c55e; }
       .ttc-watch-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
       .ttc-managing .ttc-watch-bar, .ttc-watch-bar[hidden], .ttc-watch-banner[hidden] { display: none !important; }
@@ -5586,7 +5457,7 @@
       @media (hover: hover) {
         button.ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
         button.ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
-        .ttc-watch-refresh:not([aria-disabled="true"]):hover, .ttc-watch-sound-test:hover { background: var(--color-background-button-text-active, #ffffff33); color: var(--color-text-base, #efeff1); }
+        .ttc-panel .ttc-watch-refresh:not([aria-disabled="true"]):hover { background: var(--color-background-button-text-active, rgba(255, 255, 255, 0.16)); color: var(--color-text-base, #efeff1); }
       }
       @media (prefers-reduced-motion: no-preference) {
         .ttc-watch-chip { transition: background-color 0.15s ease, border-color 0.15s ease; }
@@ -5594,13 +5465,13 @@
       @media (prefers-contrast: more) {
         .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
         .ttc-watch-banner { border-bottom-color: currentColor; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner-item { border-color: currentColor; }
-        .ttc-watch-chip:focus-visible, .ttc-watch-refresh:focus-visible, .ttc-watch-sound-test:focus-visible { outline: 2px solid currentColor; }
+        .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border-color: currentColor; }
+        .ttc-watch-chip:focus-visible, .ttc-panel .ttc-watch-refresh:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
         .ttc-watch-banner { border-bottom-color: ButtonText; color: ButtonText; background: ButtonFace; }
-        .ttc-watch-chip, .ttc-watch-refresh, .ttc-watch-sound-test, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }

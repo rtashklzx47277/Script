@@ -72,13 +72,10 @@
 
     const chatEnabledEl = doc.getElementById('chat-enabled')
     const chatOptionsEl = doc.getElementById('chat-options')
-    const useExtNotifyEl = doc.getElementById('use-extension-notifications')
     const watchSoundEl = doc.getElementById('watch-sound')
-    const watchDesktopNotifyEl = doc.getElementById('watch-desktop-notify')
     const vodTimeOffsetEl = doc.getElementById('vod-time-offset')
     const vodTimeBroadcastEl = doc.getElementById('vod-time-broadcast')
 
-    const testNotifyBtn = doc.getElementById('test-notify-btn')
     const resetBtn = doc.getElementById('reset-btn')
 
     let extConfig = normalizeExtConfig(DEFAULT_EXT_CONFIG)
@@ -163,9 +160,7 @@
       if (vodClockFormatEl) vodClockFormatEl.value = String(extConfig.vodClockFormat)
 
       if (chatEnabledEl) chatEnabledEl.checked = extConfig.chatEnabled
-      if (useExtNotifyEl) useExtNotifyEl.checked = extConfig.useExtensionNotifications
       if (watchSoundEl) watchSoundEl.checked = chatSettings.watchSound
-      if (watchDesktopNotifyEl) watchDesktopNotifyEl.checked = chatSettings.watchDesktopNotify
       if (vodTimeOffsetEl && vodTimeBroadcastEl) {
         vodTimeOffsetEl.checked = chatSettings.vodTimeMode !== 'broadcast'
         vodTimeBroadcastEl.checked = chatSettings.vodTimeMode === 'broadcast'
@@ -191,7 +186,6 @@
         vodClockEnabled: vodClockEnabledEl?.checked,
         vodClockFormat: vodClockFormatEl?.value,
         chatEnabled: chatEnabledEl?.checked,
-        useExtensionNotifications: useExtNotifyEl?.checked,
       })
 
     const persistExtConfig = async (nextConfig, msg = '已儲存設定。') => {
@@ -309,7 +303,6 @@
       vodClockEnabledEl,
       vodClockFormatEl,
       chatEnabledEl,
-      useExtNotifyEl,
     ]) {
       el?.addEventListener('change', () => {
         clearTimeout(extConfigSaveTimer)
@@ -347,24 +340,12 @@
     watchSoundEl?.addEventListener('change', () => {
       persistChatSettings({ watchSound: watchSoundEl.checked })
     })
-    watchDesktopNotifyEl?.addEventListener('change', () => {
-      persistChatSettings({ watchDesktopNotify: watchDesktopNotifyEl.checked })
-    })
     for (const radio of [vodTimeOffsetEl, vodTimeBroadcastEl]) {
       radio?.addEventListener('change', () => {
         if (!radio.checked) return
         persistChatSettings({ vodTimeMode: radio.value })
       })
     }
-
-    testNotifyBtn?.addEventListener('click', async () => {
-      try {
-        const res = await chrome.runtime.sendMessage({ type: 'TEST_NOTIFICATION' })
-        setStatus(res?.ok ? '已發送測試通知。' : '測試通知發送失敗。')
-      } catch (_) {
-        setStatus('測試通知發送失敗。')
-      }
-    })
 
     resetBtn?.addEventListener('click', async () => {
       clearTimeout(extConfigSaveTimer)
