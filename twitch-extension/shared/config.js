@@ -6,6 +6,7 @@
   const BRIDGE_DIR_TO_BRIDGE = 'to-bridge'
 
   const LOCAL_STORAGE_KEYS = Object.freeze({
+    extConfig: 'twitch-tweaks-ext-config-v1',
     chatSettings: 'twitch-live-chat-tweaks-settings-v1',
     favoriteEmotes: 'twitch-live-chat-tweaks-favorite-emotes-v1',
     pinnedStreamers: 'twitch-live-chat-tweaks-pinned-streamers-v1',

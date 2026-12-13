@@ -6,6 +6,7 @@
   const BRIDGE_CHANNEL = 'twitch-tweaks-bridge-v1'
   const BRIDGE_DIR_TO_MAIN = 'to-main'
   const BRIDGE_DIR_TO_BRIDGE = 'to-bridge'
+  const EXT_CONFIG_LOCAL_KEY = 'twitch-tweaks-ext-config-v1'
   const MAX_PINNED_STREAMERS = 200
   const MAX_FAVORITE_EMOTES = 200
 
@@ -240,7 +241,20 @@
     return clean
   }
 
-  let extConfig = normalizeExtConfig(DEFAULT_EXT_CONFIG)
+  const readInitialExtConfig = () => {
+    try {
+      const raw = window.localStorage?.getItem(EXT_CONFIG_LOCAL_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return normalizeExtConfig(parsed)
+        }
+      }
+    } catch (_) {}
+    return normalizeExtConfig(DEFAULT_EXT_CONFIG)
+  }
+
+  let extConfig = readInitialExtConfig()
   let syncedData = {
     chatSettings: null,
     pinnedStreamers: null,
@@ -287,6 +301,9 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return
+    if (event.origin && typeof location !== 'undefined' && location.origin && location.origin !== 'null' && event.origin !== location.origin) {
+      return
+    }
     const data = event.data
     if (
       !data ||
@@ -427,8 +444,24 @@
     },
   }
 
-  window.__twitchTweaksExt = api
-  window.__TWITCH_TWEAKS_EXT_ACTIVE__ = true
+  Object.freeze(api)
+  try {
+    Object.defineProperty(window, '__twitchTweaksExt', {
+      value: api,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    })
+    Object.defineProperty(window, '__TWITCH_TWEAKS_EXT_ACTIVE__', {
+      value: true,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    })
+  } catch (_) {
+    window.__twitchTweaksExt = api
+    window.__TWITCH_TWEAKS_EXT_ACTIVE__ = true
+  }
 
   sendToBridge({ type: 'MAIN_READY' })
 })()

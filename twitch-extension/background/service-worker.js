@@ -76,10 +76,17 @@
     return { ok: true }
   }
 
+  const isValidTwitchSender = (sender) => {
+    const extId = typeof chrome !== 'undefined' ? chrome.runtime?.id : ''
+    if (extId && sender?.id !== extId) return false
+    const senderUrl = String(sender?.url || sender?.tab?.url || '')
+    return senderUrl.startsWith('https://www.twitch.tv/')
+  }
+
   const handleWatchStatusUpdate = async (message, sender) => {
     const tabId = sender?.tab?.id
     if (typeof tabId !== 'number') return { ok: true }
-    const count = Math.max(0, Math.floor(Number(message?.onlineCount) || 0))
+    const count = Math.min(999, Math.max(0, Math.floor(Number(message?.onlineCount) || 0)))
     try {
       await chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' })
       if (count > 0) {
@@ -90,6 +97,7 @@
   }
 
   const handleMessage = (message, sender, sendResponse) => {
+    if (!isValidTwitchSender(sender)) return false
     const type = message?.type
     if (type !== 'PREPARE_SCREENSHOT_DOWNLOAD' && type !== 'WATCH_STATUS_UPDATE') {
       return false
@@ -114,10 +122,7 @@
 
   const handleDeterminingFilename = (item, suggest) => {
     const url = String(item?.url || item?.finalUrl || '')
-    if (
-      !url.startsWith('blob:https://www.twitch.tv/') &&
-      !url.startsWith('blob:http://www.twitch.tv/')
-    ) {
+    if (!url.startsWith('blob:https://www.twitch.tv/')) {
       return false
     }
 

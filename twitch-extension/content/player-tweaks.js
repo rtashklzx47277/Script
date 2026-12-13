@@ -2018,7 +2018,7 @@
   let lastRefresh = 0
 
   const scheduleRefresh = () => {
-    if (refreshTimer) return
+    if (!getExtConfig().playerEnabled || refreshTimer) return
 
     const wait = Math.max(0, REFRESH_INTERVAL - (Date.now() - lastRefresh))
     refreshTimer = setTimeout(() => {
@@ -2032,6 +2032,7 @@
     '.stream-chat, .video-chat, .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-fav-emotes'
 
   const observer = new MutationObserver((mutations) => {
+    if (!getExtConfig().playerEnabled) return
     for (const mutation of mutations) {
       if (!mutation.addedNodes.length && !mutation.removedNodes?.length) continue
       const target =
@@ -2076,12 +2077,19 @@
         if (state) {
           clearTimeout(state.volumeBarTimer)
           state.volumeBarTimer = 0
-          state.persistentBarText = ''
-          if (state.volumeBar) state.volumeBar.dataset.visible = 'false'
+          if (!cfg.playerEnabled || !state.liveCatchupTimer) {
+            state.persistentBarText = ''
+            if (state.volumeBar) state.volumeBar.dataset.visible = 'false'
+          } else if (state.persistentBarText && state.volumeBar) {
+            state.volumeBar.textContent = state.persistentBarText
+            state.volumeBar.dataset.visible = 'true'
+          }
         }
       }
     }
     if (!cfg.playerEnabled) {
+      clearTimeout(refreshTimer)
+      refreshTimer = 0
       for (const player of $$(PLAYER_SELECTOR)) {
         hideTooltip(player)
         hidePersistentStatusBar(player)

@@ -147,6 +147,7 @@
       STORAGE_KEYS.extConfigFallback
     )
     snapshot.extConfig = normalizeExtConfig(extEntry.value)
+    mirrorToLocalStorage(LOCAL_STORAGE_KEYS.extConfig, snapshot.extConfig)
 
     const chatEntry = readSyncWithFallback(
       syncData,
@@ -243,6 +244,9 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return
+    if (event.origin && typeof location !== 'undefined' && location.origin && location.origin !== 'null' && event.origin !== location.origin) {
+      return
+    }
     const data = event.data
     if (
       !data ||
@@ -333,7 +337,7 @@
       safeSendMessage({
         type: 'WATCH_STATUS_UPDATE',
         channel: payload.channel,
-        onlineCount: payload.onlineCount,
+        onlineCount: Math.min(999, Math.max(0, Math.floor(Number(payload.onlineCount) || 0))),
       })
     }
   })
@@ -357,6 +361,7 @@
             const next = normalizeExtConfig(change.newValue)
             if (!jsonEqual(snapshot.extConfig, next)) {
               snapshot.extConfig = next
+              mirrorToLocalStorage(LOCAL_STORAGE_KEYS.extConfig, next)
               changedKeys.push('extConfig')
             }
           }

@@ -565,6 +565,10 @@
   }
 
   const readSavedSettings = () => {
+    const syncedData = ext?.getSyncedData?.()
+    if (syncedData?.hydrated && syncedData.chatSettings && typeof syncedData.chatSettings === 'object' && !Array.isArray(syncedData.chatSettings)) {
+      return Object.assign(Object.create(null), syncedData.chatSettings)
+    }
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
       if (raw) {
@@ -574,7 +578,7 @@
         }
       }
     } catch (_) {}
-    const synced = ext?.getSyncedData?.()?.chatSettings
+    const synced = syncedData?.chatSettings
     if (synced && typeof synced === 'object' && !Array.isArray(synced)) {
       return Object.assign(Object.create(null), synced)
     }
@@ -2064,8 +2068,18 @@
     row.appendChild(time)
     for (const badge of message.badges) {
       const copy = badge.cloneNode(false)
-      copy.removeAttribute('tabindex')
-      copy.removeAttribute('title')
+      for (const attr of [...(copy.attributes || [])]) {
+        if (attr.name === 'tabindex' || attr.name === 'title' ||
+          attr.name.startsWith('on') || attr.name.startsWith('data-')) {
+          copy.removeAttribute(attr.name)
+        }
+      }
+      const safeSrc = safeArchiveUrl(copy.getAttribute?.('src') || '')
+      if (safeSrc) copy.setAttribute('src', safeSrc)
+      else copy.removeAttribute?.('src')
+      const safeSet = safeSrcset(copy.getAttribute?.('srcset') || '')
+      if (safeSet) copy.setAttribute('srcset', safeSet)
+      else copy.removeAttribute?.('srcset')
       row.appendChild(copy)
     }
     const author = document.createElement('strong')
@@ -2081,8 +2095,14 @@
       }
     }
     for (const link of $$('a', body)) {
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
+      const safeHref = safeArchiveUrl(link.getAttribute?.('href') || '')
+      if (safeHref) {
+        link.setAttribute('href', safeHref)
+        link.target = '_blank'
+        link.rel = 'noopener noreferrer'
+      } else {
+        link.removeAttribute?.('href')
+      }
     }
     row.appendChild(body)
     return row
@@ -3795,14 +3815,18 @@
 
   const loadFavoriteEmotes = () => {
     if (favoriteEmotesCache) return favoriteEmotesCache.map(item => ({ ...item }))
-    let parsed = null
-    try {
-      const raw = localStorage.getItem(FAVORITE_EMOTES_KEY)
-      if (raw) parsed = JSON.parse(raw)
-    } catch (_) {}
+    const syncedData = ext?.getSyncedData?.()
+    let parsed = syncedData?.hydrated && Array.isArray(syncedData.favoriteEmotes)
+      ? syncedData.favoriteEmotes
+      : null
     if (!Array.isArray(parsed)) {
-      const synced = ext?.getSyncedData?.()?.favoriteEmotes
-      if (Array.isArray(synced)) parsed = synced
+      try {
+        const raw = localStorage.getItem(FAVORITE_EMOTES_KEY)
+        if (raw) parsed = JSON.parse(raw)
+      } catch (_) {}
+    }
+    if (!Array.isArray(parsed) && Array.isArray(syncedData?.favoriteEmotes)) {
+      parsed = syncedData.favoriteEmotes
     }
     if (!Array.isArray(parsed)) {
       return []
@@ -4346,14 +4370,18 @@
 
   const loadPinnedStreamers = () => {
     if (pinnedStreamersCache) return [...pinnedStreamersCache]
-    let parsed = null
-    try {
-      const raw = localStorage.getItem(PINNED_STREAMERS_KEY)
-      if (raw) parsed = JSON.parse(raw)
-    } catch (_) {}
+    const syncedData = ext?.getSyncedData?.()
+    let parsed = syncedData?.hydrated && Array.isArray(syncedData.pinnedStreamers)
+      ? syncedData.pinnedStreamers
+      : null
     if (!Array.isArray(parsed)) {
-      const synced = ext?.getSyncedData?.()?.pinnedStreamers
-      if (Array.isArray(synced)) parsed = synced
+      try {
+        const raw = localStorage.getItem(PINNED_STREAMERS_KEY)
+        if (raw) parsed = JSON.parse(raw)
+      } catch (_) {}
+    }
+    if (!Array.isArray(parsed) && Array.isArray(syncedData?.pinnedStreamers)) {
+      parsed = syncedData.pinnedStreamers
     }
     if (!Array.isArray(parsed)) {
       return []
@@ -5293,7 +5321,7 @@
   }
 
   const scheduleRefresh = () => {
-    if (refreshTimer) return
+    if (!isChatEnabled() || refreshTimer) return
     refreshTimer = setTimeout(() => { refreshTimer = 0; refresh() }, 250)
   }
 
@@ -5326,6 +5354,8 @@
 
   let chatStyleEl = null
   const cleanupExtraDomForDisable = () => {
+    clearTimeout(refreshTimer)
+    refreshTimer = 0
     unmount()
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
@@ -5412,9 +5442,8 @@
       .ttc-users { display: flex; align-items: center; gap: 6px; }
       .ttc-users label { white-space: nowrap; }
       .ttc-users input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font-size: 12px; }
-      .ttc-toolbar button, .ttc-latest { padding: 6px 10px; border: 0; border-radius: 4px; color: #fff; background: #9147ff; cursor: pointer; }
       .ttc-users input, .ttc-users button[type="submit"] { box-sizing: border-box; height: 30px; font: inherit; }
-      .ttc-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; font-weight: 600; line-height: 1; }
+      .ttc-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; color: #fff; background: #9147ff; font-weight: 600; line-height: 1; cursor: pointer; }
       .ttc-users button[type="submit"]:hover { background: #772ce8; }
       .ttc-empty { padding: 24px 16px; text-align: center; font-size: 12px; line-height: 1.5; color: var(--color-text-alt-2, #adadb8); }
       .ttc-history-status { margin: 0; padding: 8px 12px; color: var(--color-text-alt-2, #adadb8); font-size: 12px; }
@@ -5464,7 +5493,7 @@
       .ttc-message .chat-image { max-height: 24px; vertical-align: middle; }
       .ttc-message a { color: var(--color-text-link, #bf94ff); text-decoration: none; overflow-wrap: anywhere; }
       .ttc-message a:hover { text-decoration: underline; }
-      .ttc-panel .ttc-latest { position: absolute; bottom: 10px; align-self: center; padding: 5px 12px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, rgba(24, 24, 27, 0.92)); backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32); font-size: 12px; font-weight: 600; }
+      .ttc-panel .ttc-latest { position: absolute; bottom: 10px; align-self: center; padding: 5px 12px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.22)); border-radius: 999px; color: var(--color-text-base, #efeff1); background: var(--color-background-base, rgba(24, 24, 27, 0.92)); backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32); font-size: 12px; font-weight: 600; cursor: pointer; }
       .ttc-panel .ttc-latest::before { content: '↓ '; content: '↓ ' / ''; }
       .ttc-panel .ttc-latest:hover { border-color: #9147ff; color: var(--color-text-link, #bf94ff); }
       .ttc-managing > .ttc-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; border-bottom: 0; }
@@ -5474,7 +5503,7 @@
       .ttc-targets { margin-top: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .ttc-targets > :not(.ttc-target-list) { flex-shrink: 0; }
       .ttc-target-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0 0 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); }
-      .ttc-panel .ttc-target-modes button { min-inline-size: 0; padding: 8px 4px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 12px; font-weight: 600; white-space: nowrap; text-align: center; }
+      .ttc-panel .ttc-target-modes button { min-inline-size: 0; padding: 8px 4px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-text-alt-2, #adadb8); background: transparent; font-size: 12px; font-weight: 600; white-space: nowrap; text-align: center; cursor: pointer; }
       .ttc-panel .ttc-target-modes button:hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
       .ttc-panel .ttc-target-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); background: transparent; }
       .ttc-panel .ttc-target-modes .ttc-mode-include[aria-pressed="true"] { border-bottom-color: #9147ff; }
@@ -5497,16 +5526,16 @@
       .ttc-watch-role-dot[data-role="mod"] { background: #22c55e; }
       .ttc-watch-role-dot[data-role="vip"] { background: #e879f9; }
       .ttc-watch-role-dot[data-role="live"] { background: #38bdf8; }
-      .ttc-watch-chip { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; min-block-size: 24px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.14); font: inherit; font-size: 11px; line-height: 1.3; cursor: pointer; }
-      .ttc-watch-chip[aria-pressed="true"] { border-color: #9147ff; background: rgba(145, 71, 255, 0.24); }
+      .ttc-panel .ttc-watch-chip { display: inline-flex; align-items: center; gap: 4px; min-inline-size: 0; max-inline-size: 100%; min-block-size: 24px; padding: 2px 8px; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 999px; color: var(--color-text-base, #efeff1); background: rgba(34, 197, 94, 0.14); font: inherit; font-size: 11px; line-height: 1.3; cursor: pointer; }
+      .ttc-panel .ttc-watch-chip[aria-pressed="true"] { border-color: #9147ff; background: rgba(145, 71, 255, 0.24); }
       .ttc-watch-role { flex-shrink: 0; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 1.4; letter-spacing: 0.02em; }
       .ttc-watch-role[data-role="mod"] { color: #22c55e; background: rgba(34, 197, 94, 0.18); }
       .ttc-watch-role[data-role="vip"] { color: #e879f9; background: rgba(224, 5, 185, 0.18); }
       .ttc-watch-role[data-role="live"] { color: #38bdf8; background: rgba(56, 189, 248, 0.18); }
       .ttc-watch-name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       @media (hover: hover) {
-        button.ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
-        button.ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
+        .ttc-panel button.ttc-watch-chip:hover { background: rgba(34, 197, 94, 0.25); }
+        .ttc-panel button.ttc-watch-chip[aria-pressed="true"]:hover { background: rgba(145, 71, 255, 0.34); }
         .ttc-panel .ttc-watch-refresh:not([aria-disabled="true"]):hover { background: var(--color-background-button-text-active, rgba(255, 255, 255, 0.16)); color: var(--color-text-base, #efeff1); }
       }
       @media (prefers-reduced-motion: no-preference) {
@@ -5515,18 +5544,18 @@
       @media (prefers-contrast: more) {
         .ttc-toggle[data-watch-online="true"] { outline: 1px solid currentColor; }
         .ttc-watch-banner { border-bottom-color: currentColor; }
-        .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border-color: currentColor; }
+        .ttc-panel .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border-color: currentColor; }
         .ttc-watch-chip:focus-visible, .ttc-panel .ttc-watch-refresh:focus-visible { outline: 2px solid currentColor; }
       }
       @media (forced-colors: active) {
         .ttc-toggle[data-watch-online="true"] { color: Highlight; forced-color-adjust: none; }
         .ttc-watch-banner { border-bottom-color: ButtonText; color: ButtonText; background: ButtonFace; }
-        .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
-        .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
+        .ttc-panel .ttc-watch-chip, .ttc-panel .ttc-watch-refresh, .ttc-watch-banner-item { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-panel .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
       .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-      .ttc-vod-time-modes button { padding: 2px 6px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; }
+      .ttc-vod-time-modes button { padding: 2px 6px; border: 0; border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
       .ttc-vod-time-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
       .ttc-target-search { display: flex; align-items: center; gap: 6px; margin-top: 6px; white-space: nowrap; }
       .ttc-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; height: 28px; padding: 4px 8px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 4px; color: inherit; background: transparent; font-size: 12px; }
@@ -5625,6 +5654,7 @@
     window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
     document.addEventListener('fullscreenchange', schedulePanelPosition)
     const observer = new MutationObserver(mutations => {
+      if (!isChatEnabled()) return
       if (mutations.some(mutation => {
         const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
         if (el?.closest?.('.ttc-fav-emotes')) return false
@@ -5685,6 +5715,7 @@
           if (history.saveQueue?.size || history.deleteQueue?.size) flushHistory(history).catch(() => {})
         }
       } else {
+        if (!isChatEnabled()) return
         pruneHistories()
         if (mounted) {
           syncCommunityWatch(mounted)
@@ -5692,11 +5723,11 @@
       }
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
-    setInterval(() => { if (!document.hidden) pruneHistories() }, 60000)
+    setInterval(() => { if (isChatEnabled() && !document.hidden) pruneHistories() }, 60000)
     // Twitch's SPA can reuse the same chat nodes on pushState without adding DOM.
     let lastPath = location.pathname
     setInterval(() => {
-      if (document.hidden || lastPath === location.pathname) return
+      if (!isChatEnabled() || document.hidden || lastPath === location.pathname) return
       lastPath = location.pathname
       scheduleRefresh()
     }, 1000)

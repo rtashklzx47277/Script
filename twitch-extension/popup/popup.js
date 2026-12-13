@@ -192,12 +192,12 @@
       extConfig = normalizeExtConfig(nextConfig)
       syncDisabledStates()
       try {
-        const target = await writeSyncWithFallback(
+        await writeSyncWithFallback(
           STORAGE_KEYS.extConfig,
           STORAGE_KEYS.extConfigFallback,
           extConfig
         )
-        setStatus(target === 'failed' ? '儲存設定失敗。' : msg)
+        setStatus(msg)
       } catch (_) {
         setStatus('儲存設定失敗。')
       }
@@ -351,8 +351,29 @@
       clearTimeout(extConfigSaveTimer)
       extConfigSaveTimer = 0
       extConfig = normalizeExtConfig(DEFAULT_EXT_CONFIG)
+      chatSettings = normalizeChatSettings({
+        ...chatSettings,
+        watchSound: DEFAULT_CHAT_SETTINGS.watchSound,
+        vodTimeMode: DEFAULT_CHAT_SETTINGS.vodTimeMode,
+      })
       renderAll()
-      await persistExtConfig(extConfig, '已恢復預設設定（已保留聊天室名單與最愛貼圖）。')
+      try {
+        await Promise.all([
+          writeSyncWithFallback(
+            STORAGE_KEYS.extConfig,
+            STORAGE_KEYS.extConfigFallback,
+            extConfig
+          ),
+          writeSyncWithFallback(
+            STORAGE_KEYS.chatSettings,
+            STORAGE_KEYS.chatSettingsFallback,
+            chatSettings
+          ),
+        ])
+        setStatus('已恢復預設設定（已保留聊天室名單與最愛貼圖）。')
+      } catch (_) {
+        setStatus('儲存設定失敗。')
+      }
     })
 
     try {

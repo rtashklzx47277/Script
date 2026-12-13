@@ -120,10 +120,15 @@ function createChromeMock({
   const badgeCalls = []
   const tabUpdates = []
   const windowUpdates = []
-  let activeSender = { tab: { id: 42, windowId: 7 } }
+  let activeSender = {
+    id: 'mock-id',
+    url: 'https://www.twitch.tv/shroud',
+    tab: { id: 42, windowId: 7, url: 'https://www.twitch.tv/shroud' },
+  }
 
   const chrome = {
     runtime: {
+      id: 'mock-id',
       getManifest: () => ({ version: manifestVersion }),
       getURL: (p) => `chrome-extension://mock-id/${p.replace(/^\/+/, '')}`,
       onInstalled: { addListener: (fn) => installedListeners.add(fn) },
@@ -224,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.5')
+  assert.equal(manifest.version, '1.0.6')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -269,10 +274,10 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
     assert.equal(buf.readUInt32BE(20), size)
   }
 
-  // Verify all content scripts exist and match Twitch
+  // Verify all content scripts exist and match Twitch over HTTPS only
   assert.equal(manifest.content_scripts.length, 3)
   for (const cs of manifest.content_scripts) {
-    assert.deepEqual(cs.matches, ['*://www.twitch.tv/*'])
+    assert.deepEqual(cs.matches, ['https://www.twitch.tv/*'])
     assert.equal(cs.all_frames, false)
     for (const file of cs.js) {
       assert.ok(fs.existsSync(path.join(EXT_DIR, file)), `Missing content script ${file}`)
@@ -420,7 +425,24 @@ test('service-worker handles install, download subfolder routing, and badges', a
   assert.equal(expiredRes.async, true)
   assert.equal(expiredRes.suggestion, undefined)
 
-  // Per-tab badge updates
+  // Insecure HTTP blob URL must not match
+  const httpBlob = await chrome._emitDeterminingFilename({
+    url: 'blob:http://www.twitch.tv/1234',
+    filename: 'http-shot.png',
+    mime: 'image/png',
+  })
+  assert.equal(httpBlob.async, false)
+
+  // Non-Twitch or wrong-extension sender must be rejected
+  chrome._setSender({ id: 'mock-id', url: 'https://evil.example/', tab: { id: 99, windowId: 1, url: 'https://evil.example/' } })
+  const evilOriginRes = await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 5 })
+  assert.equal(evilOriginRes, undefined)
+  chrome._setSender({ id: 'other-ext', url: 'https://www.twitch.tv/shroud', tab: { id: 42, windowId: 7, url: 'https://www.twitch.tv/shroud' } })
+  const wrongExtRes = await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 5 })
+  assert.equal(wrongExtRes, undefined)
+  chrome._setSender({ id: 'mock-id', url: 'https://www.twitch.tv/shroud', tab: { id: 42, windowId: 7, url: 'https://www.twitch.tv/shroud' } })
+
+  // Per-tab badge updates (clamped to 999)
   await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 2 })
   await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 0 })
   assert.deepEqual(plain(chrome._badgeCalls), [
@@ -575,10 +597,11 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
   assert.deepEqual(observed, [4])
   assert.deepEqual(observedPlayerEnabled, [false])
 
-  // Foreign message events (wrong source or missing channel marker) must be ignored
+  // Foreign message events (wrong source, wrong origin, or missing channel marker) must be ignored
   for (const fn of harness2.mainMessageListeners) {
     fn({
       source: {},
+      origin: 'https://www.twitch.tv',
       data: {
         __twitchTweaksBridge: configApi.BRIDGE_CHANNEL,
         direction: configApi.BRIDGE_DIR_TO_MAIN,
@@ -587,11 +610,39 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
     })
     fn({
       source: harness2.mainWin,
+      origin: 'https://evil.example',
+      data: {
+        __twitchTweaksBridge: configApi.BRIDGE_CHANNEL,
+        direction: configApi.BRIDGE_DIR_TO_MAIN,
+        payload: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 6 } },
+      },
+    })
+    fn({
+      source: harness2.mainWin,
+      origin: 'https://www.twitch.tv',
       data: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 6 } },
     })
   }
   await flushMicrotasks()
   assert.equal(harness2.mainWin.__twitchTweaksExt.getConfig().vodClockFormat, 4)
+
+  // __twitchTweaksExt API is frozen and non-enumerable
+  assert.equal(Object.isFrozen(harness2.mainWin.__twitchTweaksExt), true)
+  assert.equal(Object.prototype.propertyIsEnumerable.call(harness2.mainWin, '__twitchTweaksExt'), false)
+
+  // Cold-start synchronous extConfig seed prevents disabled flash before SYNC_STATE arrives
+  const coldStartHarness = createDualWorldHarness({
+    chrome,
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.extConfig]: JSON.stringify({
+        ...configApi.DEFAULT_EXT_CONFIG,
+        chatEnabled: false,
+        playerEnabled: false,
+      }),
+    },
+  })
+  assert.equal(coldStartHarness.mainWin.__twitchTweaksExt.getConfig().chatEnabled, false)
+  assert.equal(coldStartHarness.mainWin.__twitchTweaksExt.getConfig().playerEnabled, false)
 
   // Sync quota error falls back to chrome.storage.local for both pinnedStreamers and extConfig
   chrome.storage.sync.setFailOnSet(true)
@@ -619,7 +670,8 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
   })
   const prepOk = await harness2.mainWin.__twitchTweaksExt.prepareScreenshotDownload('shot.png', 'ScreenShot', 200)
   assert.equal(prepOk.ok, true)
-  assert.equal(localMap.size, 3)
+  assert.equal(localMap.size, 4)
+  assert.ok(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.extConfig))
 })
 
 // =========================================================================
@@ -894,6 +946,29 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
   assert.equal(prepCalls.length, 1)
   assert.equal(prepCalls[0].subfolder, 'ScreenShot')
   assert.equal(downloadClicks.length, 1)
+
+  // Turning off wheelVolumeEnabled while live catchup is active preserves '追直播中' bar
+  win.location.href = 'https://www.twitch.tv/shroud'
+  win.location.pathname = '/shroud'
+  video.duration = Infinity
+  video.currentTime = 0
+  video.buffered = { length: 1, start: () => 0, end: () => 5 }
+  video.paused = false
+  video.ended = false
+  extCfg = { ...extCfg, wheelVolumeEnabled: true, liveCatchupEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  const liveBtn = controls.querySelector('[data-twitch-player-tweaks="live-catchup"]')
+  assert.ok(liveBtn)
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(volumeBarEl.dataset.visible, 'true')
+  assert.equal(volumeBarEl.textContent, '追直播中')
+  extCfg = { ...extCfg, wheelVolumeEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(volumeBarEl.dataset.visible, 'true')
+  assert.equal(volumeBarEl.textContent, '追直播中')
+  extCfg = { ...extCfg, playerEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(volumeBarEl.dataset.visible, 'false')
 })
 
 // =========================================================================
@@ -1254,6 +1329,8 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.match(styleEl.textContent, /\.ttc-view-switch\s*\{/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-latest\s*\{[^}]*border-radius:\s*999px;/)
   assert.match(styleEl.textContent, /\.ttc-replies-toggle\s*\{[^}]*border-radius:\s*999px;/)
+  assert.equal(styleEl.textContent.includes('.ttc-toolbar button, .ttc-latest'), false)
+  assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-chip\s*\{/)
 
   // Toggling chat role checkboxes (Style B + Verified) persists settings, and replies checkbox is removed
   assert.equal(doc.querySelector('[name="replies"]'), null)
@@ -1356,6 +1433,60 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(doc.querySelectorAll('.ttc-list .ttc-message').length, 0)
   // Close filter view and restore verified=true for subsequent checks
   doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+
+  // Live DOM clone sanitizes unsafe link hrefs and badge attributes
+  const unsafeLine = doc.createElement('div')
+  unsafeLine.className = 'chat-line__message'
+  const unsafeHdr = unsafeLine.appendChild(doc.createElement('div'))
+  unsafeHdr.className = 'chat-line__username-container'
+  const badBadgeWrap = unsafeHdr.appendChild(doc.createElement('span'))
+  badBadgeWrap.setAttribute('data-a-target', 'chat-badge')
+  const badBadgeImg = badBadgeWrap.appendChild(doc.createElement('img'))
+  badBadgeImg.setAttribute('src', 'javascript:evil()')
+  badBadgeImg.setAttribute('alt', 'Verified')
+  badBadgeImg.setAttribute('onclick', 'evil()')
+  const unsafeAuthor = unsafeHdr.appendChild(doc.createElement('span'))
+  unsafeAuthor.setAttribute('data-a-target', 'chat-message-username')
+  unsafeAuthor.setAttribute('data-a-user', 'safe_verified')
+  unsafeAuthor.textContent = 'safe_verified'
+  const unsafeBody = unsafeLine.appendChild(doc.createElement('span'))
+  unsafeBody.setAttribute('data-a-target', 'chat-line-message-body')
+  const badLink = unsafeBody.appendChild(doc.createElement('a'))
+  badLink.setAttribute('href', 'javascript:alert(1)')
+  badLink.textContent = 'badlink'
+  const goodLink = unsafeBody.appendChild(doc.createElement('a'))
+  goodLink.setAttribute('href', 'https://example.com/ok')
+  goodLink.textContent = 'goodlink'
+  scroller.appendChild(unsafeLine)
+  verifiedToggle.checked = true
+  verifiedToggle.dispatchEvent({ type: 'change' })
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+  const clonedMsgs = doc.querySelectorAll('.ttc-list .ttc-message')
+  const verifiedRow = clonedMsgs.find((m) => m.textContent.includes('safe_verified'))
+  assert.ok(verifiedRow)
+  const clonedBadge = verifiedRow.querySelector('img')
+  assert.equal(clonedBadge.getAttribute('src'), null)
+  assert.equal(clonedBadge.getAttribute('onclick'), null)
+  const clonedLinks = verifiedRow.querySelectorAll('a')
+  assert.equal(clonedLinks[0].getAttribute('href'), null)
+  assert.equal(clonedLinks[1].getAttribute('href'), 'https://example.com/ok')
+  assert.equal(clonedLinks[1].target, '_blank')
+  assert.equal(clonedLinks[1].rel, 'noopener noreferrer')
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+
+  // Hydrated synced chatSettings overrides stale localStorage cache
+  localMap.set('twitch-live-chat-tweaks-settings-v1', JSON.stringify({
+    ...configApi.DEFAULT_CHAT_SETTINGS,
+    users: ['stale_local_user'],
+  }))
+  win.__twitchTweaksExt.getSyncedData = () => ({
+    chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['synced_cloud_user'], watchUsers: ['mod_friend'] },
+    pinnedStreamers: ['shroud'],
+    favoriteEmotes: [],
+    hydrated: true,
+  })
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(doc.querySelector('.ttc-mode-include').textContent, '包含 1')
 
   // VOD emote fetch offset fix works while enabled, bypasses when disabled
   currentPath = '/videos/987654'
@@ -1522,11 +1653,20 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
   await flushMicrotasks()
   assert.equal(chatOptions.disabled, true)
 
-  // Reset restores defaults without touching chat lists/favorites/pins
+  // Reset restores extConfig and chat display/sound defaults while preserving lists/favorites/pins
+  const watchSoundEl = elements.get('watch-sound')
+  watchSoundEl.checked = false
+  await watchSoundEl.dispatchEvent({ type: 'change' })
+  await flushMicrotasks()
+  assert.equal(chrome.storage.sync._store.get('chatSettings').watchSound, false)
+  assert.equal(chrome.storage.sync._store.get('chatSettings').vodTimeMode, 'broadcast')
+
   await resetBtn.dispatchEvent({ type: 'click' })
   await flushMicrotasks()
   assert.equal(chrome.storage.sync._store.get('extConfig').playerEnabled, true)
   assert.equal(chrome.storage.sync._store.get('extConfig').vodClockFormat, 1)
+  assert.equal(chrome.storage.sync._store.get('chatSettings').watchSound, true)
+  assert.equal(chrome.storage.sync._store.get('chatSettings').vodTimeMode, 'offset')
   assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['alice', 'bob'])
   assert.deepEqual(chrome.storage.sync._store.get('pinnedStreamers'), ['streamer1'])
   assert.equal(chrome.storage.local._store.get('favoriteEmotes').length, 1)

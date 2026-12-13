@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Tweaks",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "整合 Twitch 播放器強化（截圖、滾輪音量與增益、VOD 直播時刻、微加速追平）與聊天室強化（目標篩選、7 天紀錄、刪訊保留、社群監控、最愛貼圖與釘選實況主）。",
   "permissions": [
     "storage",
@@ -27,7 +27,7 @@
   "content_scripts": [
     {
       "matches": [
-        "*://www.twitch.tv/*"
+        "https://www.twitch.tv/*"
       ],
       "js": [
         "shared/config.js",
@@ -39,7 +39,7 @@
     },
     {
       "matches": [
-        "*://www.twitch.tv/*"
+        "https://www.twitch.tv/*"
       ],
       "js": [
         "content/main-runtime.js",
@@ -51,7 +51,7 @@
     },
     {
       "matches": [
-        "*://www.twitch.tv/*"
+        "https://www.twitch.tv/*"
       ],
       "js": [
         "content/player-tweaks.js"
