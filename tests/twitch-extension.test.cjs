@@ -229,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.6')
+  assert.equal(manifest.version, '1.0.7')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -971,6 +971,158 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
   assert.equal(volumeBarEl.dataset.visible, 'false')
 })
 
+test('player-tweaks skips DOM injection and wheel listeners when playerEnabled is false at cold start', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG, playerEnabled: false }
+  const cfgListeners = new Set()
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this._hidden = false
+      this.textContent = ''
+    }
+    get hidden() { return this._hidden }
+    set hidden(v) { this._hidden = Boolean(v) }
+    get isConnected() { return true }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    appendChild(c) { c.remove?.(); c._parent = this; this.children.push(c); return c }
+    insertBefore(c, ref) {
+      c.remove?.(); c._parent = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c); else this.children.splice(i, 0, c)
+      return c
+    }
+    remove() {
+      if (!this._parent) return
+      const i = this._parent.children.indexOf(this)
+      if (i !== -1) this._parent.children.splice(i, 1)
+      this._parent = null
+    }
+    cloneNode() {
+      const c = new El(this.tagName)
+      c.className = this.className
+      c.attrs = new Map(this.attrs)
+      return c
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v))
+      if (k === 'class') this.className = String(v)
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+        this.dataset[camel] = String(v)
+      }
+      if (k === 'hidden') this._hidden = true
+    }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this._hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    removeEventListener() {}
+    closest() { return null }
+    contains(node) { return node === this || this.children.some((c) => c.contains(node)) }
+    matches(sel) {
+      return sel.split(',').some((p) => {
+        p = p.trim()
+        if (p.includes('player-theatre-mode-button')) return this.getAttribute('data-a-target') === 'player-theatre-mode-button'
+        if (p.includes('video-player')) return this.getAttribute('data-a-target') === 'video-player'
+        if (p.includes('twitch-player-tweaks-slot')) {
+          const m = p.match(/\[data-twitch-player-tweaks-slot="([^"]+)"\]/)
+          if (m) return this.getAttribute('data-twitch-player-tweaks-slot') === m[1] || this.dataset.twitchPlayerTweaksSlot === m[1]
+        }
+        if (p.includes('twitch-player-tweaks')) {
+          const m = p.match(/\[data-twitch-player-tweaks="([^"]+)"\]/)
+          if (m) return this.getAttribute('data-twitch-player-tweaks') === m[1] || this.dataset.twitchPlayerTweaks === m[1]
+        }
+        if (p.startsWith('.')) return (this.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === this.tagName.toLowerCase()
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children
+        .filter((c) => c.nodeType === 1)
+        .flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const player = body.appendChild(new El('div'))
+  player.setAttribute('data-a-target', 'video-player')
+  const controls = player.appendChild(new El('div'))
+  controls.className = 'player-controls__right-control-group'
+  const theaterBtn = controls.appendChild(new El('div')).appendChild(new El('div')).appendChild(new El('button'))
+  theaterBtn.setAttribute('data-a-target', 'player-theatre-mode-button')
+  const video = player.appendChild(new El('video'))
+  video.videoWidth = 1920
+  video.videoHeight = 1080
+  video.volume = 0.5
+
+  const doc = {
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  const win = {
+    document: doc,
+    location: { href: 'https://www.twitch.tv/shroud', origin: 'https://www.twitch.tv', pathname: '/shroud' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    HTMLInputElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    URL,
+    navigator: {},
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+    },
+  }
+  win.window = win
+  win.globalThis = win
+  const fakeTimers = createFakeTimers()
+  runScript('content/player-tweaks.js', {
+    ...win,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    Intl,
+  })
+  await flushMicrotasks()
+
+  assert.equal(htmlEl.dataset.twtHideExtras, 'false')
+  assert.equal(player.querySelector('.twitch-player-tweaks-volume-bar'), null)
+  assert.equal(player.querySelector('.twitch-player-tweaks-tooltip'), null)
+  assert.equal(controls.querySelector('[data-twitch-player-tweaks="screenshot"]'), null)
+  assert.equal(Boolean(player.listeners.get('wheel')?.length), false)
+
+  extCfg = { ...extCfg, playerEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.ok(controls.querySelector('[data-twitch-player-tweaks="screenshot"]'))
+  assert.ok(player.querySelector('.twitch-player-tweaks-volume-bar'))
+  assert.ok((player.listeners.get('wheel')?.length || 0) >= 1)
+})
+
 // =========================================================================
 // 6. content/chat-tweaks.js
 // =========================================================================
@@ -1431,10 +1583,26 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   verifiedToggle.dispatchEvent({ type: 'change' })
   assert.equal(verifiedSrcLine.classList.contains('ttc-vod-target-line'), false)
   assert.equal(doc.querySelectorAll('.ttc-list .ttc-message').length, 0)
+
+  // Moderator badge detection supports UUID inside srcset regardless of alt localization
+  const modSrcsetLine = makeChatLine({
+    user: 'mod_via_srcset',
+    badgeSrcset: 'https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/2 2x',
+    badgeAlt: 'ModRole',
+    text: 'hello from mod srcset',
+  })
+  scroller.appendChild(modSrcsetLine)
+  const modToggle = doc.querySelector('[name="moderators"]')
+  modToggle.checked = true
+  modToggle.dispatchEvent({ type: 'change' })
+  assert.ok(doc.querySelectorAll('.ttc-list .ttc-message').some((item) => item.textContent.includes('mod_via_srcset')))
+  modToggle.checked = false
+  modToggle.dispatchEvent({ type: 'change' })
+
   // Close filter view and restore verified=true for subsequent checks
   doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
 
-  // Live DOM clone sanitizes unsafe link hrefs and badge attributes
+  // Live DOM clone sanitizes unsafe link hrefs, badge attributes, and body image URLs
   const unsafeLine = doc.createElement('div')
   unsafeLine.className = 'chat-line__message'
   const unsafeHdr = unsafeLine.appendChild(doc.createElement('div'))
@@ -1457,6 +1625,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const goodLink = unsafeBody.appendChild(doc.createElement('a'))
   goodLink.setAttribute('href', 'https://example.com/ok')
   goodLink.textContent = 'goodlink'
+  const badBodyImg = unsafeBody.appendChild(doc.createElement('img'))
+  badBodyImg.setAttribute('src', 'javascript:alert(1)')
+  badBodyImg.setAttribute('srcset', 'javascript:alert(2) 1x')
+  badBodyImg.setAttribute('onclick', 'evil()')
+  const goodBodyImg = unsafeBody.appendChild(doc.createElement('img'))
+  goodBodyImg.setAttribute('src', 'https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0')
   scroller.appendChild(unsafeLine)
   verifiedToggle.checked = true
   verifiedToggle.dispatchEvent({ type: 'change' })
@@ -1464,9 +1638,13 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const clonedMsgs = doc.querySelectorAll('.ttc-list .ttc-message')
   const verifiedRow = clonedMsgs.find((m) => m.textContent.includes('safe_verified'))
   assert.ok(verifiedRow)
-  const clonedBadge = verifiedRow.querySelector('img')
-  assert.equal(clonedBadge.getAttribute('src'), null)
-  assert.equal(clonedBadge.getAttribute('onclick'), null)
+  const clonedImgs = verifiedRow.querySelectorAll('img')
+  assert.equal(clonedImgs[0].getAttribute('src'), null)
+  assert.equal(clonedImgs[0].getAttribute('onclick'), null)
+  assert.equal(clonedImgs[1].getAttribute('src'), null)
+  assert.equal(clonedImgs[1].getAttribute('srcset'), null)
+  assert.equal(clonedImgs[1].getAttribute('onclick'), null)
+  assert.equal(clonedImgs[2].getAttribute('src'), 'https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0')
   const clonedLinks = verifiedRow.querySelectorAll('a')
   assert.equal(clonedLinks[0].getAttribute('href'), null)
   assert.equal(clonedLinks[1].getAttribute('href'), 'https://example.com/ok')
@@ -1497,9 +1675,22 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const patchedData = await patchedResp.json()
   assert.equal(patchedData.data.video.comments.edges[0].node.message.fragments[1].emote.from, 3)
 
+  // Mount favorite emotes picker, then verify search input does not re-inject after chatEnabled=false
+  const picker = body.appendChild(doc.createElement('div'))
+  picker.setAttribute('data-a-target', 'emote-picker')
+  const pickerSearchInput = picker.appendChild(doc.createElement('input'))
+  const pickerScroll = picker.appendChild(doc.createElement('div'))
+  pickerScroll.className = 'emote-picker__scrollable-area'
+  for (const fn of syncListeners) fn({ changedKeys: ['favoriteEmotes'] })
+  assert.ok(doc.querySelector('.ttc-fav-emotes'))
+
   extCfg = { ...extCfg, chatEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(styleEl.disabled, true)
+  assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
+  pickerSearchInput.value = 'Kappa'
+  pickerSearchInput.dispatchEvent({ type: 'input' })
+  assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
   assert.deepEqual(plain(statusCalls.at(-1)), { channel: '', count: 0 })
 
   const clearEvt2 = new MessageEventMock('@target-msg-id=m2;login=someone :tmi.twitch.tv CLEARMSG #shroud :bad msg', ircTarget)
@@ -1670,4 +1861,118 @@ test('popup hydrates settings, disables child fieldsets, persists changes, and p
   assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['alice', 'bob'])
   assert.deepEqual(chrome.storage.sync._store.get('pinnedStreamers'), ['streamer1'])
   assert.equal(chrome.storage.local._store.get('favoriteEmotes').length, 1)
+})
+
+test('popup disables controls while loading and ignores pre-load actions', async () => {
+  const chrome = createChromeMock({
+    syncInitial: {
+      [configApi.STORAGE_KEYS.extConfig]: { ...configApi.DEFAULT_EXT_CONFIG },
+      [configApi.STORAGE_KEYS.chatSettings]: {
+        ...configApi.DEFAULT_CHAT_SETTINGS,
+        users: ['alice', 'bob'],
+        watchSound: true,
+      },
+    },
+  })
+
+  let releaseSyncGet
+  const origSyncGet = chrome.storage.sync.get
+  chrome.storage.sync.get = (keys) => new Promise((resolve) => {
+    releaseSyncGet = () => resolve(origSyncGet(keys))
+  })
+
+  const elements = new Map()
+  const makeEl = (tag, id, extra = {}) => {
+    const listeners = new Map()
+    const el = {
+      tagName: tag,
+      id,
+      checked: false,
+      disabled: false,
+      hidden: false,
+      value: '',
+      textContent: '',
+      options: extra.options || [],
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, [])
+        listeners.get(type).push(fn)
+      },
+      dispatchEvent: async (evt) => {
+        if (el.disabled) return
+        for (const fn of listeners.get(evt.type) || []) await fn(evt)
+      },
+      ...extra,
+    }
+    elements.set(id, el)
+    return el
+  }
+
+  makeEl('form', 'settings-form')
+  makeEl('span', 'ext-version')
+  makeEl('span', 'sync-badge', { hidden: true })
+  makeEl('p', 'status')
+  makeEl('p', 'synced-summary')
+  const playerEnabled = makeEl('input', 'player-enabled')
+  const playerOptions = makeEl('fieldset', 'player-options')
+  makeEl('input', 'hide-clip-extensions')
+  makeEl('input', 'wheel-volume-enabled')
+  makeEl('input', 'max-volume-gain', { value: '3' })
+  makeEl('output', 'max-volume-gain-output')
+  makeEl('input', 'screenshot-enabled')
+  makeEl('input', 'screenshot-use-subfolder')
+  makeEl('input', 'screenshot-subfolder', { value: 'ScreenShot' })
+  makeEl('input', 'live-catchup-enabled')
+  makeEl('input', 'live-catchup-rate', { value: '1.5' })
+  makeEl('output', 'live-catchup-rate-output')
+  makeEl('input', 'live-catchup-target-buffer', { value: '1.0' })
+  makeEl('output', 'live-catchup-target-buffer-output')
+  makeEl('input', 'vod-clock-enabled')
+  makeEl('select', 'vod-clock-format', {
+    options: [1, 2, 3, 4, 5, 6].map((v) => ({ value: String(v), textContent: '' })),
+  })
+  const chatEnabled = makeEl('input', 'chat-enabled')
+  const chatOptions = makeEl('fieldset', 'chat-options')
+  const watchSound = makeEl('input', 'watch-sound')
+  makeEl('input', 'vod-time-offset', { value: 'offset' })
+  makeEl('input', 'vod-time-broadcast', { value: 'broadcast' })
+  const resetBtn = makeEl('button', 'reset-btn')
+
+  const doc = {
+    readyState: 'loading',
+    activeElement: null,
+    addEventListener: () => {},
+    getElementById: (id) => elements.get(id) || null,
+  }
+
+  const fakeTimers = createFakeTimers()
+  const ctx = runScript('popup/popup.js', {
+    chrome,
+    document: doc,
+    __TWITCH_TWEAKS_CONFIG__: configApi,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    module: { exports: {} },
+  })
+
+  const initPromise1 = ctx.module.exports.initPopup(doc)
+  const initPromise2 = ctx.module.exports.initPopup(doc)
+
+  assert.equal(playerEnabled.disabled, true)
+  assert.equal(chatEnabled.disabled, true)
+  assert.equal(playerOptions.disabled, true)
+  assert.equal(chatOptions.disabled, true)
+  assert.equal(resetBtn.disabled, true)
+
+  await resetBtn.dispatchEvent({ type: 'click' })
+  watchSound.checked = false
+  await watchSound.dispatchEvent({ type: 'change' })
+
+  releaseSyncGet()
+  const [ctrl1, ctrl2] = await Promise.all([initPromise1, initPromise2])
+  assert.equal(ctrl1, ctrl2)
+  assert.equal(playerEnabled.disabled, false)
+  assert.equal(chatEnabled.disabled, false)
+  assert.equal(resetBtn.disabled, false)
+  assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['alice', 'bob'])
+  assert.equal(chrome.storage.sync._store.get('chatSettings').watchSound, true)
 })

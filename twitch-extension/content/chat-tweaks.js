@@ -1815,6 +1815,7 @@
     const badges = $$('[data-a-target="chat-badge"] img, img.chat-badge', authorContainer).filter(badge => !body.contains?.(badge))
     const moderator = badges.some(badge =>
       (badge.getAttribute('src') || '').includes(MODERATOR_BADGE) ||
+      (badge.getAttribute('srcset') || '').includes(MODERATOR_BADGE) ||
       /^(moderator|管理員(?:徽章)?|モデレーター)$/i.test((badge.getAttribute('alt') || '').trim()))
     const broadcaster = (Boolean(channel) && user === channel) || badges.some(badge =>
       (badge.getAttribute('src') || '').includes(BROADCASTER_BADGE) ||
@@ -2103,6 +2104,14 @@
       } else {
         link.removeAttribute?.('href')
       }
+    }
+    for (const img of $$('img', body)) {
+      const safeSrc = safeArchiveUrl(img.getAttribute?.('src') || '')
+      if (safeSrc) img.setAttribute('src', safeSrc)
+      else img.removeAttribute?.('src')
+      const safeSet = safeSrcset(img.getAttribute?.('srcset') || '')
+      if (safeSet) img.setAttribute('srcset', safeSet)
+      else img.removeAttribute?.('srcset')
     }
     row.appendChild(body)
     return row
@@ -4170,7 +4179,7 @@
   }
 
   const renderFavoritesSection = (picker, force = false) => {
-    if (!picker) return false
+    if (!picker || !isChatEnabled()) return false
     const searchInput = $('input', picker)
     if (searchInput && !boundPickerInputs.has(searchInput)) {
       boundPickerInputs.add(searchInput)

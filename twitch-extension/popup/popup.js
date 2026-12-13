@@ -43,10 +43,13 @@
     }
   }
 
-  const initPopup = async (doc = document) => {
+  const initPopup = (doc = document) => {
     const form = doc.getElementById('settings-form')
     if (!form) return null
-    if (form.__twtPopupController) return form.__twtPopupController
+    if (form.__twtPopupController) return Promise.resolve(form.__twtPopupController)
+    if (form.__twtPopupInitPromise) return form.__twtPopupInitPromise
+
+    const runInit = async () => {
 
     const versionBadge = doc.getElementById('ext-version')
     const syncBadge = doc.getElementById('sync-badge')
@@ -293,6 +296,19 @@
       renderAll()
     }
 
+    if (playerEnabledEl) playerEnabledEl.disabled = true
+    if (chatEnabledEl) chatEnabledEl.disabled = true
+    if (playerOptionsEl) playerOptionsEl.disabled = true
+    if (chatOptionsEl) chatOptionsEl.disabled = true
+    if (resetBtn) resetBtn.disabled = true
+
+    await loadAll()
+
+    if (playerEnabledEl) playerEnabledEl.disabled = false
+    if (chatEnabledEl) chatEnabledEl.disabled = false
+    if (resetBtn) resetBtn.disabled = false
+    syncDisabledStates()
+
     for (const el of [
       playerEnabledEl,
       hideClipExtensionsEl,
@@ -429,12 +445,16 @@
       })
     } catch (_) {}
 
-    await loadAll()
     const controller = {
       getState: () => ({ extConfig, chatSettings, pinnedCount, favoriteEmoteCount }),
     }
     form.__twtPopupController = controller
     return controller
+    }
+
+    const initPromise = runInit()
+    form.__twtPopupInitPromise = initPromise
+    return initPromise
   }
 
   if (typeof document !== 'undefined') {

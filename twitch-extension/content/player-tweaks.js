@@ -561,10 +561,10 @@
   }
 
   const hidePersistentStatusBar = (player) => {
-    const state = ensurePlayerState(player)
-    if (!state.persistentBarText) return
+    const state = playerStates.get(player)
+    if (!state || !state.persistentBarText) return
     state.persistentBarText = ''
-    if (!state.volumeBarTimer) state.volumeBar.dataset.visible = 'false'
+    if (!state.volumeBarTimer && state.volumeBar) state.volumeBar.dataset.visible = 'false'
   }
 
   const showVolumeBar = (player, volume) => {
@@ -700,7 +700,11 @@
   }
 
   const hideTooltip = (player) => {
-    const state = ensurePlayerState(player)
+    const state = playerStates.get(player)
+    if (!state) {
+      if (openTooltipPlayer === player) openTooltipPlayer = null
+      return
+    }
     clearTimeout(state.tooltipHideTimer)
     state.tooltipHideTimer = 0
     if (state.tooltipRefreshTimer) {
@@ -1584,16 +1588,18 @@
 
   const ensureLiveCatchupButton = (player, vodId = getVodIdFromUrl(location.href)) => {
     const cfg = getExtConfig()
-    const state = ensurePlayerState(player)
     const live = cfg.playerEnabled && cfg.liveCatchupEnabled && isLivePlayer(player, vodId)
     if (!live) {
-      state.liveButtonHovered = false
-      if (state.liveCatchupTimer) stopLiveCatchup(player, '', true)
-      if (state.liveSlot) {
-        state.liveSlot.hidden = true
-        state.liveSlot.setAttribute?.('hidden', '')
-        if (state.tooltipButton && state.tooltipButton === state.liveButton) {
-          hideTooltip(player)
+      const state = playerStates.get(player)
+      if (state) {
+        state.liveButtonHovered = false
+        if (state.liveCatchupTimer) stopLiveCatchup(player, '', true)
+        if (state.liveSlot) {
+          state.liveSlot.hidden = true
+          state.liveSlot.setAttribute?.('hidden', '')
+          if (state.tooltipButton && state.tooltipButton === state.liveButton) {
+            hideTooltip(player)
+          }
         }
       }
       for (const slot of $$('[data-twitch-player-tweaks-slot="live-catchup"]', player)) {
@@ -1602,6 +1608,7 @@
       }
       return
     }
+    const state = ensurePlayerState(player)
 
     const theaterButton = state.theaterButton?.isConnected
       ? state.theaterButton
@@ -1877,11 +1884,12 @@
 
   const ensureVodClock = (player, vodId) => {
     const cfg = getExtConfig()
-    const state = ensurePlayerState(player)
     if (!cfg.playerEnabled || !cfg.vodClockEnabled || !vodId) {
-      removeVodClock(state)
+      const existingState = playerStates.get(player)
+      if (existingState) removeVodClock(existingState)
       return
     }
+    const state = ensurePlayerState(player)
     if (state.vodClockId && state.vodClockId !== vodId) {
       removeVodClock(state)
     }
@@ -1963,6 +1971,7 @@
   let lastRefreshPath = location.pathname
 
   const refresh = () => {
+    const enabled = getExtConfig().playerEnabled
     const currentPath = location.pathname
     const pathChanged = currentPath !== lastRefreshPath
     if (pathChanged) lastRefreshPath = currentPath
@@ -1972,7 +1981,7 @@
     for (const player of $$(PLAYER_SELECTOR)) {
       if (pathChanged) playerInstanceCache.delete(player)
       currentPlayers.add(player)
-      ensurePlayerState(player)
+      if (enabled) ensurePlayerState(player)
       ensureScreenshotButtons(player)
       ensureLiveCatchupButton(player, vodId)
       ensureVodClock(player, vodId)
