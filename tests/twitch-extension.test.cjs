@@ -1,0 +1,1325 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+
+const ROOT = path.join(__dirname, '..')
+const EXT_DIR = path.join(ROOT, 'twitch-extension')
+const configApi = require(path.join(EXT_DIR, 'shared', 'config.js'))
+
+const plain = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+
+function createFakeTimers() {
+  let nextId = 1
+  const timers = new Map()
+  return {
+    setTimeout: (fn, delay = 0) => {
+      const id = nextId++
+      timers.set(id, { fn, delay, interval: false })
+      return id
+    },
+    clearTimeout: (id) => {
+      timers.delete(id)
+    },
+    setInterval: (fn, delay = 0) => {
+      const id = nextId++
+      timers.set(id, { fn, delay, interval: true })
+      return id
+    },
+    clearInterval: (id) => {
+      timers.delete(id)
+    },
+    count: () => timers.size,
+  }
+}
+
+function createStorageArea(initial = {}, { failOnSet = false } = {}) {
+  const store = new Map(Object.entries(initial).map(([k, v]) => [k, structuredClone(v)]))
+  return {
+    _store: store,
+    failOnSet,
+    async get(keys) {
+      if (keys === null || keys === undefined) {
+        const out = {}
+        for (const [k, v] of store.entries()) out[k] = structuredClone(v)
+        return out
+      }
+      const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys))
+      const defaults = typeof keys === 'object' && !Array.isArray(keys) ? keys : {}
+      const out = {}
+      for (const k of list) {
+        if (store.has(k)) out[k] = structuredClone(store.get(k))
+        else if (Object.prototype.hasOwnProperty.call(defaults, k)) out[k] = structuredClone(defaults[k])
+      }
+      return out
+    },
+    async set(obj) {
+      if (this.failOnSet) throw new Error('QUOTA_BYTES_PER_ITEM quota exceeded')
+      const changes = {}
+      for (const [k, v] of Object.entries(obj)) {
+        const oldValue = store.has(k) ? structuredClone(store.get(k)) : undefined
+        const newValue = structuredClone(v)
+        store.set(k, newValue)
+        changes[k] = { oldValue, newValue }
+      }
+      return changes
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys]
+      const changes = {}
+      for (const k of list) {
+        if (store.has(k)) {
+          const oldValue = structuredClone(store.get(k))
+          store.delete(k)
+          changes[k] = { oldValue, newValue: undefined }
+        }
+      }
+      return changes
+    },
+  }
+}
+
+function createChromeMock({
+  syncInitial = {},
+  localInitial = {},
+  sessionInitial = {},
+  failSyncSet = false,
+  manifestVersion = '1.0.0',
+} = {}) {
+  const storageListeners = new Set()
+  const messageListeners = new Set()
+  const installedListeners = new Set()
+  const determiningListeners = new Set()
+  const notificationClickedListeners = new Set()
+  const notificationClosedListeners = new Set()
+
+  const syncArea = createStorageArea(syncInitial, { failOnSet: failSyncSet })
+  const localArea = createStorageArea(localInitial)
+  const sessionArea = createStorageArea(sessionInitial)
+
+  const wrapArea = (area, areaName) => ({
+    get: (keys) => area.get(keys),
+    set: async (obj) => {
+      const changes = await area.set(obj)
+      if (Object.keys(changes).length) {
+        for (const fn of [...storageListeners]) fn(changes, areaName)
+      }
+    },
+    remove: async (keys) => {
+      const changes = await area.remove(keys)
+      if (Object.keys(changes).length) {
+        for (const fn of [...storageListeners]) fn(changes, areaName)
+      }
+    },
+    _store: area._store,
+    setFailOnSet: (flag) => { area.failOnSet = flag },
+  })
+
+  const notifications = new Map()
+  const badgeCalls = []
+  const tabUpdates = []
+  const windowUpdates = []
+  let activeSender = { tab: { id: 42, windowId: 7 } }
+
+  const chrome = {
+    runtime: {
+      getManifest: () => ({ version: manifestVersion }),
+      getURL: (p) => `chrome-extension://mock-id/${p.replace(/^\/+/, '')}`,
+      onInstalled: { addListener: (fn) => installedListeners.add(fn) },
+      onMessage: { addListener: (fn) => messageListeners.add(fn) },
+      sendMessage: (msg) =>
+        new Promise((resolve) => {
+          let responded = false
+          const sendResponse = (res) => {
+            if (responded) return
+            responded = true
+            resolve(res)
+          }
+          for (const fn of [...messageListeners]) {
+            const ret = fn(msg, activeSender, sendResponse)
+            if (ret === true) return
+          }
+          if (!responded) resolve(undefined)
+        }),
+    },
+    storage: {
+      sync: wrapArea(syncArea, 'sync'),
+      local: wrapArea(localArea, 'local'),
+      session: wrapArea(sessionArea, 'session'),
+      onChanged: { addListener: (fn) => storageListeners.add(fn) },
+    },
+    downloads: {
+      onDeterminingFilename: { addListener: (fn) => determiningListeners.add(fn) },
+    },
+    notifications: {
+      create: async (id, options) => {
+        notifications.set(id, options)
+        return id
+      },
+      clear: async (id) => notifications.delete(id),
+      onClicked: { addListener: (fn) => notificationClickedListeners.add(fn) },
+      onClosed: { addListener: (fn) => notificationClosedListeners.add(fn) },
+    },
+    action: {
+      setBadgeText: async (details) => badgeCalls.push({ fn: 'setBadgeText', ...details }),
+      setBadgeBackgroundColor: async (details) =>
+        badgeCalls.push({ fn: 'setBadgeBackgroundColor', ...details }),
+    },
+    tabs: {
+      update: async (tabId, props) => tabUpdates.push({ tabId, props }),
+    },
+    windows: {
+      update: async (windowId, props) => windowUpdates.push({ windowId, props }),
+    },
+    _emitInstalled: async (details = { reason: 'install' }) => {
+      for (const fn of [...installedListeners]) await fn(details)
+    },
+    _emitDeterminingFilename: (item) =>
+      new Promise((resolve) => {
+        let handled = false
+        for (const fn of [...determiningListeners]) {
+          const ret = fn(item, (suggestion) => {
+            handled = true
+            resolve({ async: true, suggestion })
+          })
+          if (ret === true) return
+        }
+        if (!handled) resolve({ async: false, suggestion: undefined })
+      }),
+    _emitNotificationClicked: async (id) => {
+      for (const fn of [...notificationClickedListeners]) await fn(id)
+    },
+    _emitNotificationClosed: async (id) => {
+      for (const fn of [...notificationClosedListeners]) await fn(id)
+    },
+    _setSender: (s) => { activeSender = s },
+    _notifications: notifications,
+    _badgeCalls: badgeCalls,
+    _tabUpdates: tabUpdates,
+    _windowUpdates: windowUpdates,
+  }
+
+  return chrome
+}
+
+function runScript(relPath, contextObj) {
+  const code = fs.readFileSync(path.join(EXT_DIR, relPath), 'utf8')
+  const ctx = vm.createContext(contextObj)
+  vm.runInContext(code, ctx, { filename: relPath })
+  return ctx
+}
+
+const flushMicrotasks = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => setImmediate(r))
+  }
+}
+
+// =========================================================================
+// 1. Manifest, icons, and Popup HTML static invariants
+// =========================================================================
+test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () => {
+  const manifestPath = path.join(EXT_DIR, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+
+  assert.equal(manifest.manifest_version, 3)
+  assert.deepEqual(manifest.permissions, ['storage', 'downloads', 'notifications'])
+  assert.equal(manifest.host_permissions, undefined)
+
+  // Verify service worker and popup exist
+  assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.background.service_worker)))
+  assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.action.default_popup)))
+
+  // Verify icons exist, have PNG signature, and exact pixel dimensions in IHDR
+  for (const [sizeStr, iconRel] of Object.entries(manifest.icons)) {
+    const size = Number(sizeStr)
+    const iconPath = path.join(EXT_DIR, iconRel)
+    assert.ok(fs.existsSync(iconPath), `Missing icon ${iconRel}`)
+    const buf = fs.readFileSync(iconPath)
+    assert.deepEqual([...buf.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR')
+    assert.equal(buf.readUInt32BE(16), size)
+    assert.equal(buf.readUInt32BE(20), size)
+  }
+
+  // Verify all content scripts exist and match Twitch
+  assert.equal(manifest.content_scripts.length, 3)
+  for (const cs of manifest.content_scripts) {
+    assert.deepEqual(cs.matches, ['*://www.twitch.tv/*'])
+    assert.equal(cs.all_frames, false)
+    for (const file of cs.js) {
+      assert.ok(fs.existsSync(path.join(EXT_DIR, file)), `Missing content script ${file}`)
+    }
+  }
+
+  // Verify popup HTML has lang, title, color-scheme, and zero inline scripts/handlers
+  const popupHtml = fs.readFileSync(path.join(EXT_DIR, 'popup', 'popup.html'), 'utf8')
+  assert.match(popupHtml, /<html[^>]+lang="zh-Hant"/i)
+  assert.match(popupHtml, /<meta[^>]+name="color-scheme"[^>]+content="light dark"/i)
+  assert.match(popupHtml, /<title>[^<]+<\/title>/i)
+  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(popupHtml), false)
+  assert.equal(/\son[a-z]+\s*=/i.test(popupHtml), false)
+})
+
+// =========================================================================
+// 2. shared/config.js normalization & sanitization
+// =========================================================================
+test('shared/config.js normalizes ranges, sanitizes paths, and migrates legacy chat settings', () => {
+  assert.equal(configApi.sanitizeSubfolder('..\\..\\ScreenShot\\Twitch:Clips*?'), 'ScreenShot/TwitchClips')
+  assert.equal(configApi.sanitizeSubfolder('', 'ScreenShot'), '')
+  assert.equal(configApi.sanitizeSubfolder(undefined, 'ScreenShot'), 'ScreenShot')
+  assert.equal(configApi.sanitizeSubfolder('   ...   '), '')
+
+  assert.equal(configApi.sanitizeFilename('C:\\temp\\twitch-20261213.png'), 'twitch-20261213.png')
+  assert.equal(configApi.sanitizeFilename('evil.exe'), '')
+  assert.equal(configApi.sanitizeFilename('a<b>c.png'), 'abc.png')
+
+  const normalized = configApi.normalizeExtConfig({
+    maxVolumeGain: 99,
+    liveCatchupRate: 0.5,
+    liveCatchupTargetBuffer: 10,
+    vodClockFormat: 9,
+    screenshotSubfolder: '..\\Caps',
+    playerEnabled: false,
+  })
+  assert.equal(normalized.playerEnabled, false)
+  assert.equal(normalized.maxVolumeGain, 5)
+  assert.equal(normalized.liveCatchupRate, 1.1)
+  assert.equal(normalized.liveCatchupTargetBuffer, 3)
+  assert.equal(normalized.vodClockFormat, 1)
+  assert.equal(normalized.screenshotSubfolder, 'Caps')
+
+  // Legacy per-channel + @global chat settings
+  const chat = configApi.normalizeChatSettings({
+    '@global': { moderators: false, vodTimeMode: 'broadcast', users: ['@Alice'] },
+    shroud: { users: ['Bob', 'alice'], excludedUsers: ['Troll1'], watchUsers: ['@ModOne'] },
+  })
+  assert.equal(chat.moderators, false)
+  assert.equal(chat.vodTimeMode, 'broadcast')
+  assert.deepEqual(chat.users, ['alice', 'bob'])
+  assert.deepEqual(chat.excludedUsers, ['troll1'])
+  assert.deepEqual(chat.watchUsers, ['modone'])
+
+  const favs = configApi.normalizeFavoriteEmotes([
+    { code: 'LUL', src: 'https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0' },
+    { code: 'LUL', src: 'https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0' },
+    { code: 'Bad', src: 'javascript:alert(1)' },
+  ])
+  assert.equal(favs.length, 1)
+  assert.equal(favs[0].code, 'LUL')
+})
+
+// =========================================================================
+// 3. background/service-worker.js
+// =========================================================================
+test('service-worker handles install, download subfolder routing, notifications, and badges', async () => {
+  const chrome = createChromeMock()
+  let now = 1_700_000_000_000
+  const RealDate = Date
+  const MockDate = class extends RealDate {
+    static now() { return now }
+  }
+
+  runScript('background/service-worker.js', {
+    chrome,
+    console,
+    Date: MockDate,
+    importScripts: (rel) => {
+      const resolved = path.posix.normalize(path.posix.join('background', rel))
+      const code = fs.readFileSync(path.join(EXT_DIR, resolved), 'utf8')
+      vm.runInThisContext(code)
+    },
+    __TWITCH_TWEAKS_CONFIG__: configApi,
+  })
+
+  await chrome._emitInstalled({ reason: 'install' })
+  assert.deepEqual(chrome.storage.sync._store.get('extConfig'), configApi.DEFAULT_EXT_CONFIG)
+
+  // Non-twitch or non-png returns synchronously false
+  const nonTwitch = await chrome._emitDeterminingFilename({
+    url: 'https://example.com/file.png',
+    filename: 'file.png',
+    mime: 'image/png',
+  })
+  assert.equal(nonTwitch.async, false)
+
+  // Prepare screenshot download and intercept blob download
+  const prepRes = await chrome.runtime.sendMessage({
+    type: 'PREPARE_SCREENSHOT_DOWNLOAD',
+    filename: 'shroud-20261213-120000.png',
+    subfolder: '..\\ScreenShot\\Clips',
+  })
+  assert.equal(prepRes.ok, true)
+
+  const matchRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.twitch.tv/1234-5678',
+    filename: 'shroud-20261213-120000.png',
+    mime: 'image/png',
+  })
+  assert.equal(matchRes.async, true)
+  assert.deepEqual(plain(matchRes.suggestion), {
+    filename: 'ScreenShot/Clips/shroud-20261213-120000.png',
+    conflictAction: 'uniquify',
+  })
+
+  // Second download without pending entry resolves gracefully with default suggest()
+  const unmatchedRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.twitch.tv/9999',
+    filename: 'shroud-20261213-120000.png',
+    mime: 'image/png',
+  })
+  assert.equal(unmatchedRes.async, true)
+  assert.equal(unmatchedRes.suggestion, undefined)
+
+  // Expired pending entry should not rewrite
+  await chrome.runtime.sendMessage({
+    type: 'PREPARE_SCREENSHOT_DOWNLOAD',
+    filename: 'expired.png',
+    subfolder: 'ScreenShot',
+  })
+  now += 70_000
+  const expiredRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.twitch.tv/expired',
+    filename: 'expired.png',
+    mime: 'image/png',
+  })
+  assert.equal(expiredRes.async, true)
+  assert.equal(expiredRes.suggestion, undefined)
+
+  // Watch notification + click focuses window and tab
+  const notifRes = await chrome.runtime.sendMessage({
+    type: 'SHOW_WATCH_NOTIFICATION',
+    title: 'Twitch 監控上線（shroud）',
+    message: 'mod1 (MOD)',
+    tag: 'ttc-watch-shroud',
+  })
+  assert.equal(notifRes.ok, true)
+  assert.equal(chrome._notifications.get('ttc-watch-shroud').iconUrl, 'chrome-extension://mock-id/icons/icon-128.png')
+
+  await chrome._emitNotificationClicked('ttc-watch-shroud')
+  assert.deepEqual(plain(chrome._windowUpdates), [{ windowId: 7, props: { focused: true } }])
+  assert.deepEqual(plain(chrome._tabUpdates), [{ tabId: 42, props: { active: true } }])
+  assert.equal(chrome._notifications.has('ttc-watch-shroud'), false)
+
+  // Test notification
+  const testRes = await chrome.runtime.sendMessage({ type: 'TEST_NOTIFICATION' })
+  assert.equal(testRes.ok, true)
+  assert.equal(chrome._notifications.has(testRes.id), true)
+
+  // Per-tab badge updates
+  await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 2 })
+  await chrome.runtime.sendMessage({ type: 'WATCH_STATUS_UPDATE', channel: 'shroud', onlineCount: 0 })
+  assert.deepEqual(plain(chrome._badgeCalls), [
+    { fn: 'setBadgeText', tabId: 42, text: '2' },
+    { fn: 'setBadgeBackgroundColor', tabId: 42, color: '#16a34a' },
+    { fn: 'setBadgeText', tabId: 42, text: '' },
+  ])
+})
+
+// =========================================================================
+// 4. content/bridge.js + content/main-runtime.js
+// =========================================================================
+function createDualWorldHarness({
+  chrome,
+  initialLocalStorage = {},
+  clock = { now: 1000 },
+} = {}) {
+  const fakeTimers = createFakeTimers()
+  const localMap = new Map(Object.entries(initialLocalStorage))
+  const localStorageMock = {
+    getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+    setItem: (k, v) => localMap.set(k, String(v)),
+    removeItem: (k) => localMap.delete(k),
+  }
+
+  const docListeners = new Map()
+  const docMock = {
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    dispatchEvent: (evt) => {
+      const set = docListeners.get(evt.type)
+      if (set) {
+        for (const fn of [...set]) fn(evt)
+      }
+      return true
+    },
+  }
+
+  class CustomEventMock {
+    constructor(type, init = {}) {
+      this.type = type
+      this.detail = init.detail
+    }
+  }
+
+  const mainWin = {
+    localStorage: localStorageMock,
+    CustomEvent: CustomEventMock,
+    document: docMock,
+  }
+  mainWin.window = mainWin
+  mainWin.globalThis = mainWin
+
+  const bridgeWin = {
+    localStorage: localStorageMock,
+    CustomEvent: CustomEventMock,
+    document: docMock,
+    chrome,
+    __TWITCH_TWEAKS_CONFIG__: configApi,
+  }
+  bridgeWin.window = bridgeWin
+  bridgeWin.globalThis = bridgeWin
+
+  runScript('content/bridge.js', {
+    ...bridgeWin,
+    Date: class extends Date { static now() { return clock.now } },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+  })
+
+  runScript('shared/config.js', {
+    ...mainWin,
+    Date,
+    URL,
+  })
+
+  runScript('content/main-runtime.js', {
+    ...mainWin,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+  })
+
+  return { mainWin, bridgeWin, localMap, docMock, fakeTimers }
+}
+
+test('bridge migrates legacy localStorage once, restores cleared localStorage, and falls back on sync quota', async () => {
+  const legacyChat = {
+    moderators: true,
+    broadcaster: true,
+    vip: false,
+    replies: true,
+    vodTimeMode: 'broadcast',
+    users: ['TargetA'],
+    excludedUsers: ['TrollX'],
+    watchUsers: ['WatchY'],
+  }
+  const legacyPins = ['streamer1', 'streamer2']
+  const legacyFavs = [{ code: 'Kappa', src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0' }]
+
+  const chrome = createChromeMock()
+  const { mainWin, localMap } = createDualWorldHarness({
+    chrome,
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.chatSettings]: JSON.stringify(legacyChat),
+      [configApi.LOCAL_STORAGE_KEYS.pinnedStreamers]: JSON.stringify(legacyPins),
+      [configApi.LOCAL_STORAGE_KEYS.favoriteEmotes]: JSON.stringify(legacyFavs),
+    },
+  })
+
+  await flushMicrotasks()
+
+  assert.equal(mainWin.__TWITCH_TWEAKS_EXT_ACTIVE__, true)
+  const synced = plain(mainWin.__twitchTweaksExt.getSyncedData())
+  assert.equal(synced.hydrated, true)
+  assert.equal(synced.chatSettings.vip, false)
+  assert.deepEqual(synced.chatSettings.users, ['targeta'])
+  assert.deepEqual(synced.pinnedStreamers, ['streamer1', 'streamer2'])
+  assert.equal(synced.favoriteEmotes.length, 1)
+
+  const meta = plain(chrome.storage.local._store.get(configApi.STORAGE_KEYS.migrationMeta))
+  assert.equal(meta.migratedFromLocalStorage, true)
+  assert.deepEqual(meta.migratedKeys.sort(), ['chatSettings', 'favoriteEmotes', 'pinnedStreamers'])
+
+  // Simulate site data cleared on a new tab while chrome.storage remains intact
+  const harness2 = createDualWorldHarness({ chrome, initialLocalStorage: {} })
+  await flushMicrotasks()
+
+  assert.ok(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.chatSettings))
+  assert.deepEqual(
+    JSON.parse(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.pinnedStreamers)),
+    ['streamer1', 'streamer2']
+  )
+  assert.equal(
+    JSON.parse(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.favoriteEmotes)).length,
+    1
+  )
+
+  // Live storage.onChanged propagates extConfig to main-runtime without reload
+  const observed = []
+  harness2.mainWin.__twitchTweaksExt.onConfigChange((cfg) => observed.push(cfg.vodClockFormat))
+  await chrome.storage.sync.set({
+    [configApi.STORAGE_KEYS.extConfig]: { ...configApi.DEFAULT_EXT_CONFIG, vodClockFormat: 4 },
+  })
+  await flushMicrotasks()
+  assert.deepEqual(observed, [4])
+
+  // Sync quota error falls back to chrome.storage.local
+  chrome.storage.sync.setFailOnSet(true)
+  harness2.mainWin.__twitchTweaksExt.savePinnedStreamers(['fallback_pin'])
+  await flushMicrotasks()
+  assert.deepEqual(
+    plain(chrome.storage.local._store.get(configApi.STORAGE_KEYS.pinnedStreamersFallback)),
+    ['fallback_pin']
+  )
+
+  // Screenshot preparation round-trip & timeout fallback
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'PREPARE_SCREENSHOT_DOWNLOAD') {
+      sendResponse({ ok: true })
+    }
+  })
+  const prepOk = await harness2.mainWin.__twitchTweaksExt.prepareScreenshotDownload('shot.png', 'ScreenShot', 200)
+  assert.equal(prepOk.ok, true)
+  assert.equal(localMap.size, 3)
+})
+
+// =========================================================================
+// 5. content/player-tweaks.js
+// =========================================================================
+test('player-tweaks honors live extConfig changes, volume gain reset, and screenshot prep', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const cfgListeners = new Set()
+  const prepCalls = []
+  const downloadClicks = []
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this._hidden = false
+      this.textContent = ''
+    }
+    get hidden() { return this._hidden }
+    set hidden(v) { this._hidden = Boolean(v) }
+    get isConnected() { return true }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    appendChild(c) {
+      c.remove?.()
+      c._parent = this
+      this.children.push(c)
+      return c
+    }
+    insertBefore(c, ref) {
+      c.remove?.()
+      c._parent = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      return c
+    }
+    remove() {
+      if (!this._parent) return
+      const i = this._parent.children.indexOf(this)
+      if (i !== -1) this._parent.children.splice(i, 1)
+      this._parent = null
+    }
+    cloneNode() {
+      const c = new El(this.tagName)
+      c.className = this.className
+      c.attrs = new Map(this.attrs)
+      return c
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v))
+      if (k === 'class') this.className = String(v)
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+        this.dataset[camel] = String(v)
+      }
+      if (k === 'hidden') this._hidden = true
+    }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) {
+      this.attrs.delete(k)
+      if (k === 'hidden') this._hidden = false
+    }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    removeEventListener() {}
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt)
+    }
+    click() {
+      if (this.tagName === 'a' && this.download) downloadClicks.push(this.download)
+    }
+    closest() { return null }
+    contains(node) {
+      if (node === this) return true
+      return this.children.some((c) => c.contains(node))
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 40 } }
+    matches(sel) {
+      return sel.split(',').some((p) => {
+        p = p.trim()
+        if (p.includes('player-theatre-mode-button')) return this.getAttribute('data-a-target') === 'player-theatre-mode-button'
+        if (p.includes('video-player')) return this.getAttribute('data-a-target') === 'video-player'
+        if (p.includes('player-seekbar-current-time')) return this.getAttribute('data-a-target') === 'player-seekbar-current-time'
+        if (p.includes('twitch-player-tweaks-slot')) {
+          const m = p.match(/\[data-twitch-player-tweaks-slot="([^"]+)"\]/)
+          if (m) return this.getAttribute('data-twitch-player-tweaks-slot') === m[1] || this.dataset.twitchPlayerTweaksSlot === m[1]
+        }
+        if (p.includes('twitch-player-tweaks')) {
+          const m = p.match(/\[data-twitch-player-tweaks="([^"]+)"\]/)
+          if (m) return this.getAttribute('data-twitch-player-tweaks') === m[1] || this.dataset.twitchPlayerTweaks === m[1]
+        }
+        if (p.startsWith('.')) return (this.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === this.tagName.toLowerCase()
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children
+        .filter((c) => c.nodeType === 1)
+        .flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const head = new El('head')
+  const body = new El('body')
+  const htmlEl = new El('html')
+  htmlEl.appendChild(head)
+  htmlEl.appendChild(body)
+
+  const player = body.appendChild(new El('div'))
+  player.setAttribute('data-a-target', 'video-player')
+
+  const controls = player.appendChild(new El('div'))
+  controls.className = 'player-controls__right-control-group'
+  const theaterSlot = controls.appendChild(new El('div'))
+  const theaterWrapper = theaterSlot.appendChild(new El('div'))
+  const theaterBtn = theaterWrapper.appendChild(new El('button'))
+  theaterBtn.setAttribute('data-a-target', 'player-theatre-mode-button')
+
+  const seekbarGroup = player.appendChild(new El('div'))
+  const timeEl = seekbarGroup.appendChild(new El('span'))
+  timeEl.setAttribute('data-a-target', 'player-seekbar-current-time')
+  timeEl.textContent = '0:10'
+
+  const video = player.appendChild(new El('video'))
+  video.videoWidth = 1920
+  video.videoHeight = 1080
+  video.volume = 0.5
+  video.currentSrc = 'blob:https://www.twitch.tv/stream'
+  video.duration = 3600
+
+  let gainNodeRef = null
+  class AudioContextMock {
+    constructor() { this.state = 'running'; this.destination = {} }
+    createGain() {
+      gainNodeRef = { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }
+      return gainNodeRef
+    }
+    createMediaElementSource() { return { connect: () => {}, disconnect: () => {} } }
+    suspend() { return Promise.resolve() }
+  }
+
+  const doc = {
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+
+  const URLMock = class extends URL {
+    static createObjectURL() { return 'blob:https://www.twitch.tv/shot' }
+    static revokeObjectURL() {}
+  }
+
+  const startMs = new Date(2026, 11, 13, 10, 0, 0).getTime()
+  const win = {
+    document: doc,
+    location: { href: 'https://www.twitch.tv/videos/123456', origin: 'https://www.twitch.tv', pathname: '/videos/123456' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    AudioContext: AudioContextMock,
+    HTMLInputElement: class {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    URL: URLMock,
+    navigator: {},
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+      prepareScreenshotDownload: async (filename, subfolder) => {
+        prepCalls.push({ filename, subfolder })
+        return { ok: true }
+      },
+    },
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({ data: { video: { id: '123456', broadcastType: 'ARCHIVE', createdAt: new Date(startMs).toISOString() } } }),
+    }),
+  }
+  win.window = win
+  win.globalThis = win
+
+  const fakeTimers = createFakeTimers()
+  const consoleMock = {
+    log: console.log,
+    warn: (...args) => { throw new Error(`Unexpected console.warn: ${args.join(' ')}`) },
+  }
+  runScript('content/player-tweaks.js', {
+    ...win,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    Event: class { constructor(t) { this.type = t } },
+    AbortSignal: undefined,
+    console: consoleMock,
+    Date,
+    Intl,
+    URL: win.URL,
+    Blob: class {},
+  })
+
+  await flushMicrotasks()
+
+  assert.equal(htmlEl.dataset.twtHideExtras, 'true')
+  assert.ok(controls.querySelector('[data-twitch-player-tweaks="screenshot"]'))
+  const clockEl = seekbarGroup.querySelector('[data-twitch-player-tweaks="vod-clock"]')
+  assert.ok(clockEl)
+  assert.match(clockEl.textContent, /^\(2026\/12\/13 10:00:10\)$/)
+
+  // Trigger wheel to enable gain (2 * 0.55 or 3 * 0.55)
+  player.dispatchEvent({
+    type: 'wheel',
+    deltaY: -100,
+    ctrlKey: false,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+  })
+  assert.ok(gainNodeRef)
+  assert.ok(Math.abs(gainNodeRef.gain.value - 1.65) < 1e-9)
+
+  // Live update: change vodClockFormat to 4, maxVolumeGain to 2, hideClipAndExtensions to false
+  extCfg = { ...extCfg, vodClockFormat: 4, maxVolumeGain: 2, hideClipAndExtensions: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(htmlEl.dataset.twtHideExtras, 'false')
+  assert.match(clockEl.textContent, /^\(Sun 13\/12\/2026 10:00:10\)$/)
+  assert.ok(Math.abs(gainNodeRef.gain.value - 1.1) < 1e-9)
+
+  // Disable wheelVolumeEnabled resets gain to 1 without disconnecting audio
+  extCfg = { ...extCfg, wheelVolumeEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(gainNodeRef.gain.value, 1)
+
+  // Disable screenshotEnabled removes screenshot slot, re-enable restores it
+  extCfg = { ...extCfg, screenshotEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(controls.querySelector('[data-twitch-player-tweaks="screenshot"]'), null)
+
+  extCfg = { ...extCfg, screenshotEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  const shotBtn = controls.querySelector('[data-twitch-player-tweaks="screenshot"]')
+  assert.ok(shotBtn)
+
+  // Screenshot click calls prepareScreenshotDownload before clicking <a download>
+  win.document.createElement = (t) => {
+    const e = new El(t)
+    if (t === 'canvas') {
+      e.getContext = () => ({ drawImage: () => {} })
+      e.toBlob = (cb) => cb(new Blob())
+    }
+    return e
+  }
+  shotBtn.dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(prepCalls.length, 1)
+  assert.equal(prepCalls[0].subfolder, 'ScreenShot')
+  assert.equal(downloadClicks.length, 1)
+})
+
+// =========================================================================
+// 6. content/chat-tweaks.js
+// =========================================================================
+test('chat-tweaks gates hooks on chatEnabled, syncs storage, and uses extension notifications', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const cfgListeners = new Set()
+  const syncListeners = new Set()
+  const savedCalls = { chatSettings: [], favoriteEmotes: [], pinnedStreamers: [] }
+  const notifyCalls = []
+  const statusCalls = []
+  let nowPerf = 1000
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.listeners = new Map()
+      this.style = {}
+      this.disabled = false
+      this.hidden = false
+      this.checked = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollHeight = 100
+      this.clientHeight = 100
+      this.scrollTop = 0
+    }
+    get textContent() {
+      return (this._textContent || '') + this.children.map((c) => c.textContent).join('')
+    }
+    set textContent(v) {
+      this._textContent = String(v)
+      this.replaceChildren()
+    }
+    get firstChild() { return this.children[0] || null }
+    get nextElementSibling() {
+      const sibs = this.parentElement?.children
+      if (!sibs) return null
+      const idx = sibs.indexOf(this)
+      return idx !== -1 ? (sibs[idx + 1] || null) : null
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === doc || cur === htmlEl) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get classList() {
+      const self = this
+      const list = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (set) => { self.className = [...set].join(' ') }
+      return {
+        contains: (name) => list().has(name),
+        add: (...names) => { const s = list(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = list(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (name, force) => {
+          const s = list()
+          const next = force === undefined ? !s.has(name) : !!force
+          if (next) s.add(name); else s.delete(name)
+          commit(s)
+          return next
+        },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c)
+      c.remove?.()
+      const i = this.children.indexOf(ref)
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      c.parentElement = this
+      return c
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this)
+        this.parentElement = null
+      }
+    }
+    replaceChildren() { for (const c of [...this.children]) c.remove() }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v))
+      if (k === 'class') this.className = String(v)
+      if (k === 'id') this.id = String(v)
+    }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt)
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 340, bottom: 500, width: 340, height: 500 } }
+    matches(sel) {
+      return sel.split(',').some((p) => {
+        p = p.trim()
+        if (!p || p === '*') return true
+        if (p.startsWith('#')) return this.id === p.slice(1) || this.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (this.className || '').split(/\s+/).includes(p.slice(1))
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? this.attrs.has(attr[1]) : this.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return this.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? this.attrs.has(tagAttr[2]) : this.getAttribute(tagAttr[2]) === tagAttr[3])
+        return p.toLowerCase() === this.tagName.toLowerCase()
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children
+        .filter((c) => c.nodeType === 1)
+        .flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+
+  const streamChat = body.appendChild(new El('div'))
+  streamChat.className = 'stream-chat'
+  const header = streamChat.appendChild(new El('div'))
+  header.className = 'stream-chat-header'
+  const scroller = streamChat.appendChild(new El('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    title: 'shroud - Twitch',
+    head,
+    body,
+    documentElement: htmlEl,
+    cookie: '',
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    addEventListener: () => {},
+  }
+
+  class MessageEventMock {
+    constructor(data, target) {
+      this._data = data
+      this.target = target
+    }
+  }
+  Object.defineProperty(MessageEventMock.prototype, 'data', {
+    configurable: true,
+    enumerable: true,
+    get() { return this._data },
+  })
+
+  let currentPath = '/shroud'
+  const localMap = new Map()
+  const vodPayload = () => ({
+    data: {
+      video: {
+        comments: {
+          edges: [
+            {
+              node: {
+                message: {
+                  fragments: [
+                    { text: '中文 ' },
+                    {
+                      text: 'Kappa',
+                      emote: { __typename: 'EmbeddedEmote', emoteID: '25', from: 99, id: '25;99;103' },
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+  })
+  const baseFetch = async () => ({
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    headers: { delete: () => {} },
+    clone: () => ({ text: async () => JSON.stringify(vodPayload()) }),
+  })
+
+  class ResponseMock {
+    constructor(body, init = {}) {
+      this._body = body
+      this.status = init.status || 200
+      this.statusText = init.statusText || 'OK'
+      this.headers = init.headers || {}
+    }
+    async json() { return JSON.parse(this._body) }
+    async text() { return this._body }
+  }
+
+  const win = {
+    document: doc,
+    location: {
+      get href() { return `https://www.twitch.tv${currentPath}` },
+      get pathname() { return currentPath },
+    },
+    history: { pushState: () => {}, replaceState: () => {} },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+    },
+    MessageEvent: MessageEventMock,
+    Response: ResponseMock,
+    MutationObserver: class { observe() {} disconnect() {} },
+    fetch: baseFetch,
+    addEventListener: () => {},
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, watchUsers: ['mod_friend'], watchDesktopNotify: true },
+        pinnedStreamers: ['shroud'],
+        favoriteEmotes: [{ code: 'Kappa', id: '25', src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0', srcset: '' }],
+        hydrated: true,
+      }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+      onStorageSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
+      saveChatSettings: (v) => savedCalls.chatSettings.push(v),
+      saveFavoriteEmotes: (v) => savedCalls.favoriteEmotes.push(v),
+      savePinnedStreamers: (v) => savedCalls.pinnedStreamers.push(v),
+      canUseExtensionNotifications: () => extCfg.useExtensionNotifications !== false,
+      showWatchNotification: (payload) => { notifyCalls.push(payload); return true },
+      updateWatchStatus: (channel, count) => statusCalls.push({ channel, count }),
+    },
+  }
+  win.window = win
+  win.globalThis = win
+
+  const fakeTimers = createFakeTimers()
+  runScript('content/chat-tweaks.js', {
+    ...win,
+    performance: { now: () => nowPerf },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    console,
+    Date,
+    URL,
+  })
+
+  // Trigger storage sync hydration so globalSettings picks up watchUsers & watchDesktopNotify
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings', 'favoriteEmotes', 'pinnedStreamers'] })
+
+  const styleEl = head.children.find((el) => el.id === 'twt-chat-tweaks-style')
+  assert.ok(styleEl)
+  assert.equal(styleEl.disabled, false)
+
+  // IRC CLEARMSG hook strips deleted message event while enabled
+  const ircTarget = { url: 'wss://irc-ws.chat.twitch.tv', readyState: 1, send: () => {} }
+  const clearEvt1 = new MessageEventMock('@target-msg-id=m1;login=someone :tmi.twitch.tv CLEARMSG #shroud :bad msg', ircTarget)
+  assert.equal(clearEvt1.data, '')
+
+  // IRC JOIN for watched user routes desktop notification through extension without window.Notification
+  const watchJoinEvt = new MessageEventMock(':mod_friend!mod_friend@mod_friend.tmi.twitch.tv JOIN #shroud', ircTarget)
+  assert.equal(watchJoinEvt.data, '')
+  assert.equal(notifyCalls.length, 1)
+  assert.equal(notifyCalls[0].channel, 'shroud')
+  assert.match(notifyCalls[0].message, /mod_friend/)
+  assert.ok(statusCalls.some((s) => s.channel === 'shroud' && s.count === 1))
+
+  // Toggling a chat setting checkbox triggers ext.saveChatSettings
+  const vipToggle = doc.querySelector('[name="vip"]')
+  assert.ok(vipToggle)
+  vipToggle.checked = false
+  vipToggle.dispatchEvent({ type: 'change' })
+  assert.ok(savedCalls.chatSettings.length >= 1)
+  assert.equal(savedCalls.chatSettings.at(-1).vip, false)
+
+  // VOD emote fetch offset fix works while enabled, bypasses when disabled
+  currentPath = '/videos/987654'
+  const patchedResp = await win.fetch('https://gql.twitch.tv/gql', {
+    method: 'POST',
+    body: JSON.stringify({ operationName: 'VideoCommentsByOffsetOrCursor' }),
+  })
+  const patchedData = await patchedResp.json()
+  assert.equal(patchedData.data.video.comments.edges[0].node.message.fragments[1].emote.from, 3)
+
+  extCfg = { ...extCfg, chatEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(styleEl.disabled, true)
+  assert.deepEqual(plain(statusCalls.at(-1)), { channel: '', count: 0 })
+
+  const clearEvt2 = new MessageEventMock('@target-msg-id=m2;login=someone :tmi.twitch.tv CLEARMSG #shroud :bad msg', ircTarget)
+  assert.equal(clearEvt2.data, '@target-msg-id=m2;login=someone :tmi.twitch.tv CLEARMSG #shroud :bad msg')
+
+  const unpatchedResp = await win.fetch('https://gql.twitch.tv/gql', {
+    method: 'POST',
+    body: JSON.stringify({ operationName: 'VideoCommentsByOffsetOrCursor' }),
+  })
+  const rawPayload = await unpatchedResp.clone().text().then((t) => JSON.parse(t))
+  assert.equal(rawPayload.data.video.comments.edges[0].node.message.fragments[1].emote.from, 99)
+
+  // Re-enable
+  currentPath = '/shroud'
+  extCfg = { ...extCfg, chatEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(styleEl.disabled, false)
+})
+
+// =========================================================================
+// 7. popup/popup.js
+// =========================================================================
+test('popup hydrates settings, disables child fieldsets, persists changes, and preserves lists on reset', async () => {
+  const chrome = createChromeMock({
+    syncInitial: {
+      [configApi.STORAGE_KEYS.extConfig]: {
+        ...configApi.DEFAULT_EXT_CONFIG,
+        maxVolumeGain: 2.5,
+        vodClockFormat: 3,
+      },
+      [configApi.STORAGE_KEYS.chatSettings]: {
+        ...configApi.DEFAULT_CHAT_SETTINGS,
+        users: ['alice', 'bob'],
+        excludedUsers: ['troll'],
+        watchUsers: ['mod1'],
+        vodTimeMode: 'broadcast',
+        watchDesktopNotify: true,
+      },
+      [configApi.STORAGE_KEYS.pinnedStreamers]: ['streamer1'],
+    },
+    localInitial: {
+      [configApi.STORAGE_KEYS.favoriteEmotes]: [
+        { code: 'LUL', src: 'https://static-cdn.jtvnw.net/emoticons/v2/425618/default/dark/1.0' },
+      ],
+      [configApi.STORAGE_KEYS.migrationMeta]: {
+        migratedFromLocalStorage: true,
+        migratedAt: 1000,
+        migratedKeys: ['chatSettings'],
+      },
+    },
+  })
+
+  // Lightweight popup DOM built directly from IDs in popup.html
+  const elements = new Map()
+  const makeEl = (tag, id, extra = {}) => {
+    const listeners = new Map()
+    const el = {
+      tagName: tag,
+      id,
+      checked: false,
+      disabled: false,
+      hidden: false,
+      value: '',
+      textContent: '',
+      options: extra.options || [],
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, [])
+        listeners.get(type).push(fn)
+      },
+      dispatchEvent: async (evt) => {
+        for (const fn of listeners.get(evt.type) || []) await fn(evt)
+      },
+      ...extra,
+    }
+    elements.set(id, el)
+    return el
+  }
+
+  makeEl('form', 'settings-form')
+  makeEl('span', 'ext-version')
+  makeEl('span', 'sync-badge', { hidden: true })
+  makeEl('p', 'status')
+  makeEl('p', 'synced-summary')
+  const playerEnabled = makeEl('input', 'player-enabled')
+  const playerOptions = makeEl('fieldset', 'player-options')
+  makeEl('input', 'hide-clip-extensions')
+  makeEl('input', 'wheel-volume-enabled')
+  const maxVolumeGain = makeEl('input', 'max-volume-gain', { value: '3' })
+  const maxVolumeGainOut = makeEl('output', 'max-volume-gain-output')
+  makeEl('input', 'screenshot-enabled')
+  makeEl('input', 'screenshot-use-subfolder')
+  makeEl('input', 'screenshot-subfolder', { value: 'ScreenShot' })
+  makeEl('input', 'live-catchup-enabled')
+  makeEl('input', 'live-catchup-rate', { value: '1.5' })
+  makeEl('output', 'live-catchup-rate-output')
+  makeEl('input', 'live-catchup-target-buffer', { value: '1.0' })
+  makeEl('output', 'live-catchup-target-buffer-output')
+  makeEl('input', 'vod-clock-enabled')
+  const vodClockFormat = makeEl('select', 'vod-clock-format', {
+    options: [1, 2, 3, 4, 5, 6].map((v) => ({ value: String(v), textContent: '' })),
+  })
+  const chatEnabled = makeEl('input', 'chat-enabled')
+  const chatOptions = makeEl('fieldset', 'chat-options')
+  makeEl('input', 'use-extension-notifications')
+  makeEl('input', 'watch-sound')
+  makeEl('input', 'watch-desktop-notify')
+  const vodTimeOffset = makeEl('input', 'vod-time-offset', { value: 'offset' })
+  const vodTimeBroadcast = makeEl('input', 'vod-time-broadcast', { value: 'broadcast' })
+  const testNotifyBtn = makeEl('button', 'test-notify-btn')
+  const resetBtn = makeEl('button', 'reset-btn')
+
+  const doc = {
+    readyState: 'loading',
+    activeElement: null,
+    addEventListener: () => {},
+    getElementById: (id) => elements.get(id) || null,
+  }
+
+  let testNotified = false
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'TEST_NOTIFICATION') {
+      testNotified = true
+      sendResponse({ ok: true })
+    }
+  })
+
+  const fakeTimers = createFakeTimers()
+  const ctx = runScript('popup/popup.js', {
+    chrome,
+    document: doc,
+    __TWITCH_TWEAKS_CONFIG__: configApi,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    module: { exports: {} },
+  })
+
+  const ctrl1 = await ctx.module.exports.initPopup(doc)
+  const ctrl2 = await ctx.module.exports.initPopup(doc)
+  assert.equal(ctrl1, ctrl2)
+
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.0')
+  assert.equal(elements.get('sync-badge').hidden, false)
+  assert.equal(elements.get('sync-badge').textContent, '已自動遷移舊資料')
+  assert.equal(maxVolumeGain.value, '2.5')
+  assert.equal(maxVolumeGainOut.textContent, '2.5×（250%）')
+  assert.equal(vodClockFormat.value, '3')
+  assert.equal(vodTimeBroadcast.checked, true)
+  assert.equal(vodTimeOffset.checked, false)
+  assert.equal(
+    elements.get('synced-summary').textContent,
+    '已同步：包含 2 · 排除 1 · 監控 1 · 最愛貼圖 1 · 釘選 1'
+  )
+
+  // Master toggle disables child fieldset and persists
+  playerEnabled.checked = false
+  await playerEnabled.dispatchEvent({ type: 'change' })
+  await flushMicrotasks()
+  assert.equal(playerOptions.disabled, true)
+  assert.equal(chrome.storage.sync._store.get('extConfig').playerEnabled, false)
+
+  chatEnabled.checked = false
+  await chatEnabled.dispatchEvent({ type: 'change' })
+  await flushMicrotasks()
+  assert.equal(chatOptions.disabled, true)
+
+  // Test notification button
+  await testNotifyBtn.dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(testNotified, true)
+
+  // Reset restores defaults without touching chat lists/favorites/pins
+  await resetBtn.dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(chrome.storage.sync._store.get('extConfig').playerEnabled, true)
+  assert.equal(chrome.storage.sync._store.get('extConfig').vodClockFormat, 1)
+  assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['alice', 'bob'])
+  assert.deepEqual(chrome.storage.sync._store.get('pinnedStreamers'), ['streamer1'])
+  assert.equal(chrome.storage.local._store.get('favoriteEmotes').length, 1)
+})

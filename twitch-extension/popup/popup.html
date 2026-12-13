@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Twitch Tweaks 設定</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="header-title">
+      <h1>Twitch Tweaks</h1>
+      <span id="ext-version" class="version-badge">v1.0.0</span>
+    </div>
+    <span id="sync-badge" class="sync-badge" hidden></span>
+  </header>
+
+  <main>
+    <form id="settings-form" aria-label="擴充功能設定">
+      <fieldset class="card">
+        <legend>播放器強化</legend>
+
+        <div class="toggle-row master-row">
+          <label for="player-enabled">啟用播放器強化</label>
+          <input type="checkbox" switch id="player-enabled" name="playerEnabled">
+        </div>
+
+        <fieldset id="player-options" class="sub-fieldset">
+          <legend class="visually-hidden">播放器細部選項</legend>
+
+          <div class="toggle-row">
+            <label for="hide-clip-extensions">隱藏剪輯按鈕與互動擴充</label>
+            <input type="checkbox" switch id="hide-clip-extensions" name="hideClipAndExtensions">
+          </div>
+
+          <div class="toggle-row">
+            <label for="wheel-volume-enabled">滾輪調音量與音量增益</label>
+            <input type="checkbox" switch id="wheel-volume-enabled" name="wheelVolumeEnabled">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="max-volume-gain">最大音量增益</label>
+              <output id="max-volume-gain-output" for="max-volume-gain">3.0×（300%）</output>
+            </div>
+            <input type="range" id="max-volume-gain" name="maxVolumeGain" min="1" max="5" step="0.5" value="3">
+          </div>
+
+          <div class="toggle-row">
+            <label for="screenshot-enabled">播放器截圖按鈕（PNG）</label>
+            <input type="checkbox" switch id="screenshot-enabled" name="screenshotEnabled">
+          </div>
+
+          <div class="toggle-row">
+            <label for="screenshot-use-subfolder">截圖存於下載子資料夾</label>
+            <input type="checkbox" switch id="screenshot-use-subfolder" name="screenshotUseSubfolder">
+          </div>
+
+          <div class="text-field">
+            <label for="screenshot-subfolder">子資料夾名稱</label>
+            <span id="subfolder-hint" class="hint">存於瀏覽器下載目錄下的子資料夾（留空則存於下載根目錄）</span>
+            <input
+              type="text"
+              id="screenshot-subfolder"
+              name="screenshotSubfolder"
+              maxlength="64"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="subfolder-hint"
+              value="ScreenShot"
+            >
+          </div>
+
+          <div class="toggle-row">
+            <label for="live-catchup-enabled">直播微加速追平按鈕</label>
+            <input type="checkbox" switch id="live-catchup-enabled" name="liveCatchupEnabled">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="live-catchup-rate">追直播倍速</label>
+              <output id="live-catchup-rate-output" for="live-catchup-rate">1.50×</output>
+            </div>
+            <input type="range" id="live-catchup-rate" name="liveCatchupRate" min="1.1" max="2.0" step="0.05" value="1.5">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="live-catchup-target-buffer">追平目標緩衝</label>
+              <output id="live-catchup-target-buffer-output" for="live-catchup-target-buffer">1.0 s</output>
+            </div>
+            <input type="range" id="live-catchup-target-buffer" name="liveCatchupTargetBuffer" min="0.3" max="3.0" step="0.1" value="1.0">
+          </div>
+
+          <div class="toggle-row">
+            <label for="vod-clock-enabled">VOD 顯示直播當下時間</label>
+            <input type="checkbox" switch id="vod-clock-enabled" name="vodClockEnabled">
+          </div>
+
+          <div class="select-field">
+            <label for="vod-clock-format">VOD 時間顯示格式</label>
+            <select id="vod-clock-format" name="vodClockFormat">
+              <option value="1">1: 2022/10/31 06:37:10</option>
+              <option value="2">2: 10/31/2022 06:37:10</option>
+              <option value="3">3: 31/10/2022 06:37:10</option>
+              <option value="4">4: Mon 31/10/2022 06:37:10</option>
+              <option value="5">5: Monday 31/10/2022 06:37:10</option>
+              <option value="6">6: Monday 31 October 2022 06:37:10</option>
+            </select>
+          </div>
+        </fieldset>
+      </fieldset>
+
+      <fieldset class="card">
+        <legend>聊天室與社群監控</legend>
+
+        <div class="toggle-row master-row">
+          <label for="chat-enabled">啟用聊天室強化與社群監控</label>
+          <input type="checkbox" switch id="chat-enabled" name="chatEnabled">
+        </div>
+
+        <fieldset id="chat-options" class="sub-fieldset">
+          <legend class="visually-hidden">聊天室細部選項</legend>
+
+          <div class="toggle-row">
+            <label for="use-extension-notifications">監控上線使用擴充功能桌面通知</label>
+            <input type="checkbox" switch id="use-extension-notifications" name="useExtensionNotifications">
+          </div>
+
+          <div class="toggle-row">
+            <label for="watch-sound">監控上線提示音</label>
+            <input type="checkbox" switch id="watch-sound" name="watchSound">
+          </div>
+
+          <div class="toggle-row">
+            <label for="watch-desktop-notify">監控上線桌面通知開關</label>
+            <input type="checkbox" switch id="watch-desktop-notify" name="watchDesktopNotify">
+          </div>
+
+          <fieldset class="radio-group">
+            <legend>VOD 聊天室預設時間</legend>
+            <div class="radio-options">
+              <div class="radio-item">
+                <input type="radio" id="vod-time-offset" name="vodTimeMode" value="offset" checked>
+                <label for="vod-time-offset">影片時間</label>
+              </div>
+              <div class="radio-item">
+                <input type="radio" id="vod-time-broadcast" name="vodTimeMode" value="broadcast">
+                <label for="vod-time-broadcast">直播時刻</label>
+              </div>
+            </div>
+          </fieldset>
+
+          <p id="synced-summary" class="summary">已同步：包含 0 · 排除 0 · 監控 0 · 最愛貼圖 0 · 釘選 0</p>
+        </fieldset>
+      </fieldset>
+    </form>
+  </main>
+
+  <footer class="footer">
+    <div class="actions">
+      <button type="button" id="test-notify-btn">測試通知</button>
+      <button type="button" id="reset-btn">恢復預設</button>
+    </div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+  </footer>
+
+  <script src="../shared/config.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

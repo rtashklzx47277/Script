@@ -24,6 +24,24 @@
 
 其他站點腳本由獨立私人 repo 管理，不納入此公開 repo 的版控。
 
+## Twitch 瀏覽器擴充功能
+
+[`twitch-extension/`](./twitch-extension/) 將 `TwitchPlayerTweaks` 與 `TwitchLiveChatTweaks` 整合為零外部依賴的 Manifest V3 瀏覽器擴充功能（原本兩支獨立 `.user.js` 檔案仍保留供單獨使用）。
+
+### 安裝方式（Chrome / Edge）
+
+1. 開啟瀏覽器的擴充功能管理頁（`chrome://extensions` 或 `edge://extensions`）。
+2. 開啟右上角的「開發人員模式」。
+3. 點選「載入未封裝項目」，選擇此儲存庫下的 `twitch-extension` 資料夾。
+4. 若先前已在 Tampermonkey 安裝過 `TwitchPlayerTweaks` 或 `TwitchLiveChatTweaks`，請先停用或移除這兩支使用者腳本，避免重複注入與衝突。
+
+### 擴充功能整合項目
+
+- **Popup 設定面板（即時套用）**：無須重新整理分頁即可切換播放器／聊天室功能開關、隱藏剪輯與互動擴充、滾輪最大音量增益（1.0×–5.0×）、追直播倍速（1.10×–2.00×）與目標緩衝（0.3–3.0 s）、VOD 直播時間顯示格式（1–6）、VOD 聊天室預設時間模式，以及社群監控提示音／桌面通知開關。
+- **跨裝置同步與舊版自動遷移**：設定、篩選名單與釘選實況主儲存在 `chrome.storage.sync`（超過配額時自動退回 `chrome.storage.local`），最愛貼圖儲存在 `chrome.storage.local`；首次載入會自動從 `www.twitch.tv` 的舊版 `localStorage` 遷移既有資料，清除站點資料時也會自動從擴充功能儲存空間還原。
+- **截圖子資料夾分類**：保留原解析度 PNG 編碼與剪貼簿寫入效能，並透過 `chrome.downloads.onDeterminingFilename` 將 Twitch 截圖自動存至瀏覽器下載目錄下的指定子資料夾（預設 `ScreenShot/`，可於 Popup 自訂或停用）。
+- **擴充功能桌面通知與工具列徽章**：社群監控對象上線時可直接透過 `chrome.notifications` 發送通知（點擊通知自動切換並聚焦至對應 Twitch 分頁與視窗，無須網站層級通知權限），並於擴充功能圖示顯示該分頁目前在線監控人數的綠色徽章。
+
 ## 書籤小工具
 
 **Hololyzer Superchat**:在 YouTube 影片 / 直播頁按下,於新分頁開啟該影片的 [Hololyzer](https://hololyzer.net/) 即時 Superchat 統計;非影片 / 直播頁則跳提示。
@@ -69,7 +87,7 @@ YouTube 與 Twitch 的「目標用戶」預設收合，按標題才展開管理�
 node --test tests/*.test.cjs
 ```
 
-測試涵蓋播放器追平與速度恢復、截圖 Worker 及失敗回退、SPA 導覽與等待清理、聊天室跟隨、時鐘重建、版面初始化、字幕與畫質就緒、網址跳轉，以及巴哈姆特哈啦區黑暗模式文字配色與主題切換還原。私人站點腳本與對應測試由私人 repo 管理。
+測試涵蓋播放器追平與速度恢復、截圖 Worker 及失敗回退、SPA 導覽與等待清理、聊天室跟隨、時鐘重建、版面初始化、字幕與畫質就緒、網址跳轉、巴哈姆特哈啦區黑暗模式文字配色與主題切換還原，以及 `tests/twitch-extension.test.cjs` 驗證 Twitch MV3 擴充功能的 manifest／圖示／CSP、設定正規化、Service Worker 下載與通知路由、雙環境儲存遷移橋接、播放器／聊天室即時設定切換與 Popup 介面。私人站點腳本與對應測試由私人 repo 管理。
 
 測試在 Node.js VM 中模擬瀏覽器 API;實際網站 DOM、CSS 排版、剪貼簿權限與 PNG 像素仍需在瀏覽器驗證。
 
