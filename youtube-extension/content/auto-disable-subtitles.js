@@ -77,7 +77,15 @@
       fallbackTimer = setTimeout(() => {
         observer.disconnect()
         clearInterval(pollTimer)
-        pollTimer = setInterval(checkPlayer, 1000)
+        let pollTicks = 0
+        pollTimer = setInterval(() => {
+          const moviePlayer = findReadyPlayer()
+          if (moviePlayer) {
+            finish(moviePlayer)
+            return
+          }
+          if (++pollTicks >= 60) finish(null)
+        }, 1000)
       }, 10000)
     })
 

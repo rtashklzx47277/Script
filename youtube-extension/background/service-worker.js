@@ -20,6 +20,13 @@
 
   const PENDING_SCREENSHOT_TTL_MS = 60 * 1000
   const MAX_PENDING_SCREENSHOTS = 20
+  let pendingScreenshotsQueue = Promise.resolve()
+
+  const withPendingScreenshotsLock = (task) => {
+    const run = pendingScreenshotsQueue.then(task, task)
+    pendingScreenshotsQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
 
   const prunePendingScreenshots = (list, now = Date.now()) => {
     if (!Array.isArray(list)) return []
@@ -63,17 +70,19 @@
       return { ok: false, error: 'Invalid filename or subfolder' }
     }
     const now = Date.now()
-    const current = await chrome.storage.session.get([SESSION_KEYS.pendingScreenshots])
-    const next = prunePendingScreenshots(current?.[SESSION_KEYS.pendingScreenshots], now)
-    next.push({
-      filename,
-      subfolder,
-      expiresAt: now + PENDING_SCREENSHOT_TTL_MS,
+    return withPendingScreenshotsLock(async () => {
+      const current = await chrome.storage.session.get([SESSION_KEYS.pendingScreenshots])
+      const next = prunePendingScreenshots(current?.[SESSION_KEYS.pendingScreenshots], now)
+      next.push({
+        filename,
+        subfolder,
+        expiresAt: now + PENDING_SCREENSHOT_TTL_MS,
+      })
+      await chrome.storage.session.set({
+        [SESSION_KEYS.pendingScreenshots]: next.slice(-MAX_PENDING_SCREENSHOTS),
+      })
+      return { ok: true }
     })
-    await chrome.storage.session.set({
-      [SESSION_KEYS.pendingScreenshots]: next.slice(-MAX_PENDING_SCREENSHOTS),
-    })
-    return { ok: true }
   }
 
   const isValidYouTubeSender = (sender) => {
@@ -126,38 +135,40 @@
           suggest()
           return
         }
-        const now = Date.now()
-        const stored = await chrome.storage.session.get([SESSION_KEYS.pendingScreenshots])
-        const fresh = prunePendingScreenshots(stored?.[SESSION_KEYS.pendingScreenshots], now)
-        const targetLower = safeBase.toLowerCase()
-        let matchIndex = -1
-        for (let i = fresh.length - 1; i >= 0; i--) {
-          if (fresh[i].filename.toLowerCase() === targetLower) {
-            matchIndex = i
-            break
+        const suggestion = await withPendingScreenshotsLock(async () => {
+          const now = Date.now()
+          const stored = await chrome.storage.session.get([SESSION_KEYS.pendingScreenshots])
+          const fresh = prunePendingScreenshots(stored?.[SESSION_KEYS.pendingScreenshots], now)
+          const targetLower = safeBase.toLowerCase()
+          let matchIndex = -1
+          for (let i = fresh.length - 1; i >= 0; i--) {
+            if (fresh[i].filename.toLowerCase() === targetLower) {
+              matchIndex = i
+              break
+            }
           }
-        }
-        if (matchIndex === -1) {
-          if (
-            Array.isArray(stored?.[SESSION_KEYS.pendingScreenshots]) &&
-            fresh.length !== stored[SESSION_KEYS.pendingScreenshots].length
-          ) {
-            await chrome.storage.session.set({ [SESSION_KEYS.pendingScreenshots]: fresh })
+          if (matchIndex === -1) {
+            if (
+              Array.isArray(stored?.[SESSION_KEYS.pendingScreenshots]) &&
+              fresh.length !== stored[SESSION_KEYS.pendingScreenshots].length
+            ) {
+              await chrome.storage.session.set({ [SESSION_KEYS.pendingScreenshots]: fresh })
+            }
+            return null
           }
-          suggest()
-          return
-        }
-        const [matched] = fresh.splice(matchIndex, 1)
-        await chrome.storage.session.set({ [SESSION_KEYS.pendingScreenshots]: fresh })
-        const safeFolder = sanitizeSubfolder(matched.subfolder, '')
-        if (!safeFolder) {
-          suggest()
-          return
-        }
-        suggest({
-          filename: `${safeFolder}/${safeBase}`,
-          conflictAction: 'uniquify',
+          const [matched] = fresh.splice(matchIndex, 1)
+          await chrome.storage.session.set({ [SESSION_KEYS.pendingScreenshots]: fresh })
+          const safeFolder = sanitizeSubfolder(matched.subfolder, '')
+          if (!safeFolder) {
+            return null
+          }
+          return {
+            filename: `${safeFolder}/${safeBase}`,
+            conflictAction: 'uniquify',
+          }
         })
+        if (suggestion) suggest(suggestion)
+        else suggest()
       } catch (_) {
         suggest()
       }

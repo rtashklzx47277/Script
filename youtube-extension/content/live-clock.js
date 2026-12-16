@@ -224,10 +224,15 @@
 
       fallbackTimer = setTimeout(() => {
         observer.disconnect()
+        let pollTicks = 0
         pollTimer = setInterval(() => {
           watchMicroformat()
           const result = check()
-          if (result) finish(result)
+          if (result) {
+            finish(result)
+            return
+          }
+          if (++pollTicks >= 60) finish(null)
         }, 1000)
       }, 10000)
     })

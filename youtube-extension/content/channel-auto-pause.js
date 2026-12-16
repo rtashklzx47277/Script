@@ -20,7 +20,7 @@
   let wasEnabled = isChannelAutoPauseEnabled()
 
   const isChannelPage = () =>
-    /^(\/@|\/channel\/|\/user\/|\/c\/)/.test(location.pathname)
+    /^\/(?:@[^/]+|channel\/[^/]+|user\/[^/]+|c\/[^/]+)(?:\/featured)?\/?$/i.test(location.pathname)
 
   const findChannelVideo = () => {
     const visible = $('ytd-browse:not([hidden]) video')
@@ -69,9 +69,14 @@
       pendingWaitCancel = cancel
       fallbackTimer = setTimeout(() => {
         observer.disconnect()
+        let pollTicks = 0
         pollTimer = setInterval(() => {
           const video = findChannelVideo()
-          if (video) finish(video)
+          if (video) {
+            finish(video)
+            return
+          }
+          if (++pollTicks >= 60) finish(null)
         }, 1000)
       }, 10000)
     })

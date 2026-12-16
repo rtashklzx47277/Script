@@ -31,6 +31,7 @@
   })
 
   const MAX_TARGET_PROFILES = 200
+  const MAX_TARGET_USERS = 500
   const SC_COLOR_KEYS = Object.freeze(['blue', 'cyan', 'green', 'yellow', 'orange', 'magenta', 'red'])
 
   const DEFAULT_EXT_CONFIG = Object.freeze({
@@ -210,7 +211,7 @@
     const items = Array.isArray(value)
       ? value
       : String(value || '').split(/[\s,，;；]+/)
-    return [...new Set(items.map(normalizeAccount).filter(Boolean))]
+    return [...new Set(items.map(normalizeAccount).filter(Boolean))].slice(0, MAX_TARGET_USERS)
   }
 
   const normalizeChatSettings = (raw) => {
@@ -381,6 +382,7 @@
     STORAGE_KEYS,
     SESSION_KEYS,
     MAX_TARGET_PROFILES,
+    MAX_TARGET_USERS,
     SC_COLOR_KEYS,
     DEFAULT_EXT_CONFIG,
     DEFAULT_CHAT_SETTINGS,

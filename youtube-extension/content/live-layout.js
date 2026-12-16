@@ -416,8 +416,13 @@
 
       fallbackTimer = setTimeout(() => {
         observer.disconnect()
+        let pollTicks = 0
         pollTimer = setInterval(() => {
-          if (collectElements()) finish(true)
+          if (collectElements()) {
+            finish(true)
+            return
+          }
+          if (++pollTicks >= 60) finish(false)
         }, 1000)
       }, 10000)
     })

@@ -21,6 +21,7 @@
   const EXT_CONFIG_LOCAL_KEY = 'youtube-tweaks-ext-config-v1'
   const MUSIC_VOLUME_LOCAL_KEY = 'youtube-tweaks-music-volume-v1'
   const MAX_TARGET_PROFILES = 200
+  const MAX_TARGET_USERS = 500
   const SC_COLOR_KEYS = Object.freeze(['blue', 'cyan', 'green', 'yellow', 'orange', 'magenta', 'red'])
 
   const DEFAULT_EXT_CONFIG = Object.freeze({
@@ -165,7 +166,7 @@
     const items = Array.isArray(value)
       ? value
       : String(value || '').split(/[\s,，;；]+/)
-    return [...new Set(items.map(normalizeAccount).filter(Boolean))]
+    return [...new Set(items.map(normalizeAccount).filter(Boolean))].slice(0, MAX_TARGET_USERS)
   }
 
   const normalizeChatSettings = (raw) => {
@@ -338,6 +339,12 @@
   const configListeners = new Set()
   const storageListeners = new Set()
   const pendingRequests = new Map()
+  const localWriteSeq = {
+    musicVolume: 0,
+    chatSettings: 0,
+    supportFilter: 0,
+    targetProfiles: 0,
+  }
   let nextRequestId = 0
 
   const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b)
@@ -407,16 +414,22 @@
       extConfig = nextConfig
 
       const incoming = payload.syncedData || {}
+      const ack = payload.ackWriteSeq || {}
+      const acceptMusicVolume = (Number(ack.musicVolume) || 0) >= localWriteSeq.musicVolume
+      const acceptChatSettings = (Number(ack.chatSettings) || 0) >= localWriteSeq.chatSettings
+      const acceptSupportFilter = (Number(ack.supportFilter) || 0) >= localWriteSeq.supportFilter
+      const acceptTargetProfiles = (Number(ack.targetProfiles) || 0) >= localWriteSeq.targetProfiles
+
       const nextMusicVolume =
-        incoming.musicVolume !== undefined && incoming.musicVolume !== null
+        acceptMusicVolume && incoming.musicVolume !== undefined && incoming.musicVolume !== null
           ? normalizeMusicVolume(incoming.musicVolume) || syncedData.musicVolume
           : syncedData.musicVolume
       const nextChat =
-        incoming.chatSettings && typeof incoming.chatSettings === 'object'
+        acceptChatSettings && incoming.chatSettings && typeof incoming.chatSettings === 'object'
           ? normalizeChatSettings(incoming.chatSettings)
           : syncedData.chatSettings
       const nextSupport =
-        incoming.supportFilter && typeof incoming.supportFilter === 'object'
+        acceptSupportFilter && incoming.supportFilter && typeof incoming.supportFilter === 'object'
           ? normalizeSupportFilter(incoming.supportFilter)
           : syncedData.supportFilter
       const activeUsers = [
@@ -424,7 +437,7 @@
         ...(nextChat?.excludedUsers || []),
       ]
       const nextProfiles =
-        incoming.targetProfiles && typeof incoming.targetProfiles === 'object' && !Array.isArray(incoming.targetProfiles)
+        acceptTargetProfiles && incoming.targetProfiles && typeof incoming.targetProfiles === 'object' && !Array.isArray(incoming.targetProfiles)
           ? normalizeTargetProfiles(incoming.targetProfiles, activeUsers)
           : syncedData.targetProfiles
 
@@ -502,18 +515,21 @@
     saveMusicVolume: (next) => {
       const normalized = normalizeMusicVolume(next)
       if (!normalized) return
+      const writeSeq = ++localWriteSeq.musicVolume
       syncedData = { ...syncedData, musicVolume: normalized }
-      sendToBridge({ type: 'SAVE_MUSIC_VOLUME', value: normalized })
+      sendToBridge({ type: 'SAVE_MUSIC_VOLUME', value: normalized, writeSeq })
     },
     saveChatSettings: (next) => {
       const normalized = normalizeChatSettings(next)
+      const writeSeq = ++localWriteSeq.chatSettings
       syncedData = { ...syncedData, chatSettings: normalized }
-      sendToBridge({ type: 'SAVE_CHAT_SETTINGS', value: normalized })
+      sendToBridge({ type: 'SAVE_CHAT_SETTINGS', value: normalized, writeSeq })
     },
     saveSupportFilter: (next) => {
       const normalized = normalizeSupportFilter(next)
+      const writeSeq = ++localWriteSeq.supportFilter
       syncedData = { ...syncedData, supportFilter: normalized }
-      sendToBridge({ type: 'SAVE_SUPPORT_FILTER', value: normalized })
+      sendToBridge({ type: 'SAVE_SUPPORT_FILTER', value: normalized, writeSeq })
     },
     saveTargetProfiles: (next) => {
       const activeUsers = [
@@ -521,8 +537,9 @@
         ...(syncedData.chatSettings?.excludedUsers || []),
       ]
       const normalized = normalizeTargetProfiles(next, activeUsers)
+      const writeSeq = ++localWriteSeq.targetProfiles
       syncedData = { ...syncedData, targetProfiles: normalized }
-      sendToBridge({ type: 'SAVE_TARGET_PROFILES', value: normalized })
+      sendToBridge({ type: 'SAVE_TARGET_PROFILES', value: normalized, writeSeq })
     },
     prepareScreenshotDownload: (filename, subfolder, timeoutMs = 1500) => {
       const requestId = `req-${++nextRequestId}`

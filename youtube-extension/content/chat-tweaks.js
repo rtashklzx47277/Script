@@ -1477,12 +1477,14 @@
         children: [...node.childNodes].map(child => archiveTree(child, depth + 1)).filter(Boolean),
       }
     }
-    const safeArchiveUrl = value => {
+    const safeArchiveUrl = (value, { allowDataImage = true } = {}) => {
       const trimmed = typeof value === 'string' ? value.trim() : ''
       if (!trimmed) return ''
       try {
         const url = new URL(trimmed, location.href)
-        return ['https:', 'http:'].includes(url.protocol) || /^data:image\/(png|gif|jpe?g|webp|avif);base64,/i.test(trimmed) ? url.href : ''
+        return ['https:', 'http:'].includes(url.protocol) ||
+          (allowDataImage && /^data:image\/(png|gif|jpe?g|webp|avif);base64,/i.test(trimmed))
+          ? url.href : ''
       } catch (_) { return '' }
     }
     const restoreTree = (tree, budget = { remaining: 3000 }, depth = 0) => {
@@ -1496,7 +1498,7 @@
         let [name, value] = attr
         if (!ARCHIVE_ATTRIBUTES.has(name) || typeof value !== 'string') continue
         if (name === 'href' || name === 'src') {
-          value = safeArchiveUrl(value)
+          value = safeArchiveUrl(value, { allowDataImage: name === 'src' })
           if (!value) continue
         }
         if (['fill', 'stroke'].includes(name) && /url\s*\(/i.test(value)) continue
@@ -1952,10 +1954,17 @@
       const user = normalizeAccount(input)
       if (!user) return null
       const key = exclude ? 'excludedUsers' : 'users'
+      const otherKey = exclude ? 'users' : 'excludedUsers'
       const users = settings[key] || []
-      return { ...settings, [key]: remove
-        ? users.filter(name => name !== user)
-        : [...new Set([...users, user])] }
+      const otherUsers = settings[otherKey] || []
+      if (remove) {
+        return { ...settings, [key]: users.filter(name => name !== user) }
+      }
+      return {
+        ...settings,
+        [key]: [...new Set([...users, user])],
+        [otherKey]: otherUsers.filter(name => name !== user),
+      }
     }
 
     const getHistory = (channel) => {
@@ -3108,8 +3117,9 @@
     }
     const renderFilteredSearch = (state, query) => {
       const { history, list, empty, latest } = state
-      if (!state.inSearchMode) {
+      if (state.searchMode !== 'filtered') {
         releaseMessageViews(state)
+        state.searchMode = 'filtered'
         state.inSearchMode = true
       }
       const words = query.split(/\s+/u)
@@ -3155,8 +3165,9 @@
       const { history, list, empty, latest } = state
       const filter = history.supportFilter || (history.supportFilter = loadSupportFilter())
       updateSupportFilterUI(state)
-      if (!state.inSearchMode) {
+      if (state.searchMode !== 'support') {
         releaseMessageViews(state)
+        state.searchMode = 'support'
         state.inSearchMode = true
       }
       const words = query.split(/\s+/u)
@@ -3334,6 +3345,7 @@
         record.visible = false
       }
       state.inSearchMode = false
+      state.searchMode = null
       state.searchShown = null
       state.renderedHistory = null
       state.mountedTailOrder = -Infinity
@@ -3459,7 +3471,8 @@
 
     const rememberReaderPosition = state => {
       const { history, list } = state
-      if (!history.enabled || !state.readerReady || state.readerRestoring || state.panel.hidden || !list.isConnected) return
+      if (!history.enabled || !state.readerReady || state.readerRestoring || state.panel.hidden ||
+        state.panel.classList?.contains('ytcf-managing') || !list.isConnected) return
       const position = { top: list.scrollTop, follow: history.follow }
       if (history.follow) state.followScrollTop = position.top
       if (!history.follow) {
@@ -3519,6 +3532,9 @@
       closeAuthorCard()
       state.history.enabled = enabled
       state.history.supportOnly = supportOnly
+      if (state.searchMode && (!enabled || (supportOnly ? state.searchMode !== 'support' : state.searchMode !== 'filtered'))) {
+        releaseMessageViews(state)
+      }
       state.host.classList.toggle('ytcf-active', enabled)
       setNativeChatAccessible(state, enabled)
       if (enabled) {
@@ -3697,10 +3713,10 @@
       const makeScTypeChip = ({ id, attrValue, shortText, fullText, dotColor }) => {
         const input = element('input', { type: 'checkbox', class: 'ytcf-sc-input', id, 'data-sc-type': attrValue })
         const label = element('label', { for: id, title: fullText }, [
-          element('span', { class: 'ytcf-sc-type-dot', style: `--ytcf-chip-dot:${dotColor}`, 'aria-hidden': 'true' }),
+          element('span', { class: 'ytcf-sc-type-dot', 'aria-hidden': 'true' }),
           element('span', {}, [shortText]),
         ])
-        const option = element('span', { class: 'ytcf-sc-option ytcf-sc-option--type' }, [input, label])
+        const option = element('span', { class: 'ytcf-sc-option ytcf-sc-option--type', style: `--ytcf-chip-dot:${dotColor}` }, [input, label])
         return { option, input }
       }
       const supportTypes = {
@@ -4275,7 +4291,7 @@
       .ytcf-sc-option--type .ytcf-sc-input:checked + label { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); border-color: color-mix(in srgb, var(--ytcf-chip-dot, #888) 70%, transparent); }
       .ytcf-sc-option--type .ytcf-sc-input:checked + label .ytcf-sc-type-dot { background: var(--ytcf-chip-dot, #065fd4); }
       .ytcf-sc-option--master[data-state="all"] label { color: var(--yt-live-chat-link-text-color, var(--yt-live-chat-button-default-text-color, #065fd4)); border-color: var(--yt-live-chat-link-text-color, var(--yt-live-chat-button-default-text-color, #065fd4)); background: color-mix(in srgb, var(--yt-live-chat-link-text-color, #065fd4) 14%, transparent); font-weight: 600; }
-      .ytcf-sc-option--master[data-state="partial"] label { color: #eab308; border-color: #eab308; background: rgba(234, 179, 8, 0.14); font-weight: 600; }
+      .ytcf-sc-option--master[data-state="partial"] label { color: #b45309; color: color-mix(in oklab, #eab308 55%, var(--yt-live-chat-primary-text-color, #0f0f0f)); border-color: color-mix(in oklab, #eab308 75%, var(--yt-live-chat-primary-text-color, #0f0f0f)); background: rgba(234, 179, 8, 0.14); font-weight: 600; }
       .ytcf-sc-option--swatch .ytcf-sc-swatch { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex: none; box-sizing: border-box; border: 1.5px solid transparent; border-radius: 999px; opacity: 0.26; font-size: 10px; font-weight: 700; line-height: 1; cursor: pointer; forced-color-adjust: none; user-select: none; }
       .ytcf-sc-option--swatch .ytcf-sc-input:checked + .ytcf-sc-swatch { opacity: 1; border-color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
       .ytcf-sc-option--swatch .ytcf-sc-input:checked + .ytcf-sc-swatch::after { content: '✓'; content: '✓' / ''; }

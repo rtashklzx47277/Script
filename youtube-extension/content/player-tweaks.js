@@ -112,11 +112,15 @@
     }
 
     const patchResponse = (data) => {
-      if (!isDvrUnlockEnabled()) return false
       if (!data || typeof data !== 'object') return false
-      if (data.videoDetails) modifyPlayerResponse(data)
-      else if (data.playerResponse?.videoDetails) modifyPlayerResponse(data.playerResponse)
-      else return false
+      const target = data.videoDetails
+        ? data
+        : data.playerResponse?.videoDetails
+          ? data.playerResponse
+          : null
+      if (!target) return false
+      if (!isDvrUnlockEnabled()) return false
+      modifyPlayerResponse(target)
       return true
     }
 
@@ -578,7 +582,7 @@
   const twoDigit = (num) => num.toString().padStart(2, '0')
 
   const timeFormat = (time) => {
-    const totalSeconds = Math.floor(Number(time) || 0)
+    const totalSeconds = Math.max(0, Math.floor(Number(time) || 0))
     const second = totalSeconds % 60
     const minute = Math.floor((totalSeconds / 60) % 60)
     const hour = Math.floor(totalSeconds / 3600)
@@ -2743,10 +2747,24 @@
       }
     }
 
+    for (const api of getMusicPlayerApis()) {
+      if (api === player) continue
+      if (nextVolume > 0 && api.isMuted?.()) {
+        api.unMute?.(true)
+      }
+      const cur = typeof api.getVolume === 'function' ? Number(api.getVolume()) : NaN
+      if (!Number.isFinite(cur) || Math.round(cur) !== nextVolume) {
+        api.setVolume(nextVolume, true)
+      }
+    }
+
+    const resultingMuted = nextVolume === 0
+      ? Boolean(player?.isMuted?.() ?? video?.muted)
+      : false
     if (videoPlayer) ensureVolumeGain()
     if (isRememberMusicVolumeEnabled()) {
       userAdjustedMusicVolume = true
-      persistUserMusicVolume({ volume: nextVolume, muted: false }, { immediate: false })
+      persistUserMusicVolume({ volume: nextVolume, muted: resultingMuted }, { immediate: false })
     }
     showMusicVolumeBadge(getMusicVolumeAnchor(control, wizWrapper), nextVolume)
   }
@@ -2818,9 +2836,12 @@
 
         for (const api of apis) {
           const cur = typeof api.getVolume === 'function' ? Number(api.getVolume()) : NaN
+          if (wantMuted) {
+            api.mute?.()
+          }
           if (forcePlayer || !Number.isFinite(cur) || Math.round(cur) !== vol) {
-            if (Number.isFinite(cur) && Math.round(cur) === vol) {
-              api.setVolume(vol > 0 ? vol - 1 : 1, false)
+            if (!wantMuted && vol > 0 && Number.isFinite(cur) && Math.round(cur) === vol) {
+              api.setVolume(vol - 1, false)
             }
             api.setVolume(vol, true)
           }
@@ -2876,7 +2897,12 @@
 
     const unlockMusicAudioContext = () => {
       const cfg = getExtConfig()
-      if (!isRememberMusicVolumeEnabled() || !cfg.wheelVolumeEnabled || !loadSavedMusicVolume()) return
+      if (!isRememberMusicVolumeEnabled() || !cfg.wheelVolumeEnabled) return
+      const video = getMusicVideo(getMusicPlayer())
+      if (!video) return
+      if (volumeAudioContext?.state === 'running' && volumeSources.has(video) && volumeGainEnabled) return
+      const saved = loadSavedMusicVolume()
+      if (!saved) return
       const AudioContextClass = pageWindow.AudioContext || pageWindow.webkitAudioContext
       if (AudioContextClass) {
         try {
@@ -2890,8 +2916,8 @@
           }
         } catch (_) {}
       }
-      if (!userAdjustedMusicVolume && getMusicVideo(getMusicPlayer())) {
-        applySavedMusicVolume({ forcePlayer: false, activateGain: true })
+      if (!userAdjustedMusicVolume) {
+        applyMusicVolumeState(saved, { forcePlayer: false, activateGain: true })
       }
     }
 
@@ -2926,13 +2952,18 @@
       const element = rawTarget?.closest ? rawTarget : rawTarget?.parentElement
       if (!element?.closest?.(MUSIC_VOLUME_CONTROL_SELECTOR)) return
       const wizSlider = $('.ytMusicMiniPlayerVolumeWrapper input[type="range"]')
+      if (!wizSlider) return
+      const saved = !userAdjustedMusicVolume ? loadSavedMusicVolume() : null
       const player = getMusicPlayer()
-      if (!wizSlider || typeof player?.getVolume !== 'function') return
-      const curVol = Number(player.getVolume())
-      if (Number.isFinite(curVol) && Number(wizSlider.value) !== Math.round(curVol)) {
+      const targetVol = saved
+        ? saved.volume
+        : typeof player?.getVolume === 'function'
+          ? Math.round(Number(player.getVolume()))
+          : NaN
+      if (Number.isFinite(targetVol) && Number(wizSlider.value) !== targetVol) {
         isApplyingMusicVolume = true
         try {
-          setNativeInputValue(wizSlider, Math.round(curVol))
+          setNativeInputValue(wizSlider, targetVol)
         } finally {
           isApplyingMusicVolume = false
         }
@@ -3184,8 +3215,13 @@
 
       fallbackTimer = setTimeout(() => {
         observer.disconnect()
+        let pollTicks = 0
         pollTimer = setInterval(() => {
-          if (collectPlayerElements()) finish(true)
+          if (collectPlayerElements()) {
+            finish(true)
+            return
+          }
+          if (++pollTicks >= 60) finish(false)
         }, 1000)
       }, 10000)
     })

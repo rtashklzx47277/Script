@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.2',
+  manifestVersion = '1.0.3',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.2')
+  assert.equal(manifest.version, '1.0.3')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -364,6 +364,11 @@ test('youtube-extension shared/config.js normalizes ranges, sanitizes filenames/
   assert.equal(support.milestone, true)
   assert.equal(support.colors.red, false)
   assert.equal(support.colors.blue, true)
+
+  // Target users list is capped at MAX_TARGET_USERS (500)
+  assert.equal(configApi.MAX_TARGET_USERS, 500)
+  const oversizedUsers = Array.from({ length: 520 }, (_, i) => `@user_${i}`)
+  assert.equal(configApi.normalizeUsers(oversizedUsers).length, 500)
 
   // Target profiles cap keeps active targets first
   const manyProfiles = {}
@@ -1159,6 +1164,7 @@ test('player-tweaks skips DOM injection at cold start when playerEnabled is fals
     setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
     getAttribute(k) { return this.attrs.get(k) || null }
     removeAttribute(k) { this.attrs.delete(k) }
+    click() {}
     addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
     closest(sel) { return this.matches(sel) ? this : (this._parent?.closest?.(sel) || null) }
     matches(sel) {
@@ -1166,6 +1172,8 @@ test('player-tweaks skips DOM injection at cold start when playerEnabled is fals
         if (!el || el.nodeType !== 1) return false
         if (!p || p === '*') return true
         if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
         if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
         const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
         if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
@@ -1344,6 +1352,7 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
     setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
     getAttribute(k) { return this.attrs.get(k) || null }
     removeAttribute(k) { this.attrs.delete(k) }
+    click() {}
     addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
     dispatchEvent(evt) {
       for (const fn of this.listeners.get(evt.type) || []) fn(evt)
@@ -1359,6 +1368,8 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
           return el.getAttribute(attrMatch[2]) === attrMatch[3] || el[attrMatch[2]] === attrMatch[3]
         }
         if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
         if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
         return p.toLowerCase() === el.tagName.toLowerCase()
       }
@@ -1649,6 +1660,8 @@ test('idle scripts support live config toggles, instant liveClockFormat updates,
         p = p.replace(/:not\([^)]+\)/g, '')
         if (!p || p === '*') return true
         if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
         if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
         const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
         if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
@@ -2013,6 +2026,8 @@ test('chat-tweaks gates styles, UI mounts, and storage sync cleanly with determi
         if (!el || el.nodeType !== 1) return false
         if (!p || p === '*') return true
         if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
         if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
         const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
         if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
@@ -2361,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.2')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.3')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -2415,4 +2430,634 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(chrome.storage.sync._store.get('extConfig').liveClockFormat, 1)
   assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['@alice', '@bob'])
   assert.ok(chrome.storage.local._store.get('targetProfiles')['@alice'])
+})
+
+// =========================================================================
+// 9. Audit regression tests (v1.0.3)
+// =========================================================================
+test('v1.0.3 regression: bridge startup race, service-worker session lock, and player/music edge cases', async () => {
+  // 9a. Bridge + main-runtime startup race: early MAIN save must not be overwritten by delayed stale sync.get
+  const raceChrome = createChromeMock({
+    syncInitial: {
+      [configApi.STORAGE_KEYS.musicVolume]: { volume: 24, muted: false },
+      [configApi.STORAGE_KEYS.chatSettings]: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['@stale'] },
+    },
+  })
+  let releaseSyncGet
+  const origSyncGet = raceChrome.storage.sync.get
+  raceChrome.storage.sync.get = (keys) => new Promise((resolve) => {
+    releaseSyncGet = () => resolve(origSyncGet(keys))
+  })
+  const raceHarness = createDualWorldHarness({
+    chrome: raceChrome,
+    url: 'https://music.youtube.com/watch?v=race1',
+  })
+  raceHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 40, muted: false })
+  raceHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 45, muted: false })
+  raceHarness.mainWin.__youtubeTweaksExt.saveChatSettings({ users: ['UCcccccccccccccccccccccc'] })
+  await flushMicrotasks()
+  releaseSyncGet()
+  await flushMicrotasks()
+  assert.deepEqual(plain(raceHarness.mainWin.__youtubeTweaksExt.getSyncedData().musicVolume), { volume: 45, muted: false })
+  assert.deepEqual(plain(raceChrome.storage.sync._store.get(configApi.STORAGE_KEYS.musicVolume)), { volume: 45, muted: false })
+  assert.deepEqual(plain(raceChrome.storage.sync._store.get(configApi.STORAGE_KEYS.chatSettings).users), ['UCcccccccccccccccccccccc'])
+
+  // 9b. Service-worker concurrent PREPARE_SCREENSHOT_DOWNLOAD preserves both entries
+  const swChrome = createChromeMock()
+  const origSessionGet = swChrome.storage.session.get
+  swChrome.storage.session.get = async (keys) => {
+    await new Promise((r) => setImmediate(r))
+    return origSessionGet(keys)
+  }
+  runScript('background/service-worker.js', {
+    chrome: swChrome,
+    console,
+    Date,
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+  })
+  const [prepA, prepB] = await Promise.all([
+    swChrome.runtime.sendMessage({ type: 'PREPARE_SCREENSHOT_DOWNLOAD', filename: 'a.png', subfolder: 'ScreenShot' }),
+    swChrome.runtime.sendMessage({ type: 'PREPARE_SCREENSHOT_DOWNLOAD', filename: 'b.png', subfolder: 'ScreenShot' }),
+  ])
+  assert.equal(prepA.ok, true)
+  assert.equal(prepB.ok, true)
+  const [matchA, matchB] = await Promise.all([
+    swChrome._emitDeterminingFilename({ url: 'blob:https://www.youtube.com/1', filename: 'a.png', mime: 'image/png' }),
+    swChrome._emitDeterminingFilename({ url: 'blob:https://www.youtube.com/2', filename: 'b.png', mime: 'image/png' }),
+  ])
+  assert.equal(matchA.suggestion?.filename, 'ScreenShot/a.png')
+  assert.equal(matchB.suggestion?.filename, 'ScreenShot/b.png')
+
+  // 9c. Player-tweaks JSON.parse fast path, negative time clamping, and Music mute/0%/AudioContext/hover edge cases
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.textContent = ''
+      this.value = ''
+      this.muted = false
+      this.volume = 0.5
+    }
+    get isConnected() { return Boolean(this._parent || this.tagName === 'html') }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    appendChild(c) { c._parent = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    insertBefore(c, ref) {
+      c._parent = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      return c
+    }
+    remove() { if (this._parent) { this._parent.children = this._parent.children.filter((x) => x !== this); this._parent = null } }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k) }
+    click() {}
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    dispatchEvent(evt) { for (const fn of this.listeners.get(evt.type) || []) fn(evt) }
+    closest(sel) { return this.matches(sel) ? this : (this._parent?.closest?.(sel) || null) }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attrMatch = p.match(/^([a-z0-9-]+)?\[([a-z0-9-]+)="([^"]*)"\]$/i)
+        if (attrMatch) {
+          if (attrMatch[1] && attrMatch[1].toLowerCase() !== el.tagName.toLowerCase()) return false
+          return el.getAttribute(attrMatch[2]) === attrMatch[3] || el[attrMatch[2]] === attrMatch[3]
+        }
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  // Watch host: plain JSON.parse avoids ext.getConfig, and negative aria-valuenow clamps to 00s
+  let getConfigCalls = 0
+  const watchPreps = []
+  const wHtml = new El('html')
+  const wHead = wHtml.appendChild(new El('head'))
+  const wBody = wHtml.appendChild(new El('body'))
+  const wPlayer = wBody.appendChild(new El('div'))
+  wPlayer.id = 'movie_player'
+  const wContainer = wPlayer.appendChild(new El('div'))
+  wContainer.className = 'html5-video-container'
+  const wVideo = wContainer.appendChild(new El('video'))
+  wVideo.videoWidth = 1280
+  wVideo.videoHeight = 720
+  const wRight = wPlayer.appendChild(new El('div'))
+  wRight.className = 'ytp-right-controls'
+  wRight.appendChild(new El('button')).className = 'ytp-size-button'
+  const wPb = wPlayer.appendChild(new El('div'))
+  wPb.className = 'ytp-progress-bar'
+  wPb.setAttribute('aria-valuenow', '-15')
+  const wTimers = createFakeTimers()
+  const wWin = {
+    document: {
+      readyState: 'complete',
+      head: wHead,
+      body: wBody,
+      documentElement: wHtml,
+      title: 'Neg - YouTube',
+      createElement: (t) => {
+        const e = new El(t)
+        if (t === 'canvas') { e.getContext = () => ({ drawImage: () => {} }); e.toBlob = (cb) => cb(new Blob()) }
+        return e
+      },
+      createElementNS: (_ns, t) => new El(t),
+      querySelector: (s) => wHtml.querySelector(s),
+      querySelectorAll: (s) => wHtml.querySelectorAll(s),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    location: { href: 'https://www.youtube.com/watch?v=neg', hostname: 'www.youtube.com', origin: 'https://www.youtube.com', pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    URL: class extends URL { static createObjectURL() { return 'blob:https://www.youtube.com/s' } static revokeObjectURL() {} },
+    JSON: { parse: JSON.parse },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => { getConfigCalls++; return { ...configApi.DEFAULT_EXT_CONFIG } },
+      onConfigChange: () => () => {},
+      prepareScreenshotDownload: async (filename) => { watchPreps.push(filename); return { ok: true } },
+    },
+  }
+  wWin.window = wWin
+  wWin.globalThis = wWin
+  runScript('content/player-tweaks.js', {
+    ...wWin,
+    Blob: class {},
+    console,
+    Date,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    setTimeout: wTimers.setTimeout,
+    clearTimeout: wTimers.clearTimeout,
+    setInterval: wTimers.setInterval,
+    clearInterval: wTimers.clearInterval,
+  })
+  await flushMicrotasks()
+  const baseCalls = getConfigCalls
+  wWin.JSON.parse('{"unrelated":123}')
+  assert.equal(getConfigCalls, baseCalls)
+  wPlayer.querySelector('.ytp-photo-button').dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.ok(watchPreps[0].endsWith(' - 00s.png'))
+
+  // YouTube Music: 0% & muted saved states never blip to 1 or unmute; AudioContext not created without <video>; hover keeps saved value
+  const runMusicEdgeCase = (savedVolume) => {
+    const html = new El('html')
+    const head = html.appendChild(new El('head'))
+    const body = html.appendChild(new El('body'))
+    const volWrap = body.appendChild(new El('div'))
+    volWrap.className = 'ytMusicMiniPlayerVolumeWrapper'
+    const wizSlider = volWrap.appendChild(new El('input'))
+    wizSlider.type = 'range'
+    wizSlider.setAttribute('type', 'range')
+    wizSlider.value = '50'
+    const player = body.appendChild(new El('div'))
+    player.id = 'movie_player'
+    let playerVol = 50
+    let playerMuted = false
+    const callLog = []
+    player.getVolume = () => playerVol
+    player.setVolume = (v) => { callLog.push({ op: 'setVolume', v, mutedDuringCall: playerMuted }); playerVol = Number(v) }
+    player.isMuted = () => playerMuted
+    player.mute = () => { callLog.push({ op: 'mute' }); playerMuted = true }
+    player.unMute = () => { callLog.push({ op: 'unMute' }); playerMuted = false }
+    let ctxCreations = 0
+    const docListeners = new Map()
+    const fakeTimers = createFakeTimers()
+    const win = {
+      document: {
+        readyState: 'complete',
+        head,
+        body,
+        documentElement: html,
+        createElement: (t) => new El(t),
+        querySelector: (s) => html.querySelector(s),
+        querySelectorAll: (s) => html.querySelectorAll(s),
+        addEventListener: (t, fn) => {
+          if (!docListeners.has(t)) docListeners.set(t, [])
+          docListeners.get(t).push(fn)
+        },
+        removeEventListener: () => {},
+      },
+      location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+      MutationObserver: class { observe() {} disconnect() {} },
+      AbortController,
+      Node: El,
+      HTMLElement: El,
+      AudioContext: function () {
+        ctxCreations++
+        return {
+          state: 'running',
+          destination: {},
+          createGain: () => ({ gain: { value: 1 }, connect: () => {} }),
+          createMediaElementSource: () => ({ connect: () => {}, disconnect: () => {} }),
+        }
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      __youtubeTweaksExt: {
+        getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+        getSyncedData: () => ({ musicVolume: savedVolume, hydrated: true }),
+        onConfigChange: () => () => {},
+        onStorageSync: () => () => {},
+      },
+    }
+    win.window = win
+    win.globalThis = win
+    runScript('content/player-tweaks.js', { ...win, console, Date, setTimeout: fakeTimers.setTimeout, clearTimeout: fakeTimers.clearTimeout, setInterval: fakeTimers.setInterval, clearInterval: fakeTimers.clearInterval })
+    return { body, player, wizSlider, docListeners, callLog, getCtxCreations: () => ctxCreations, isMuted: () => playerMuted }
+  }
+
+  // Saved 0% unmuted never nudges to 1, and pointerdown without <video> creates 0 AudioContexts
+  const zeroCase = runMusicEdgeCase({ volume: 0, muted: false })
+  assert.equal(zeroCase.callLog.some((e) => e.op === 'setVolume' && e.v === 1), false)
+  for (const fn of zeroCase.docListeners.get('pointerdown') || []) fn({ target: zeroCase.body })
+  assert.equal(zeroCase.getCtxCreations(), 0)
+
+  // Saved 24% muted calls mute() BEFORE setVolume(24), never nudges [23, 24], and hover keeps slider at 24 despite player=50
+  const mutedCase = runMusicEdgeCase({ volume: 24, muted: true })
+  const vid = mutedCase.player.appendChild(new El('video'))
+  mutedCase.wizSlider.value = '50'
+  for (const fn of mutedCase.docListeners.get('pointerover') || []) fn({ target: mutedCase.wizSlider })
+  assert.equal(mutedCase.wizSlider.value, '24')
+  mutedCase.callLog.length = 0
+  for (const fn of mutedCase.docListeners.get('playing') || []) fn({ target: vid })
+  assert.equal(mutedCase.callLog[0].op, 'mute')
+  assert.equal(mutedCase.callLog.some((e) => e.op === 'setVolume' && e.v === 23), false)
+  assert.equal(mutedCase.isMuted(), true)
+})
+
+test('v1.0.3 regression: chat-tweaks search switch, CSS chip var, reader position, mutual exclusion, SafeURL, and idle polling bounds', async () => {
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollTop = 0
+      this.scrollHeight = 400
+      this.clientHeight = 100
+      this.inert = false
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === doc || cur === htmlEl) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() { return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children] }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => { const s = set(); const next = force === undefined ? !s.has(n) : !!force; if (next) s.add(n); else s.delete(n); commit(s); return next },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx + 1, 0, el) }
+      else if (pos === 'beforebegin' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx, 0, el) }
+      return el
+    }
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null } }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 40, bottom: 40 } }
+    getClientRects() { return [this.getBoundingClientRect()] }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return el.tagName === 'a' && (el.className || '').split(/\s+/).includes(p.slice(2))
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const app = body.appendChild(new El('yt-live-chat-app'))
+  const renderer = app.appendChild(new El('yt-live-chat-renderer'))
+  const header = renderer.appendChild(new El('yt-live-chat-header-renderer'))
+  const headerActions = header.appendChild(new El('div'))
+  headerActions.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  headerActions.appendChild(new El('div')).id = 'close-button'
+  const itemList = renderer.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scroller = itemList.appendChild(new El('div'))
+  scroller.id = 'item-scroller'
+  const items = scroller.appendChild(new El('div'))
+  items.id = 'items'
+  itemList.appendChild(new El('div')).id = 'show-more'
+
+  // Moderator SC message matching both Funnel and SC panels
+  const scMsg = items.appendChild(new El('yt-live-chat-paid-message-renderer'))
+  scMsg.id = 'sc-mod-1'
+  scMsg.setAttribute('author-type', 'moderator')
+  const scAuthor = scMsg.appendChild(new El('span'))
+  scAuthor.id = 'author-name'
+  scAuthor.textContent = '@modsc'
+  const scAmt = scMsg.appendChild(new El('span'))
+  scAmt.id = 'purchase-amount'
+  scAmt.textContent = '$100'
+  const scBody = scMsg.appendChild(new El('span'))
+  scBody.id = 'message'
+  scBody.textContent = 'sc mod msg'
+
+  // Seed IndexedDB mock containing archived link with data:image href + img with data:image src
+  const archivedRows = [
+    {
+      scope: 'video:abc',
+      storageId: 'arch-1',
+      id: 'arch-1',
+      createdAt: Date.now() - 1000,
+      expiresAt: Date.now() + 86400_000,
+      order: 1,
+      user: '@modsc',
+      channelId: '',
+      moderator: true,
+      broadcaster: false,
+      verified: false,
+      superChat: false,
+      supportEvent: '',
+      tree: {
+        tag: 'div',
+        attributes: [['class', 'ytcf-message']],
+        children: [
+          { tag: 'time', attributes: [['class', 'ytcf-time']], children: [{ text: '10:00' }] },
+          { tag: 'strong', attributes: [['class', 'ytcf-author']], children: [{ text: '@modsc' }] },
+          {
+            tag: 'span',
+            attributes: [['class', 'ytcf-body']],
+            children: [
+              { tag: 'a', attributes: [['href', 'data:image/png;base64,AAAA']], children: [{ text: 'sc mod bad' }] },
+              { tag: 'img', attributes: [['src', 'data:image/png;base64,BBBB'], ['alt', 'ok']], children: [] },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+  const makeRequest = (fn) => {
+    const req = {}
+    queueMicrotask(() => { fn(req) })
+    return req
+  }
+  const indexedDBMock = {
+    open: () => makeRequest((req) => {
+      req.result = {
+        transaction: () => {
+          const tx = {
+            objectStore: () => ({
+              index: () => ({
+                openCursor: () => makeRequest((cReq) => { cReq.result = null; cReq.onsuccess?.() }),
+                getAll: () => makeRequest((gReq) => { gReq.result = archivedRows; gReq.onsuccess?.() }),
+              }),
+              get: () => makeRequest((gReq) => { gReq.result = null; gReq.onsuccess?.() }),
+              put: () => {},
+            }),
+          }
+          queueMicrotask(() => { tx.oncomplete?.() })
+          return tx
+        },
+        close: () => {},
+      }
+      req.onsuccess?.()
+    }),
+  }
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => htmlEl.querySelector(s),
+    querySelectorAll: (s) => htmlEl.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  const savedSettings = []
+  const fakeTimers = createFakeTimers()
+  const chatWin = {
+    document: doc,
+    location: { href: 'https://www.youtube.com/live_chat?v=abc', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=abc' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    indexedDB: indexedDBMock,
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden', backgroundColor: '' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, excludedUsers: ['UCcccccccccccccccccccccc'] },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: (v) => savedSettings.push(v),
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  chatWin.window = chatWin
+  chatWin.globalThis = chatWin
+  runScript('content/chat-tweaks.js', chatWin)
+  await flushMicrotasks()
+
+  // --ytcf-chip-dot sits on .ytcf-sc-option--type and partial state uses color-mix contrast
+  const typeChip = doc.querySelector('.ytcf-sc-option--type')
+  assert.match(typeChip.getAttribute('style') || '', /--ytcf-chip-dot:#2ba640/)
+  const filterStyleCss = head.querySelector('#ytt-chat-filter-style').textContent
+  assert.match(filterStyleCss, /\.ytcf-sc-option--master\[data-state="partial"\] label \{[^}]*color-mix\(in oklab, #eab308/)
+
+  // Cross-panel search switch: SC search -> Funnel search drops .ytcf-locate from shared record
+  doc.querySelector('#yt-chat-tweaks-sc-button').dispatchEvent({ type: 'click' })
+  const supportSearch = doc.querySelector('[name="search-support"]')
+  const filterSearch = doc.querySelector('[name="search-messages"]')
+  supportSearch.value = 'sc mod'
+  supportSearch.dispatchEvent({ type: 'input' })
+  assert.ok(doc.querySelector('.ytcf-list .ytcf-locate'))
+  filterSearch.value = 'sc mod'
+  filterSearch.dispatchEvent({ type: 'input' })
+  doc.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  assert.equal(doc.querySelector('.ytcf-list .ytcf-locate'), null)
+
+  // Archived restoreTree strips data:image from a[href] while keeping img[src]
+  const archivedLink = doc.querySelector('.ytcf-list a')
+  const archivedImg = doc.querySelector('.ytcf-list img[alt="ok"]')
+  assert.ok(archivedLink)
+  assert.equal(archivedLink.getAttribute('href'), null)
+  assert.equal(archivedImg.getAttribute('src'), 'data:image/png;base64,BBBB')
+
+  // Clear filter search, scroll up to pause following, open 目標設定, add an excluded UCID to Include -> mutual exclusion & scrollTop preserved
+  filterSearch.value = ''
+  filterSearch.dispatchEvent({ type: 'input' })
+  const listEl = doc.querySelector('.ytcf-list')
+  listEl.scrollTop = 120
+  listEl.dispatchEvent({ type: 'wheel' })
+  listEl.dispatchEvent({ type: 'scroll' })
+  assert.equal(doc.querySelector('.ytcf-latest').hidden, false)
+
+  doc.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+  const targetInput = doc.querySelector('[name="users"]')
+  targetInput.value = 'UCcccccccccccccccccccccc'
+  doc.querySelector('.ytcf-users').dispatchEvent({ type: 'submit', preventDefault: () => {} })
+  assert.equal(savedSettings.length, 1)
+  assert.equal(savedSettings[0].users.includes('UCcccccccccccccccccccccc'), true)
+  assert.equal(savedSettings[0].excludedUsers.includes('UCcccccccccccccccccccccc'), false)
+
+  doc.querySelector('.ytcf-view-messages').dispatchEvent({ type: 'click' })
+  assert.equal(doc.querySelector('.ytcf-latest').hidden, false)
+  assert.notEqual(listEl.scrollTop, 0)
+
+  // channel-auto-pause ignores /@handle/videos and terminates fallback poll after 60 ticks
+  const subpageTimers = createFakeTimers()
+  const subHtml = new El('html')
+  const subVideo = subHtml.appendChild(new El('ytd-browse')).appendChild(new El('video'))
+  subVideo.paused = false
+  runScript('content/channel-auto-pause.js', {
+    window: {},
+    document: { documentElement: subHtml, querySelector: (s) => subHtml.querySelector(s), addEventListener: () => {} },
+    location: { pathname: '/@testchannel/videos' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: subpageTimers.setTimeout,
+    clearTimeout: subpageTimers.clearTimeout,
+    setInterval: subpageTimers.setInterval,
+    clearInterval: subpageTimers.clearInterval,
+    __youtubeTweaksExt: { getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }), onConfigChange: () => () => {} },
+  })
+  await flushMicrotasks()
+  assert.equal(subVideo.paused, false)
+  assert.equal(subpageTimers.count(), 0)
+
+  const emptyChTimers = createFakeTimers()
+  const emptyChHtml = new El('html')
+  runScript('content/channel-auto-pause.js', {
+    window: {},
+    document: { documentElement: emptyChHtml, querySelector: (s) => emptyChHtml.querySelector(s), addEventListener: () => {} },
+    location: { pathname: '/@testchannel' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: emptyChTimers.setTimeout,
+    clearTimeout: emptyChTimers.clearTimeout,
+    setInterval: emptyChTimers.setInterval,
+    clearInterval: emptyChTimers.clearInterval,
+    __youtubeTweaksExt: { getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }), onConfigChange: () => () => {} },
+  })
+  for (let i = 0; i < 65; i++) emptyChTimers.runAll()
+  await flushMicrotasks()
+  assert.equal(emptyChTimers.count(), 0)
 })
