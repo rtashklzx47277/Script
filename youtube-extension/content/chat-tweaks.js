@@ -16,6 +16,8 @@
   let flushAllHistories = () => {}
   let syncChatSettingsFromExt = () => {}
   let syncSupportFilterFromExt = () => {}
+  let startFilterTimers = () => {}
+  let stopFilterTimers = () => {}
   let reloadTargetProfilesFromExt = () => {}
 
   const $ = (selector) => document.querySelector(selector)
@@ -63,11 +65,13 @@
 
   let contextMenu
   let closeButton
+  let reloadButtonEl
   let headerButtonsObserver
   let headerButtonsParent
   let itemsObserver
   let showMoreObserver
   let autoFollowController
+  let autoFollowPollTimer = 0
 
   let scroller
   let items
@@ -434,7 +438,12 @@
 
   const addReloadButton = () => {
     if (!isChatEnabled()) return
-    if ($(`#${RELOAD_BUTTON_ID}`) || !contextMenu) return
+    const existing = $(`#${RELOAD_BUTTON_ID}`)
+    if (existing) {
+      reloadButtonEl = existing
+      return
+    }
+    if (!contextMenu) return
 
     const reloadButton = document.createElement('button')
     reloadButton.id = RELOAD_BUTTON_ID
@@ -450,6 +459,7 @@
     const filterButton = $('#yt-chat-tweaks-sc-button') || $('#yt-chat-tweaks-filter-button')
     const anchor = filterButton?.parentElement === contextMenu.parentElement ? filterButton : contextMenu
     anchor.insertAdjacentElement('afterend', reloadButton)
+    reloadButtonEl = reloadButton
     syncReloadButtonColor()
   }
 
@@ -480,6 +490,14 @@
 
   const refreshHeader = () => {
     if (!isChatEnabled()) return
+    if (
+      contextMenu?.isConnected &&
+      closeButton?.isConnected &&
+      reloadButtonEl?.isConnected &&
+      contextMenu.parentElement === headerButtonsParent
+    ) {
+      return
+    }
     if (!collectHeaderElements()) return
     addReloadButton()
     if (contextMenu.parentElement !== headerButtonsParent) observeHeaderButtons()
@@ -532,8 +550,14 @@
     element.scrollHeight - element.scrollTop - element.clientHeight <= 4
 
   const isShowMoreVisible = () => {
-    // Cheap attribute check first; getComputedStyle only when still needed.
-    if (!showMoreButton || showMoreButton.hasAttribute('disabled')) return false
+    // Cheap attribute/inline-style checks first; getComputedStyle only when needed.
+    if (
+      !showMoreButton ||
+      showMoreButton.hasAttribute('disabled') ||
+      showMoreButton.hidden ||
+      showMoreButton.style?.display === 'none' ||
+      showMoreButton.style?.visibility === 'hidden'
+    ) return false
 
     const style = getComputedStyle(showMoreButton)
 
@@ -1043,31 +1067,19 @@
     return true
   }
 
-  const setupAutoFollow = () => {
-    window.addEventListener('pointerup', handlePointerUp)
-    window.addEventListener('pointercancel', handlePointerCancel)
-    window.addEventListener('blur', handleWindowBlur)
-    window.addEventListener('online', () => {
-      if (!isChatEnabled()) return
-      if (chatRenderer?.isConnected) {
-        lastRecoveryAt = 0
-        checkChatConnectionHealth()
-      }
-    })
-    document.addEventListener('keydown', handleScrollKeys)
-    document.addEventListener('visibilitychange', handleAutoFollowVisibility)
+  const stopAutoFollowPoll = () => {
+    if (!autoFollowPollTimer) return
+    clearInterval(autoFollowPollTimer)
+    autoFollowPollTimer = 0
+  }
 
-    if (isChatEnabled()) {
-      refreshHeader()
-      bindAutoFollow()
-      bindChatWatchdog()
-    }
-
+  const startAutoFollowPoll = () => {
+    if (autoFollowPollTimer) return
     // YouTube can replace the chat internals wholesale (e.g. switching
     // Top chat / Live chat), which strands listeners and observers on dead
     // nodes. A 1s poll checks node identity and late header insertion without
     // a subtree observer serviced on every chat message.
-    setInterval(() => {
+    autoFollowPollTimer = setInterval(() => {
       if (!isChatEnabled()) return
       refreshHeader()
       if (
@@ -1089,6 +1101,28 @@
       }
       checkChatConnectionHealth()
     }, 1000)
+  }
+
+  const setupAutoFollow = () => {
+    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerCancel)
+    window.addEventListener('blur', handleWindowBlur)
+    window.addEventListener('online', () => {
+      if (!isChatEnabled()) return
+      if (chatRenderer?.isConnected) {
+        lastRecoveryAt = 0
+        checkChatConnectionHealth()
+      }
+    })
+    document.addEventListener('keydown', handleScrollKeys)
+    document.addEventListener('visibilitychange', handleAutoFollowVisibility)
+
+    if (isChatEnabled()) {
+      refreshHeader()
+      bindAutoFollow()
+      bindChatWatchdog()
+      startAutoFollowPoll()
+    }
   }
 
   // YouTube chat filtering.
@@ -1171,6 +1205,11 @@
         userSetCache.set(users, cached)
       }
       return cached
+    }
+    const includesAuthor = (users, message) => {
+      const set = getUserSet(users)
+      if (!set || !set.size) return false
+      return set.has(message.user) || (Boolean(message.channelId) && set.has(message.channelId))
     }
     const MAX_CONCURRENT_TARGET_RESOLVES = 4
     const targetResolveQueue = []
@@ -1374,9 +1413,7 @@
     const noteTargetRecord = (record, settings = null, persist = false) => {
       if (!record) return false
       const activeSettings = settings || readSavedSettings()
-      const targets = [...(activeSettings.users || []), ...(activeSettings.excludedUsers || [])]
-      if (!targets.length) return false
-      const matches = targets.includes(record.user) || (record.channelId && targets.includes(record.channelId))
+      const matches = includesAuthor(activeSettings.users, record) || includesAuthor(activeSettings.excludedUsers, record)
       if (!matches) return false
       const rawName = String(record.profileName || record.authorName || '').trim()
       const name = record.profileName ? record.profileName.trim() : (rawName && !rawName.startsWith('@') ? rawName : '')
@@ -1793,8 +1830,12 @@
             saved.expiresAt = saved.createdAt + RETENTION_MS
             const current = saved.id ? history.ids.get(saved.id) : null
             if (current?.storageId === saved.storageId) {
-              current.createdAt = Math.min(current.createdAt, saved.createdAt)
-              current.order = saved.order
+              const nextCreatedAt = Math.min(current.createdAt, saved.createdAt)
+              if (nextCreatedAt !== current.createdAt || current.order !== saved.order) {
+                current.createdAt = nextCreatedAt
+                current.order = saved.order
+                history.messagesOrderDirty = true
+              }
             }
             if (saved.expiresAt > Date.now()) store.put(saved)
           }
@@ -1873,6 +1914,7 @@
         if (targetChanged) saveTargetProfiles()
         history.messages.unshift(...restored)
         history.messages.sort((a, b) => a.createdAt - b.createdAt || a.order - b.order)
+        history.messagesOrderDirty = false
         history.archiveReady = true
         await flushHistory(history)
         if (mounted?.history === history && history.enabled) renderMessages(mounted, true)
@@ -1894,6 +1936,14 @@
       }
       if (removedCurrent && mounted?.history.enabled) renderMessages(mounted)
       pruneArchive().catch(() => {})
+    }
+
+    const getParentHref = () => {
+      try {
+        return window.parent && window.parent !== window ? String(window.parent.location?.href || '') : ''
+      } catch (_) {
+        return ''
+      }
     }
 
     const scopeFromOwner = root => {
@@ -2067,11 +2117,12 @@
           indexRecordMeta(history, record)
         }
         history.messages.sort((a, b) => a.createdAt - b.createdAt || a.order - b.order)
+        history.messagesOrderDirty = false
         histories.delete(unresolvedScope)
       }
       if (!history) {
         history = {
-          channel, settings: loadSettings(channel), messages: [], nodes: new WeakMap(), ids: new Map(),
+          channel, settings: loadSettings(channel), messages: [], messagesOrderDirty: false, nodes: new WeakMap(), ids: new Map(),
           byStorageId: new Map(), authorMetaIndex: new Map(), enabled: false, supportOnly: false, filterSearch: '', supportSearch: '',
           supportFilter: loadSupportFilter(),
           follow: true, dirty: new Set(), removed: new Set(),
@@ -2777,12 +2828,6 @@
       retiredCards.clear()
     })
 
-    const includesAuthor = (users, message) => {
-      const set = getUserSet(users)
-      if (!set || !set.size) return false
-      return set.has(message.user) || (Boolean(message.channelId) && set.has(message.channelId))
-    }
-
     const matchesFilter = (message, settings) =>
       !includesAuthor(settings.excludedUsers || [], message) && (
         (settings.moderators && message.moderator) ||
@@ -2830,13 +2875,23 @@
       state.stickyFrame = 0
     }
 
+    const setStickyOffsetVar = (state, value = '') => {
+      if (!state?.scroller) return
+      if (state.lastStickyOffset === value) return
+      state.lastStickyOffset = value
+      if (value) setCssVar(state.scroller, '--ytcf-sticky-offset', value)
+      else removeCssVar(state.scroller, '--ytcf-sticky-offset')
+    }
+
     const syncNativeStickyTarget = state => {
       if (!state?.scroller?.isConnected || !state?.items?.isConnected || state.history?.enabled) return
       const targets = $$(`.${TARGET_HIGHLIGHT_CLASS}`, state.items)
       if (!targets.length) {
         state.hasNativeTargets = false
         state.stickyTransformTicks = 0
-        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        state.stickySettledFrames = 0
+        state.lastStickyMotionSig = ''
+        setStickyOffsetVar(state, '')
         return
       }
       state.hasNativeTargets = true
@@ -2844,8 +2899,10 @@
       const scrollerHeight = scrollerRect.height || state.scroller.clientHeight || 0
       if (!(scrollerHeight > 0)) {
         for (const line of targets) line.classList.remove(TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
-        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        setStickyOffsetVar(state, '')
         state.stickyTransformTicks = 0
+        state.stickySettledFrames = 0
+        state.lastStickyMotionSig = ''
         return
       }
       const scrollerTop = scrollerRect.top
@@ -2869,17 +2926,24 @@
       }
       if (stuckIndex >= 0) {
         const stuckHeight = Math.ceil(rects[stuckIndex].height)
-        if (stuckHeight > 0) setCssVar(state.scroller, '--ytcf-sticky-offset', `${stuckHeight}px`)
-        else removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        setStickyOffsetVar(state, stuckHeight > 0 ? `${stuckHeight}px` : '')
       } else {
-        removeCssVar(state.scroller, '--ytcf-sticky-offset')
+        setStickyOffsetVar(state, '')
       }
       const transform = String(state.items.style?.transform || '').trim()
-      if (transform && !ZERO_TRANSFORM_RE.test(transform) && (state.stickyTransformTicks || 0) < 30) {
+      const motionSig = `${transform}|${scrollTop}|${Math.round(rects[0].top)}|${Math.round(rects[rects.length - 1].top)}`
+      if (motionSig === state.lastStickyMotionSig) {
+        state.stickySettledFrames = (state.stickySettledFrames || 0) + 1
+      } else {
+        state.lastStickyMotionSig = motionSig
+        state.stickySettledFrames = 0
+      }
+      if (transform && !ZERO_TRANSFORM_RE.test(transform) && (state.stickyTransformTicks || 0) < 30 && state.stickySettledFrames < 2) {
         state.stickyTransformTicks = (state.stickyTransformTicks || 0) + 1
         scheduleNativeStickySync(state)
       } else {
         state.stickyTransformTicks = 0
+        state.stickySettledFrames = 0
       }
     }
 
@@ -2909,6 +2973,11 @@
 
     const clearNativeTargetHighlights = root => {
       if (!root) return
+      if (mounted?.scroller === root) {
+        mounted.lastStickyOffset = ''
+        mounted.stickySettledFrames = 0
+        mounted.lastStickyMotionSig = ''
+      }
       root.classList?.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
       for (const line of $$(`.${TARGET_HIGHLIGHT_CLASS}, .${TARGET_STUCK_CLASS}, .${TARGET_UNSTICKY_CLASS}`, root)) {
         line.classList.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
@@ -3065,6 +3134,10 @@
           storageId: message.id || `${pageKey}-${++anonymousMessage}`,
           createdAt: Date.now(), order: ++messageOrder,
           _searchText: '', view, fingerprint, retained: true }
+        const lastRecord = history.messages[history.messages.length - 1]
+        if (lastRecord && (record.createdAt < lastRecord.createdAt || (record.createdAt === lastRecord.createdAt && (record.order || 0) < (lastRecord.order || 0)))) {
+          history.messagesOrderDirty = true
+        }
         history.messages.push(record)
         history.byStorageId.set(record.storageId, record)
       }
@@ -3206,6 +3279,11 @@
         }
       }
     }
+    const ensureHistorySorted = history => {
+      if (!history?.messagesOrderDirty) return
+      history.messages.sort((a, b) => a.createdAt - b.createdAt || (a.order || 0) - (b.order || 0))
+      history.messagesOrderDirty = false
+    }
     const renderFilteredSearch = (state, query) => {
       const { history, list, empty, latest } = state
       if (state.searchMode !== 'filtered') {
@@ -3213,11 +3291,11 @@
         state.searchMode = 'filtered'
         state.inSearchMode = true
       }
+      ensureHistorySorted(history)
       const words = query.split(/\s+/u)
       const hits = history.messages
         .filter(record => record.retained && matchesFilter(record, history.settings) &&
           words.every(word => recordSearchText(record).includes(word)))
-        .sort((a, b) => a.createdAt - b.createdAt || (a.order || 0) - (b.order || 0))
       const shown = new Set(hits)
       for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
       let index = 0
@@ -3261,11 +3339,11 @@
         state.searchMode = 'support'
         state.inSearchMode = true
       }
+      ensureHistorySorted(history)
       const words = query.split(/\s+/u)
       const hits = history.messages
         .filter(record => record.retained && matchesSupportFilter(record, filter) &&
           words.every(word => recordSearchText(record).includes(word)))
-        .sort((a, b) => a.createdAt - b.createdAt || (a.order || 0) - (b.order || 0))
       const shown = new Set(hits)
       for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
       let index = 0
@@ -4269,6 +4347,23 @@
 
     const refresh = () => {
       if (!isChatEnabled()) return
+      const href = location.href
+      const parentHref = getParentHref()
+      if (
+        mounted &&
+        mounted.history.channel.startsWith('channel:') &&
+        href === mounted.lastHref &&
+        parentHref === mounted.lastParentHref &&
+        mounted.header?.isConnected &&
+        mounted.scroller?.isConnected &&
+        mounted.items?.isConnected &&
+        mounted.button?.isConnected &&
+        mounted.scButton?.isConnected &&
+        mounted.panel?.isConnected &&
+        $('#item-scroller') === mounted.scroller
+      ) {
+        return
+      }
       const channel = getChannel()
       const header = $('yt-live-chat-header-renderer')
       const scroller = $('#item-scroller')
@@ -4277,9 +4372,14 @@
       if (mounted && (mounted.history.channel !== channel || mounted.history.scope !== unresolvedScope || mounted.header !== header ||
         mounted.scroller !== scroller || mounted.items !== sourceItems || !mounted.button.isConnected ||
         !mounted.scButton.isConnected || !mounted.panel.isConnected)) unmount()
-      if (mounted || !header || !menu || !sourceItems || !scroller?.parentElement) return
+      if (mounted) {
+        mounted.lastHref = href
+        mounted.lastParentHref = parentHref
+        return
+      }
+      if (!header || !menu || !sourceItems || !scroller?.parentElement) return
       const state = { history: getHistory(channel), header, scroller, items: sourceItems,
-        lastHref: location.href,
+        lastHref: href, lastParentHref: parentHref, observerHref: href,
         renderer: scroller.closest('yt-live-chat-renderer'),
         host: scroller.parentElement, sourceInert: scroller.inert,
         sourceAriaHidden: scroller.getAttribute('aria-hidden') }
@@ -4331,12 +4431,16 @@
       scroller.addEventListener('scroll', () => {
         if (mounted === state) {
           state.stickyTransformTicks = 0
+          state.stickySettledFrames = 0
+          state.lastStickyMotionSig = ''
           scheduleNativeStickySync(state)
         }
       }, { passive: true, signal: state.stickyController.signal })
       sourceItems.addEventListener('transitionend', () => {
         if (mounted === state) {
           state.stickyTransformTicks = 0
+          state.stickySettledFrames = 0
+          state.lastStickyMotionSig = ''
           scheduleNativeStickySync(state)
         }
       }, { passive: true, signal: state.stickyController.signal })
@@ -4348,13 +4452,15 @@
       }
       state.observer = new MutationObserver(mutations => {
         const href = location.href
-        if (href !== state.lastHref || !state.history.channel.startsWith('channel:')) {
-          state.lastHref = href
+        if (href !== state.observerHref || !state.history.channel.startsWith('channel:')) {
+          state.observerHref = href
           if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
         }
         if (mutations.every(m => m.type === 'attributes' && m.attributeName === 'style' && m.target === sourceItems)) {
           if (!state.history.enabled && state.hasNativeTargets) {
             state.stickyTransformTicks = 0
+            state.stickySettledFrames = 0
+            state.lastStickyMotionSig = ''
             scheduleNativeStickySync(state)
           }
           return
@@ -4362,6 +4468,8 @@
         if (captureMutations(mutations, state.history)) scheduleMessageRender(state)
         if (!state.history.enabled && state.hasNativeTargets) {
           state.stickyTransformTicks = 0
+          state.stickySettledFrames = 0
+          state.lastStickyMotionSig = ''
           scheduleNativeStickySync(state)
         }
       })
@@ -4733,13 +4841,38 @@
       flushAllHistories()
     })
     window.addEventListener('scroll', schedulePanelPosition, true)
-    setInterval(() => {
-      if (isChatEnabled()) refresh()
-    }, 1000)
-    setInterval(() => {
-      if (isChatEnabled()) pruneHistories()
-    }, 60000)
-    if (isChatEnabled()) refresh()
+    let filterRefreshTimer = 0
+    let filterPruneTimer = 0
+    stopFilterTimers = () => {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer)
+        refreshTimer = 0
+      }
+      if (filterRefreshTimer) {
+        clearInterval(filterRefreshTimer)
+        filterRefreshTimer = 0
+      }
+      if (filterPruneTimer) {
+        clearInterval(filterPruneTimer)
+        filterPruneTimer = 0
+      }
+    }
+    startFilterTimers = () => {
+      if (!filterRefreshTimer) {
+        filterRefreshTimer = setInterval(() => {
+          if (isChatEnabled()) refresh()
+        }, 1000)
+      }
+      if (!filterPruneTimer) {
+        filterPruneTimer = setInterval(() => {
+          if (isChatEnabled() && !document.hidden) pruneHistories()
+        }, 60000)
+      }
+    }
+    if (isChatEnabled()) {
+      startFilterTimers()
+      refresh()
+    }
     // End YouTube chat filtering.
   })()
 
@@ -4764,8 +4897,11 @@
       styleEl.disabled = !enabled
     }
     if (!enabled) {
+      stopAutoFollowPoll()
+      stopFilterTimers()
       unmountFilter()
       $(`#${RELOAD_BUTTON_ID}`)?.remove()
+      reloadButtonEl = null
       headerButtonsObserver?.disconnect()
       headerButtonsObserver = null
       headerButtonsParent = null
@@ -4792,6 +4928,8 @@
       flushAllHistories()
       return
     }
+    startFilterTimers()
+    startAutoFollowPoll()
     refreshFilter()
     refreshHeader()
     bindAutoFollow()

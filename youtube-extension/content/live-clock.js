@@ -8,13 +8,15 @@
   window.__youtubeTweaksExtClock = true
 
   const ext = window.__youtubeTweaksExt || null
-  const getExtConfig = () => {
+  const readExtConfig = () => {
     const raw = ext?.getConfig?.()
     if (!raw || typeof raw !== 'object') {
       return { liveClockEnabled: true, liveClockFormat: 1 }
     }
     return raw
   }
+  let cachedConfig = readExtConfig()
+  const getExtConfig = () => cachedConfig
   const isClockEnabled = () => getExtConfig().liveClockEnabled !== false
 
   const $ = (element) => document.querySelector(element)
@@ -38,6 +40,7 @@
   let currentClock = null
   let refreshClockText = null
   let lifecycleTimer = 0
+  let visibilityCleanup = null
   let pendingWaitCancel = null
   let navigationToken = 0
 
@@ -102,6 +105,8 @@
   const cleanup = () => {
     if (lifecycleTimer) clearInterval(lifecycleTimer)
     lifecycleTimer = 0
+    visibilityCleanup?.()
+    visibilityCleanup = null
     progressObserver?.disconnect()
     progressObserver = null
     currentClock = null
@@ -324,7 +329,7 @@
     const liveClock = getClock(publication)
     currentClock = liveClock
     const updateClock = () => {
-      if (!isClockEnabled()) return
+      if (!isClockEnabled() || document.hidden) return
       const nextText = getClockText(publication)
 
       if (liveClock.textContent !== nextText) {
@@ -341,8 +346,8 @@
       attributeFilter: ['aria-valuenow'],
     })
 
-    lifecycleTimer = setInterval(() => {
-      if (!isClockEnabled()) return
+    const checkClockLifecycle = () => {
+      if (!isClockEnabled() || document.hidden) return
       if (
         !progressBar?.isConnected ||
         !currentClock?.isConnected ||
@@ -350,7 +355,20 @@
       ) {
         main(videoId)
       }
-    }, 1000)
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) return
+      checkClockLifecycle()
+      updateClock()
+    }
+
+    document.addEventListener?.('visibilitychange', onVisibilityChange)
+    visibilityCleanup = () => {
+      document.removeEventListener?.('visibilitychange', onVisibilityChange)
+    }
+
+    lifecycleTimer = setInterval(checkClockLifecycle, 2500)
   }
 
   const handleNavigation = (rawUrl) => {
@@ -376,6 +394,7 @@
   }
 
   ext?.onConfigChange?.(() => {
+    cachedConfig = readExtConfig()
     const enabled = isClockEnabled()
     clockStyleEl.disabled = !enabled
     if (!enabled) {

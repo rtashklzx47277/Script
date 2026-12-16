@@ -2377,7 +2377,19 @@
       ],
     })
 
-    const onScroll = () => {
+    const onScroll = (event) => {
+      const target = event?.target
+      if (
+        target &&
+        target !== window &&
+        target !== document &&
+        target !== document.documentElement &&
+        target !== document.body &&
+        target.nodeType === 1 &&
+        target.closest?.('#anchored-panel, #yt-shorts-panel-tabs')
+      ) {
+        return
+      }
       const shorts = $('ytd-shorts')
       const activeReel = shorts?.querySelector(SHORTS_ACTIVE_REEL_SELECTOR) || null
       if (getShortKey() !== currentShortKey || (currentActiveReel && activeReel && activeReel !== currentActiveReel)) {
@@ -3325,6 +3337,9 @@
       tooltip = null
       tooltipText = null
       tooltipKey = null
+      if (!screenshotInFlight && screenshotWorkerJobs.size === 0 && screenshotWorker) {
+        stopScreenshotWorker(new Error('Left watch page'))
+      }
     }
   }
 

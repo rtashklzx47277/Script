@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Tweaks",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "整合 YouTube 播放器、直播版面與聊天室強化功能。",
   "permissions": [
     "storage",
