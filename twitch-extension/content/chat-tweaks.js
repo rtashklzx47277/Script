@@ -34,7 +34,6 @@
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
-  const WATCH_PULSE_DURATION_MS = 3200
   const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
@@ -3279,8 +3278,6 @@
     return matches
   }
 
-  let triggerWatchButtonPulse = () => {}
-
   const notifyNewOnlineUsers = (watchState, state = mounted) => {
     if (!watchState?.online?.length) return false
     const newlyOnline = watchState.online.filter(item => !watchState.notifiedOnline.has(item.login))
@@ -3288,7 +3285,6 @@
     for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
-    if (activeState) triggerWatchButtonPulse(activeState)
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
     return true
   }
@@ -3469,22 +3465,6 @@
   let watchBaseTitle = ''
   let watchLastAppliedTitle = ''
 
-  const clearWatchPulseTimer = state => {
-    if (!state?.watchPulseTimer) return
-    clearTimeout(state.watchPulseTimer)
-    state.watchPulseTimer = 0
-  }
-
-  triggerWatchButtonPulse = state => {
-    if (!state?.button) return
-    clearWatchPulseTimer(state)
-    state.button.setAttribute('data-watch-pulse', 'true')
-    state.watchPulseTimer = setTimeout(() => {
-      state.watchPulseTimer = 0
-      state.button?.removeAttribute('data-watch-pulse')
-    }, WATCH_PULSE_DURATION_MS)
-  }
-
   const syncWatchDocumentTitle = state => {
     const online = state ? getWatchOnlineList(state) : []
     ext?.updateWatchStatus?.(state?.history?.channel || '', online.length)
@@ -3609,8 +3589,6 @@
       } else {
         state.button.removeAttribute('data-watch-online')
         state.button.removeAttribute('data-watch-count')
-        state.button.removeAttribute('data-watch-pulse')
-        clearWatchPulseTimer(state)
         state.button.setAttribute('aria-label', '切換指定用戶聊天室')
       }
     }
@@ -4385,6 +4363,48 @@
   let pinnedGqlInflight = null
   let pinnedGqlLastErrorAt = 0
 
+  const loadPinnedMeta = () => {
+    if (pinnedMetaCache) return pinnedMetaCache
+    const clean = Object.create(null)
+    try {
+      const raw = localStorage.getItem(PINNED_META_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [rawLogin, entry] of Object.entries(parsed)) {
+            const login = normalizeLogin(rawLogin)
+            if (!login || !entry || typeof entry !== 'object') continue
+            const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim().slice(0, 64) : ''
+            const avatar = safeArchiveUrl(entry.avatar || '')
+            if (displayName || avatar) {
+              clean[login] = { displayName: displayName || login, avatar }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    pinnedMetaCache = clean
+    return pinnedMetaCache
+  }
+
+  const savePinnedMeta = pinnedLogins => {
+    const meta = loadPinnedMeta()
+    const allowed = new Set(Array.isArray(pinnedLogins) ? pinnedLogins : [])
+    const pruned = Object.create(null)
+    for (const [login, entry] of Object.entries(meta)) {
+      if (allowed.has(login) && entry && (entry.displayName || entry.avatar)) {
+        pruned[login] = entry
+      }
+    }
+    pinnedMetaCache = pruned
+    try {
+      const serialized = JSON.stringify(pruned)
+      if (localStorage.getItem(PINNED_META_KEY) !== serialized) {
+        localStorage.setItem(PINNED_META_KEY, serialized)
+      }
+    } catch (_) {}
+  }
+
   const loadPinnedStreamers = () => {
     if (pinnedStreamersCache) return [...pinnedStreamersCache]
     const syncedData = ext?.getSyncedData?.()
@@ -4412,6 +4432,11 @@
     const clean = normalizeUsers((Array.isArray(list) ? list : []).join(' ')).slice(0, MAX_PINNED_STREAMERS)
     pinnedStreamersCache = clean
     pinnedStreamersRevision++
+    const allowed = new Set(clean)
+    for (const key of [...pinnedLiveCache.keys()]) {
+      if (!allowed.has(key)) pinnedLiveCache.delete(key)
+    }
+    savePinnedMeta(clean)
     try {
       localStorage.setItem(PINNED_STREAMERS_KEY, JSON.stringify(clean))
       ext?.savePinnedStreamers?.(clean)
@@ -4479,7 +4504,19 @@
 
   const findCardsCommonParent = (cards, boundary) => {
     if (!cards.length) return null
-    if (cards.length === 1) return cards[0].parentElement || boundary
+    if (cards.length === 1) {
+      let parent = cards[0].parentElement || boundary
+      while (
+        parent &&
+        parent !== boundary &&
+        parent.parentElement &&
+        parent.parentElement !== boundary &&
+        (parent.children?.length || 0) <= 1
+      ) {
+        parent = parent.parentElement
+      }
+      return parent || boundary
+    }
     const ancestorsOfFirst = []
     let cur = cards[0].parentElement
     while (cur) {
@@ -4491,48 +4528,6 @@
       if (cards.every(card => anc.contains?.(card))) return anc
     }
     return boundary
-  }
-
-  const loadPinnedMeta = () => {
-    if (pinnedMetaCache) return pinnedMetaCache
-    const clean = Object.create(null)
-    try {
-      const raw = localStorage.getItem(PINNED_META_KEY)
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          for (const [rawLogin, entry] of Object.entries(parsed)) {
-            const login = normalizeLogin(rawLogin)
-            if (!login || !entry || typeof entry !== 'object') continue
-            const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim().slice(0, 64) : ''
-            const avatar = safeArchiveUrl(entry.avatar || '')
-            if (displayName || avatar) {
-              clean[login] = { displayName: displayName || login, avatar }
-            }
-          }
-        }
-      }
-    } catch (_) {}
-    pinnedMetaCache = clean
-    return pinnedMetaCache
-  }
-
-  const savePinnedMeta = pinnedLogins => {
-    const meta = loadPinnedMeta()
-    const allowed = new Set(Array.isArray(pinnedLogins) ? pinnedLogins : [])
-    const pruned = Object.create(null)
-    for (const [login, entry] of Object.entries(meta)) {
-      if (allowed.has(login) && entry && (entry.displayName || entry.avatar)) {
-        pruned[login] = entry
-      }
-    }
-    pinnedMetaCache = pruned
-    try {
-      const serialized = JSON.stringify(pruned)
-      if (localStorage.getItem(PINNED_META_KEY) !== serialized) {
-        localStorage.setItem(PINNED_META_KEY, serialized)
-      }
-    } catch (_) {}
   }
 
   const captureNativeCardMeta = (card, login, metaMap) => {
@@ -4562,6 +4557,14 @@
 
   let syncPinnedStreamersRef = () => false
 
+  const createDefaultAvatarSvg = () =>
+    svgElement('svg', { width: '18', height: '18', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
+      svgElement('path', {
+        fill: 'currentColor',
+        d: 'M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z',
+      }),
+    ])
+
   const updateVirtualPinnedItem = (item, login, meta, liveInfo) => {
     if (!item || !login) return
     const isLive = Boolean(liveInfo?.live)
@@ -4576,16 +4579,24 @@
     const link = $('.ttc-virtual-pin-link', item)
     if (!link) return
     link.setAttribute('href', `/${login}`)
-    link.setAttribute('aria-label', isLive ? `${displayName}，正在實況 ${game}，觀眾 ${viewers} 人` : `${displayName}（離線）`)
+    link.setAttribute(
+      'aria-label',
+      isLive
+        ? (game ? `${displayName}，正在實況 ${game}，觀眾 ${viewers} 人` : `${displayName}，正在實況，觀眾 ${viewers} 人`)
+        : `${displayName}（離線）`
+    )
 
-    const avatarNode = avatar
-      ? element('img', { src: avatar, alt: displayName })
-      : svgElement('svg', { width: '18', height: '18', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
-          svgElement('path', {
-            fill: 'currentColor',
-            d: 'M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z',
-          }),
-        ])
+    let avatarNode
+    if (avatar) {
+      avatarNode = element('img', { src: avatar, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })
+      avatarNode.addEventListener('error', () => {
+        const fallback = createDefaultAvatarSvg()
+        if (typeof avatarNode.replaceWith === 'function') avatarNode.replaceWith(fallback)
+        else avatarNode.parentElement?.replaceChild?.(fallback, avatarNode)
+      }, { once: true })
+    } else {
+      avatarNode = createDefaultAvatarSvg()
+    }
     const avatarWrap = element('div', {
       class: `ttc-virtual-pin-avatar ttc-side-nav-avatar${isLive ? '' : ' ttc-virtual-pin-avatar--offline'}`,
     }, [avatarNode])
@@ -4694,11 +4705,14 @@
       const hasPinned = rows.some(row => row.pinPos !== -1) || missingPinned.length > 0
       for (const row of rows) {
         const isPinned = row.pinPos !== -1
-        if (!hasPinned) row.item.style.order = ''
-        else if (isPinned && row.live) row.item.style.order = String(-4000 + row.pinPos)
-        else if (!isPinned && row.live) row.item.style.order = '-3000'
-        else if (isPinned && !row.live) row.item.style.order = String(-2000 + row.pinPos)
-        else row.item.style.order = '-1000'
+        const nextOrder = !hasPinned
+          ? ''
+          : (isPinned && row.live
+            ? String(-4000 + row.pinPos)
+            : (!isPinned && row.live
+              ? '-3000'
+              : (isPinned && !row.live ? String(-2000 + row.pinPos) : '-1000')))
+        if (row.item.style.order !== nextOrder) row.item.style.order = nextOrder
         row.item.classList?.toggle('ttc-pinned-item', isPinned)
         row.card.classList?.add('ttc-side-nav-card')
         const avatar = $('.side-nav-card__avatar, .tw-avatar, img', row.card)
@@ -4718,11 +4732,15 @@
           })
           row.card.appendChild(btn)
         }
-        btn.setAttribute('data-pin-login', row.login)
-        btn.setAttribute('aria-pressed', String(isPinned))
-        btn.setAttribute('aria-label', isPinned ? `已釘選 ${row.login}（點擊取消釘選）` : `釘選 ${row.login} 到追蹤清單頂部`)
-        btn.setAttribute('title', isPinned ? `取消釘選 ${row.login}` : `釘選 ${row.login}`)
-        btn.textContent = isPinned ? '★' : '☆'
+        const nextPressed = String(isPinned)
+        const nextLabel = isPinned ? `已釘選 ${row.login}（點擊取消釘選）` : `釘選 ${row.login} 到追蹤清單頂部`
+        const nextTitle = isPinned ? `取消釘選 ${row.login}` : `釘選 ${row.login}`
+        const nextGlyph = isPinned ? '★' : '☆'
+        if (btn.getAttribute('data-pin-login') !== row.login) btn.setAttribute('data-pin-login', row.login)
+        if (btn.getAttribute('aria-pressed') !== nextPressed) btn.setAttribute('aria-pressed', nextPressed)
+        if (btn.getAttribute('aria-label') !== nextLabel) btn.setAttribute('aria-label', nextLabel)
+        if (btn.getAttribute('title') !== nextTitle) btn.setAttribute('title', nextTitle)
+        if (btn.textContent !== nextGlyph) btn.textContent = nextGlyph
       }
 
       if (sectionIndex === 0 && missingPinned.length > 0) {
@@ -4737,7 +4755,8 @@
           }
           const liveInfo = pinnedLiveCache.get(login) || null
           const isLive = Boolean(liveInfo?.live)
-          vItem.style.order = isLive ? String(-4000 + pinPos) : String(-2000 + pinPos)
+          const nextOrder = isLive ? String(-4000 + pinPos) : String(-2000 + pinPos)
+          if (vItem.style.order !== nextOrder) vItem.style.order = nextOrder
           updateVirtualPinnedItem(vItem, login, metaMap[login], liveInfo)
           missingForFetch.push(login)
         }
@@ -4774,6 +4793,8 @@
     if (!stale.length) return Promise.resolve(null)
     const batch = stale.slice(0, 50)
     const request = (async () => {
+      let shouldResync = false
+      const headers = buildCommunityGqlHeaders()
       try {
         const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? AbortSignal.timeout(GQL_TIMEOUT_MS)
@@ -4783,7 +4804,7 @@
         try {
           response = await fetch(GQL_URL, {
             method: 'POST',
-            headers: buildCommunityGqlHeaders(),
+            headers,
             body: JSON.stringify({
               query: PINNED_GQL_QUERY,
               variables: { logins: batch },
@@ -4795,7 +4816,18 @@
         }
         if (!response?.ok) throw new Error(`HTTP ${response?.status}`)
         const payload = await response.json()
+        const errors = Array.isArray(payload?.errors) ? payload.errors : []
         const users = payload?.data?.users
+        if (errors.length > 0 && (!Array.isArray(users) || !users.some(Boolean))) {
+          const integrityFailed = errors.some(err =>
+            err?.extensions?.code === 'IntegrityCheckFailed' || /integrity/i.test(String(err?.message || ''))
+          )
+          if (integrityFailed && headers['Client-Integrity']) {
+            gqlSessionHeaders.integrity = ''
+            gqlSessionHeaders.integrityExpiresAt = 0
+          }
+          throw new Error('GQL users error')
+        }
         if (!Array.isArray(users)) throw new Error('Invalid users response')
         const metaMap = loadPinnedMeta()
         const checkedAt = Date.now()
@@ -4824,13 +4856,14 @@
           }
         }
         savePinnedMeta(loadPinnedStreamers())
-        if (isChatEnabled()) schedulePinnedStreamersSync()
+        shouldResync = true
         return payload
       } catch (_) {
         pinnedGqlLastErrorAt = Date.now()
         return null
       } finally {
         pinnedGqlInflight = null
+        if (shouldResync && isChatEnabled()) schedulePinnedStreamersSync()
       }
     })()
     pinnedGqlInflight = request
@@ -5517,7 +5550,6 @@
     }
     pendingDeletedMarks.clear()
     stopCommunityWatchTimer(mounted)
-    clearWatchPulseTimer(mounted)
     clearWatchAudioSuspendTimer()
     if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
       Promise.resolve(watchAudioContext.suspend()).catch(() => {})
@@ -5635,6 +5667,14 @@
   const cleanupExtraDomForDisable = () => {
     clearTimeout(refreshTimer)
     refreshTimer = 0
+    if (favoritePickerSyncFrame) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(favoritePickerSyncFrame)
+      favoritePickerSyncFrame = 0
+    }
+    if (pinnedSidebarSyncFrame) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pinnedSidebarSyncFrame)
+      pinnedSidebarSyncFrame = 0
+    }
     unmount()
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
@@ -5921,6 +5961,10 @@
         pinnedStreamersRevision++
         syncPinnedStreamers()
       }
+      if (event.key === PINNED_META_KEY || event.key === null) {
+        pinnedMetaCache = null
+        if (isChatEnabled()) schedulePinnedStreamersSync()
+      }
     })
     document.addEventListener('click', handleEmoteFavoriteClick, true)
     const handleViewportScroll = event => {
@@ -5936,42 +5980,40 @@
     window.addEventListener('resize', schedulePanelPosition)
     window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
     document.addEventListener('fullscreenchange', schedulePanelPosition)
+    const isTtcSidebarMutationNode = node => node?.nodeType === 1 &&
+      Boolean(node.matches?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn') || node.closest?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn'))
+    const BODY_OBSERVER_IGNORED_SELECTOR = '[data-a-target="chat-scroller"], .video-chat__message-list-wrapper, .ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-virtual-pin-item'
     const observer = new MutationObserver(mutations => {
       if (!isChatEnabled()) return
-      if (mutations.some(mutation => {
+      let needEmote = false
+      let needPin = false
+      let needRefresh = false
+      const refreshNeededByState = !(mounted?.button.isConnected && mounted.panel.isConnected &&
+        mounted.scroller.isConnected && getChannel() === mounted.history.channel)
+      for (const mutation of mutations) {
         const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        if (el?.closest?.('.ttc-fav-emotes')) return false
-        return Boolean(el?.closest?.(EMOTE_PICKER_SELECTOR) ||
+        if (el?.closest?.(BODY_OBSERVER_IGNORED_SELECTOR)) continue
+        const touchedNodes = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]
+        if (touchedNodes.length && touchedNodes.every(isTtcSidebarMutationNode)) continue
+        if (refreshNeededByState && !needRefresh) needRefresh = true
+        if (!needEmote && (el?.closest?.(EMOTE_PICKER_SELECTOR) ||
           [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 &&
             (node.matches?.(EMOTE_PICKER_SELECTOR) || $(EMOTE_PICKER_SELECTOR, node) ||
               node.matches?.('.emote-grid-section, [data-a-target="emote-picker-emote-grid"], [data-test-selector="emote-picker-section"], [data-a-target="emote-picker-emote"]') ||
-              $('[data-a-target="emote-picker-emote"]', node))))
-      })) {
-        scheduleEmotePickerSync()
-      }
-      const isTtcSidebarMutationNode = node => node?.nodeType === 1 &&
-        Boolean(node.matches?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn') || node.closest?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn'))
-      if (mutations.some(mutation => {
-        const el = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        if (el?.closest?.('.ttc-pin-streamer-btn, .ttc-virtual-pin-item')) return false
-        const touchedNodes = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]
-        if (touchedNodes.length && touchedNodes.every(isTtcSidebarMutationNode)) return false
-        return Boolean(el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], [data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]') ||
+              $('[data-a-target="emote-picker-emote"]', node))))) {
+          needEmote = true
+        }
+        if (!needPin && (el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], [data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]') ||
           [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 && !isTtcSidebarMutationNode(node) &&
             (node.matches?.('.side-nav, [data-a-target="side-nav-bar"], .side-nav-card, [data-test-selector="followed-section"], [data-test-selector="followed-channel"]') ||
-              $('.side-nav-card, [data-test-selector="followed-channel"]', node))))
-      })) {
-        schedulePinnedStreamersSync()
+              $('.side-nav-card, [data-test-selector="followed-channel"]', node))))) {
+          needPin = true
+        }
+        if (needEmote && needPin && (!refreshNeededByState || needRefresh)) break
       }
-      if (mounted?.button.isConnected && mounted.panel.isConnected &&
-        mounted.scroller.isConnected && getChannel() === mounted.history.channel) return
-      if (mutations.some(mutation => {
-        const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement
-        if (element?.closest('.ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-virtual-pin-item, [data-a-target="chat-scroller"], .video-chat__message-list-wrapper')) return false
-        const touchedNodes = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]
-        if (touchedNodes.length && touchedNodes.every(isTtcSidebarMutationNode)) return false
-        return true
-      })) scheduleRefresh()
+      if (needEmote) scheduleEmotePickerSync()
+      if (needPin) schedulePinnedStreamersSync()
+      if (needRefresh) scheduleRefresh()
     })
     observer.observe(document.body, { childList: true, subtree: true })
     syncEmotePickers(true)

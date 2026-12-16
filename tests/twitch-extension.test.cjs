@@ -229,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.8')
+  assert.equal(manifest.version, '1.0.9')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -735,7 +735,7 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
       }
       if (k === 'hidden') this._hidden = true
     }
-    getAttribute(k) { return this.attrs.get(k) || null }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null }
     removeAttribute(k) {
       this.attrs.delete(k)
       if (k === 'hidden') this._hidden = false
@@ -752,7 +752,10 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
     click() {
       if (this.tagName === 'a' && this.download) downloadClicks.push(this.download)
     }
-    closest() { return null }
+    closest(sel) {
+      if (sel.split(',').some((s) => this.matches(s.trim()))) return this
+      return this.parentElement?.closest?.(sel) || null
+    }
     contains(node) {
       if (node === this) return true
       return this.children.some((c) => c.contains(node))
@@ -1020,7 +1023,7 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
       }
       if (k === 'hidden') this._hidden = true
     }
-    getAttribute(k) { return this.attrs.get(k) || null }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null }
     removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this._hidden = false }
     hasAttribute(k) { return this.attrs.has(k) }
     addEventListener(type, fn) {
@@ -1028,7 +1031,10 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
       this.listeners.get(type).push(fn)
     }
     removeEventListener() {}
-    closest() { return null }
+    closest(sel) {
+      if (sel.split(',').some((s) => this.matches(s.trim()))) return this
+      return this.parentElement?.closest?.(sel) || null
+    }
     contains(node) { return node === this || this.children.some((c) => c.contains(node)) }
     matches(sel) {
       return sel.split(',').some((p) => {
@@ -1080,12 +1086,20 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
     addEventListener: () => {},
     removeEventListener: () => {},
   }
+  const sideNavNode = body.appendChild(new El('div'))
+  sideNavNode.className = 'side-nav'
+  const sideNavChild = sideNavNode.appendChild(new El('div'))
+  let playerBodyObserver = null
   const win = {
     document: doc,
     location: { href: 'https://www.twitch.tv/shroud', origin: 'https://www.twitch.tv', pathname: '/shroud' },
     history: { pushState: () => {}, replaceState: () => {} },
     HTMLInputElement: class {},
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb }
+      observe(target) { if (target === body) playerBodyObserver = this.cb }
+      disconnect() {}
+    },
     URL,
     navigator: {},
     __twitchTweaksExt: {
@@ -1121,6 +1135,10 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
   assert.ok(controls.querySelector('[data-twitch-player-tweaks="screenshot"]'))
   assert.ok(player.querySelector('.twitch-player-tweaks-volume-bar'))
   assert.ok((player.listeners.get('wheel')?.length || 0) >= 1)
+
+  const timersBeforeSideNavMutation = fakeTimers.count()
+  playerBodyObserver([{ addedNodes: [sideNavChild], removedNodes: [], target: sideNavNode }])
+  assert.equal(fakeTimers.count(), timersBeforeSideNavMutation)
 })
 
 // =========================================================================
@@ -1227,12 +1245,22 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
         else if (node) this.appendChild(node)
       }
     }
+    replaceWith(node) {
+      const parent = this.parentElement
+      if (!parent || !node) return
+      const idx = parent.children.indexOf(this)
+      node.remove?.()
+      node.parentElement = parent
+      if (idx === -1) parent.children.push(node)
+      else parent.children.splice(idx, 1, node)
+      this.parentElement = null
+    }
     setAttribute(k, v) {
       this.attrs.set(k, String(v))
       if (k === 'class') this.className = String(v)
       if (k === 'id') this.id = String(v)
     }
-    getAttribute(k) { return this.attrs.get(k) || null }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null }
     hasAttribute(k) { return this.attrs.has(k) }
     removeAttribute(k) { this.attrs.delete(k) }
     contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
@@ -1400,6 +1428,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
     async text() { return this._body }
   }
 
+  let chatBodyObserver = null
   const win = {
     document: doc,
     location: {
@@ -1413,7 +1442,11 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
     },
     MessageEvent: MessageEventMock,
     Response: ResponseMock,
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb }
+      observe(target) { if (target === body) chatBodyObserver = this.cb }
+      disconnect() {}
+    },
     fetch: baseFetch,
     addEventListener: () => {},
     __twitchTweaksExt: {
@@ -1757,6 +1790,14 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.ok(Number(vOff.style.order) < Number(recentOfflineRow.style.order), 'virtual offline pinned stays ahead of unpinned offline')
   assert.ok(vLive.textContent.includes('老實況主 (old_live_pin)'))
   assert.ok(vLive.textContent.includes('1.2萬'))
+  const vLiveImg = vLive.querySelector('img')
+  assert.ok(vLiveImg)
+  assert.equal(vLiveImg.getAttribute('alt'), '')
+  assert.equal(vLiveImg.getAttribute('loading'), 'lazy')
+  assert.equal(vLiveImg.getAttribute('referrerpolicy'), 'no-referrer')
+  vLiveImg.dispatchEvent({ type: 'error' })
+  assert.equal(vLive.querySelector('img'), null)
+  assert.ok(vLive.querySelector('svg'))
   assert.ok(vOff.textContent.includes('老離線台 (old_offline_pin)'))
   assert.ok(vOff.textContent.includes('離線'))
 
@@ -1766,10 +1807,19 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]'), null)
   assert.ok(Number(loadedOffRow.style.order) < Number(recentOfflineRow.style.order))
 
-  // Clicking star on virtual card unpins it immediately
+  // Clicking star on virtual card unpins it immediately and prunes pinned meta cache
   vLive.querySelector('.ttc-pin-streamer-btn').dispatchEvent({ type: 'click' })
   assert.equal(savedCalls.pinnedStreamers.at(-1).includes('old_live_pin'), false)
   assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'), null)
+  const prunedMeta = JSON.parse(localMap.get('twitch-live-chat-tweaks-pinned-meta-v1') || '{}')
+  assert.equal('old_live_pin' in prunedMeta, false)
+  assert.ok('old_offline_pin' in prunedMeta)
+
+  // Body observer ignores mutations inside live chat scroller without scheduling refresh
+  const scrollerMsg = scroller.appendChild(doc.createElement('div'))
+  const timersBeforeChatMutation = fakeTimers.count()
+  chatBodyObserver([{ target: scrollerMsg, addedNodes: [scrollerMsg], removedNodes: [] }])
+  assert.equal(fakeTimers.count(), timersBeforeChatMutation)
 
   // Re-pin an unloaded streamer and verify chatEnabled=false cleans up virtual cards
   dynamicPins = ['old_live_pin', 'old_offline_pin']
@@ -1810,6 +1860,215 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   extCfg = { ...extCfg, chatEnabled: true }
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(styleEl.disabled, false)
+})
+
+test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game aria-label, and single-card wrapper', async () => {
+  const extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const syncListeners = new Set()
+  let nowPerf = 1000
+  const gqlBatches = []
+  let failIntegrityOnce = true
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.listeners = new Map()
+      this.style = {}
+      this.disabled = false
+      this.hidden = false
+      this._textContent = ''
+      this.className = ''
+    }
+    get attributes() {
+      const attrs = new Map(this.attrs)
+      if (this.className) attrs.set('class', this.className)
+      return [...attrs].map(([name, value]) => ({ name, value }))
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get lastElementChild() { return this.children.at(-1) || null }
+    get isConnected() {
+      let cur = this
+      while (cur) { if (cur === doc || cur === htmlEl) return true; cur = cur.parentElement }
+      return false
+    }
+    get classList() {
+      const self = this
+      const list = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (set) => { self.className = [...set].join(' ') }
+      return {
+        contains: (name) => list().has(name),
+        add: (...names) => { const s = list(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = list(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (name, force) => {
+          const s = list(); const next = force === undefined ? !s.has(name) : !!force
+          if (next) s.add(name); else s.delete(name); commit(s); return next
+        },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c)
+      c.remove?.(); const i = this.children.indexOf(ref)
+      if (i === -1) this.children.push(c); else this.children.splice(i, 0, c)
+      c.parentElement = this; return c
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this)
+        this.parentElement = null
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const c of [...this.children]) c.remove?.()
+      this.children.length = 0
+      for (const n of nodes) { if (typeof n === 'string') this._textContent += n; else if (n) this.appendChild(n) }
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null }
+    hasAttribute(k) { return this.attrs.has(k) }
+    removeAttribute(k) { this.attrs.delete(k) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((b) => matchAtom(this, b.trim()))
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const sideNav = body.appendChild(new El('nav'))
+  sideNav.className = 'side-nav'
+  const followedSection = sideNav.appendChild(new El('div'))
+  followedSection.setAttribute('data-test-selector', 'followed-section')
+  const outerGroup = followedSection.appendChild(new El('div'))
+  outerGroup.className = 'tw-transition-group'
+  const singleTransition = outerGroup.appendChild(new El('div'))
+  singleTransition.className = 'tw-transition'
+  const singleCard = singleTransition.appendChild(new El('div'))
+  singleCard.className = 'side-nav-card'
+  const singleLink = singleCard.appendChild(new El('a'))
+  singleLink.setAttribute('href', '/only_native')
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    title: 'Twitch',
+    head,
+    body,
+    documentElement: htmlEl,
+    cookie: '',
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    addEventListener: () => {},
+  }
+  const allPins = Array.from({ length: 55 }, (_, i) => `pin_user_${i}`)
+  const localMap = new Map()
+  let nowTime = 1_700_000_000_000
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [nowTime])) }
+    static now() { return nowTime }
+  }
+
+  const win = {
+    document: doc,
+    location: { href: 'https://www.twitch.tv/', pathname: '/' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    localStorage: { getItem: (k) => (localMap.has(k) ? localMap.get(k) : null), setItem: (k, v) => localMap.set(k, String(v)) },
+    MutationObserver: class { observe() {} disconnect() {} },
+    addEventListener: () => {},
+    fetch: async (_url, init = {}) => {
+      const parsed = JSON.parse(String(init?.body || '{}'))
+      const logins = parsed?.variables?.logins || []
+      gqlBatches.push(logins)
+      if (failIntegrityOnce) {
+        failIntegrityOnce = false
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            errors: [{ message: 'failed integrity check', extensions: { code: 'IntegrityCheckFailed' } }],
+            data: { users: [null] },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            users: logins.map((login, idx) => ({
+              login,
+              displayName: login,
+              profileImageURL: '',
+              stream: idx === 0 && gqlBatches.length === 2 ? { id: 'live0', viewersCount: 10, game: null } : null,
+            })),
+          },
+        }),
+      }
+    },
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      getSyncedData: () => ({ chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS }, pinnedStreamers: allPins, favoriteEmotes: [], hydrated: true }),
+      onConfigChange: () => () => {},
+      onStorageSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
+      savePinnedStreamers: () => {},
+    },
+  }
+  win.window = win
+  win.globalThis = win
+  const fakeTimers = createFakeTimers()
+  runScript('content/chat-tweaks.js', {
+    ...win,
+    performance: { now: () => nowPerf },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    console,
+    Date: FakeDate,
+    URL,
+  })
+  await flushMicrotasks()
+
+  // Single native card inside single-child wrapper resolves outer listContainer (.tw-transition-group)
+  assert.equal(outerGroup.classList.contains('ttc-followed-list'), true)
+  assert.equal(singleTransition.classList.contains('ttc-followed-list'), false)
+
+  // First attempt hit IntegrityCheckFailed -> was NOT cached offline for 60s; advancing past 30s cooldown retries all 55 in 2 batches (50 + 5)
+  assert.equal(gqlBatches.length, 1)
+  assert.equal(gqlBatches[0].length, 50)
+  nowTime += 31_000
+  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
+  await flushMicrotasks()
+  await flushMicrotasks()
+  assert.equal(gqlBatches.length, 3)
+  assert.equal(gqlBatches[1].length, 50)
+  assert.equal(gqlBatches[2].length, 5)
+
+  // Live channel with empty game has clean aria-label without double spaces
+  const liveNoGameLink = doc.querySelector('[data-ttc-pinned-virtual="pin_user_0"]')?.querySelector('.ttc-virtual-pin-link')
+  assert.equal(liveNoGameLink?.getAttribute('aria-label'), 'pin_user_0，正在實況，觀眾 10 人')
 })
 
 // =========================================================================

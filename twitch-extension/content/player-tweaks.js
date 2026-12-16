@@ -1609,6 +1609,14 @@
       return
     }
     const state = ensurePlayerState(player)
+    if (
+      state.liveSlot?.isConnected &&
+      !state.liveSlot.hidden &&
+      state.liveButton?.isConnected &&
+      player.contains(state.liveSlot)
+    ) {
+      return
+    }
 
     const theaterButton = state.theaterButton?.isConnected
       ? state.theaterButton
@@ -2038,7 +2046,7 @@
   }
 
   const OBSERVER_IGNORED_SELECTOR =
-    '.stream-chat, .video-chat, .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-fav-emotes'
+    '.stream-chat, .video-chat, .side-nav, [data-a-target="side-nav-bar"], .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-virtual-pin-item, .ttc-fav-emotes'
 
   const observer = new MutationObserver((mutations) => {
     if (!getExtConfig().playerEnabled) return
