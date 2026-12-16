@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.8',
+  manifestVersion = '1.0.9',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.8')
+  assert.equal(manifest.version, '1.0.9')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.8')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.9')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -5168,6 +5168,21 @@ test('v1.0.8 performance regression: frozen config reuse, Music hover/timeupdate
   }
   assert.equal(composedPathCalls, 0)
   assert.equal(nonVolClosestCalls, 1)
+
+  // Shadow DOM host retargeting must NOT cache lastSkippedHoverTarget on host, so subsequent hover over shadow-root slider syncs
+  const shadowHost = mBody.appendChild(new El('ytmusic-player-bar'))
+  shadowHost.shadowRoot = {}
+  const shadowPlayBtn = shadowHost.appendChild(new El('button'))
+  const shadowVolWrap = shadowHost.appendChild(new El('div'))
+  shadowVolWrap.className = 'ytMusicMiniPlayerVolumeWrapper'
+  const shadowWizSlider = shadowVolWrap.appendChild(new El('input'))
+  shadowWizSlider.setAttribute('type', 'range')
+  shadowWizSlider.value = '50'
+  for (const fn of mDocListeners.get('pointerover') || []) {
+    fn({ type: 'pointerover', target: shadowHost, composedPath: () => [shadowPlayBtn, shadowHost] })
+    fn({ type: 'pointerover', target: shadowHost, composedPath: () => [shadowWizSlider, shadowVolWrap, shadowHost] })
+  }
+  assert.equal(shadowWizSlider.value, '35')
 
   const fireTimeupdate = () => {
     for (const fn of mDocListeners.get('timeupdate') || []) fn({ type: 'timeupdate', target: mVid })

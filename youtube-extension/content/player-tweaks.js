@@ -2996,16 +2996,15 @@
     })
 
     const syncLazyWizSlider = (event) => {
-      if (event.type === 'pointerover' && event.target && event.target === lastSkippedHoverTarget) return
-      if (musicVolumePointerActive || isApplyingMusicVolume || !isRememberMusicVolumeEnabled()) return
       const directTarget = event?.target
-      const rawTarget = directTarget && directTarget.nodeType === 1 && !directTarget.shadowRoot
-        ? directTarget
-        : eventTarget(event)
+      const isLightDomElement = Boolean(directTarget && directTarget.nodeType === 1 && !directTarget.shadowRoot)
+      if (event.type === 'pointerover' && isLightDomElement && directTarget === lastSkippedHoverTarget) return
+      if (musicVolumePointerActive || isApplyingMusicVolume || !isRememberMusicVolumeEnabled()) return
+      const rawTarget = isLightDomElement ? directTarget : eventTarget(event)
       if (!(rawTarget instanceof Node)) return
       const element = rawTarget?.closest ? rawTarget : rawTarget?.parentElement
       if (!element?.closest?.(MUSIC_VOLUME_CONTROL_SELECTOR)) {
-        if (event.type === 'pointerover') lastSkippedHoverTarget = directTarget || null
+        if (event.type === 'pointerover' && isLightDomElement) lastSkippedHoverTarget = directTarget
         return
       }
       lastSkippedHoverTarget = null
