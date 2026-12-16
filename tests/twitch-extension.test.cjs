@@ -229,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.7')
+  assert.equal(manifest.version, '1.0.8')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1219,9 +1219,13 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
         this.parentElement = null
       }
     }
-    replaceChildren() {
+    replaceChildren(...nodes) {
       for (const c of [...this.children]) c.remove?.()
       this.children.length = 0
+      for (const node of nodes) {
+        if (typeof node === 'string') this._textContent += node
+        else if (node) this.appendChild(node)
+      }
     }
     setAttribute(k, v) {
       this.attrs.set(k, String(v))
@@ -1229,8 +1233,9 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       if (k === 'id') this.id = String(v)
     }
     getAttribute(k) { return this.attrs.get(k) || null }
+    hasAttribute(k) { return this.attrs.has(k) }
     removeAttribute(k) { this.attrs.delete(k) }
-    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, [])
       this.listeners.get(type).push(fn)
@@ -1348,13 +1353,41 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       },
     },
   })
-  const baseFetch = async () => ({
-    ok: true,
-    status: 200,
-    statusText: 'OK',
-    headers: { delete: () => {} },
-    clone: () => ({ text: async () => JSON.stringify(vodPayload()) }),
-  })
+  const baseFetch = async (_url, init = {}) => {
+    const bodyText = typeof init?.body === 'string' ? init.body : ''
+    if (bodyText.includes('users(logins:')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          data: {
+            users: [
+              {
+                login: 'old_live_pin',
+                displayName: '老實況主',
+                profileImageURL: 'https://static-cdn.jtvnw.net/jtv_user_pictures/live-70x70.png',
+                stream: { id: 's1', viewersCount: 12345, game: { displayName: 'Just Chatting' } },
+              },
+              {
+                login: 'old_offline_pin',
+                displayName: '老離線台',
+                profileImageURL: 'https://static-cdn.jtvnw.net/jtv_user_pictures/off-70x70.png',
+                stream: null,
+              },
+            ],
+          },
+        }),
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: { delete: () => {} },
+      clone: () => ({ text: async () => JSON.stringify(vodPayload()) }),
+    }
+  }
 
   class ResponseMock {
     constructor(body, init = {}) {
@@ -1442,6 +1475,8 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.ok(doc.querySelector('.ttc-watch-refresh'))
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
+  assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
+  assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
 
   // Style A message panel + segmented view switcher + inline search clear button
   const viewSwitch = doc.querySelector('.ttc-view-switch')
@@ -1675,6 +1710,72 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const patchedData = await patchedResp.json()
   assert.equal(patchedData.data.video.comments.edges[0].node.message.fragments[1].emote.from, 3)
 
+  // Older/unloaded pinned streamers render via virtual sidebar cards, promote when live, and deduplicate when native loads
+  const sideNav = body.appendChild(doc.createElement('nav'))
+  sideNav.className = 'side-nav'
+  const followedSection = sideNav.appendChild(doc.createElement('div'))
+  followedSection.setAttribute('data-test-selector', 'followed-section')
+  const followedList = followedSection.appendChild(doc.createElement('div'))
+  const makeSideNavRow = (login, live) => {
+    const row = followedList.appendChild(doc.createElement('div'))
+    const card = row.appendChild(doc.createElement('div'))
+    card.className = 'side-nav-card'
+    const link = card.appendChild(doc.createElement('a'))
+    link.setAttribute('href', `/${login}`)
+    const av = link.appendChild(doc.createElement('div'))
+    av.className = live ? 'side-nav-card__avatar' : 'side-nav-card__avatar side-nav-card__avatar--offline'
+    const title = link.appendChild(doc.createElement('p'))
+    title.setAttribute('data-a-target', 'side-nav-title')
+    title.textContent = login
+    if (live) {
+      const status = card.appendChild(doc.createElement('span'))
+      status.setAttribute('data-a-target', 'side-nav-live-status')
+      status.textContent = '500'
+    }
+    return row
+  }
+  const liveOtherRow = makeSideNavRow('live_other', true)
+  const recentOfflineRow = makeSideNavRow('recent_offline', false)
+
+  let dynamicPins = ['old_live_pin', 'old_offline_pin']
+  win.__twitchTweaksExt.getSyncedData = () => ({
+    chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['synced_cloud_user'], watchUsers: ['mod_friend'] },
+    pinnedStreamers: [...dynamicPins],
+    favoriteEmotes: [{ code: 'Kappa', id: '25', src: 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0', srcset: '' }],
+    hydrated: true,
+  })
+  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
+  await flushMicrotasks()
+
+  const vLive = doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]')
+  const vOff = doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]')
+  assert.ok(vLive && vOff)
+  assert.equal(vLive.classList.contains('ttc-virtual-pin-item'), true)
+  assert.equal(vOff.classList.contains('ttc-virtual-pin-item'), true)
+  assert.ok(Number(vLive.style.order) < Number(liveOtherRow.style.order), 'virtual live pinned stays ahead of unpinned live')
+  assert.ok(Number(liveOtherRow.style.order) < Number(vOff.style.order), 'virtual offline pinned stays below live')
+  assert.ok(Number(vOff.style.order) < Number(recentOfflineRow.style.order), 'virtual offline pinned stays ahead of unpinned offline')
+  assert.ok(vLive.textContent.includes('老實況主 (old_live_pin)'))
+  assert.ok(vLive.textContent.includes('1.2萬'))
+  assert.ok(vOff.textContent.includes('老離線台 (old_offline_pin)'))
+  assert.ok(vOff.textContent.includes('離線'))
+
+  // Simulate clicking 'Show more' loading native card for old_offline_pin -> virtual card is deduplicated
+  const loadedOffRow = makeSideNavRow('old_offline_pin', false)
+  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
+  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]'), null)
+  assert.ok(Number(loadedOffRow.style.order) < Number(recentOfflineRow.style.order))
+
+  // Clicking star on virtual card unpins it immediately
+  vLive.querySelector('.ttc-pin-streamer-btn').dispatchEvent({ type: 'click' })
+  assert.equal(savedCalls.pinnedStreamers.at(-1).includes('old_live_pin'), false)
+  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'), null)
+
+  // Re-pin an unloaded streamer and verify chatEnabled=false cleans up virtual cards
+  dynamicPins = ['old_live_pin', 'old_offline_pin']
+  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
+  assert.ok(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'))
+
   // Mount favorite emotes picker, then verify search input does not re-inject after chatEnabled=false
   const picker = body.appendChild(doc.createElement('div'))
   picker.setAttribute('data-a-target', 'emote-picker')
@@ -1688,6 +1789,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(styleEl.disabled, true)
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
+  assert.equal(doc.querySelector('.ttc-virtual-pin-item'), null)
   pickerSearchInput.value = 'Kappa'
   pickerSearchInput.dispatchEvent({ type: 'input' })
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
