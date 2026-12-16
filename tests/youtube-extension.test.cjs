@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.0',
+  manifestVersion = '1.0.1',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.0')
+  assert.equal(manifest.version, '1.0.1')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -323,6 +323,14 @@ test('youtube-extension shared/config.js normalizes ranges, sanitizes filenames/
   assert.equal(normalized.liveCatchupTargetBuffer, 3)
   assert.equal(normalized.liveClockFormat, 1)
   assert.equal(normalized.screenshotSubfolder, 'Caps')
+  assert.equal(normalized.rememberMusicVolume, true)
+  assert.equal(configApi.normalizeExtConfig({ rememberMusicVolume: false }).rememberMusicVolume, false)
+
+  assert.deepEqual(plain(configApi.normalizeMusicVolume(25.4)), { volume: 25, muted: false })
+  assert.deepEqual(plain(configApi.normalizeMusicVolume({ volume: 150, muted: true })), { volume: 100, muted: true })
+  assert.deepEqual(plain(configApi.normalizeMusicVolume({ volume: -5 })), { volume: 0, muted: false })
+  assert.equal(configApi.normalizeMusicVolume({ volume: 'bad' }), null)
+  assert.equal(configApi.normalizeMusicVolume(null), null)
 
   // Legacy per-channel + @global YouTube chat settings migration
   const chat = configApi.normalizeChatSettings({
@@ -752,6 +760,38 @@ test('bridge migrates localStorage on www.youtube.com, skips unrelated iframes, 
   const prep = await chatFrameHarness.mainWin.__youtubeTweaksExt.prepareScreenshotDownload('shot.png', 'ScreenShot', 200)
   assert.equal(prep.ok, true)
   assert.equal(localMap.size, 4)
+
+  // Music volume migrates, mirrors only on music.youtube.com, and syncs live
+  const musicVolChrome = createChromeMock()
+  const musicVolHarness = createDualWorldHarness({
+    chrome: musicVolChrome,
+    url: 'https://music.youtube.com/watch?v=abc',
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.musicVolume]: JSON.stringify({ volume: 22, muted: false }),
+    },
+  })
+  await flushMicrotasks()
+  assert.deepEqual(plain(musicVolChrome.storage.sync._store.get(configApi.STORAGE_KEYS.musicVolume)), { volume: 22, muted: false })
+  assert.deepEqual(plain(musicVolHarness.mainWin.__youtubeTweaksExt.getSyncedData().musicVolume), { volume: 22, muted: false })
+
+  // Cleared localStorage is restored from chrome.storage.sync on next music tab
+  const musicVolHarness2 = createDualWorldHarness({
+    chrome: musicVolChrome,
+    url: 'https://music.youtube.com/watch?v=def',
+    initialLocalStorage: {},
+  })
+  await flushMicrotasks()
+  assert.deepEqual(
+    JSON.parse(musicVolHarness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.musicVolume)),
+    { volume: 22, muted: false }
+  )
+  musicVolHarness2.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 35, muted: true })
+  await flushMicrotasks()
+  assert.deepEqual(plain(musicVolChrome.storage.sync._store.get(configApi.STORAGE_KEYS.musicVolume)), { volume: 35, muted: true })
+  assert.deepEqual(
+    plain(musicVolHarness.mainWin.__youtubeTweaksExt.getSyncedData().musicVolume),
+    { volume: 35, muted: true }
+  )
 })
 
 // =========================================================================
@@ -1277,6 +1317,248 @@ test('player-tweaks skips DOM injection at cold start when playerEnabled is fals
     fn({ target: volTarget, deltaY: -100, ctrlKey: false, preventDefault: () => {}, stopImmediatePropagation: () => {} })
   }
   assert.equal(musicVol, 45)
+})
+
+test('player-tweaks remembers and restores YouTube Music volume across cold starts and overrides initial 50 reset', async () => {
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = {}
+      this.listeners = new Map()
+      this.textContent = ''
+      this.value = ''
+      this.muted = false
+      this.volume = 0.5
+    }
+    get isConnected() { return Boolean(this._parent || this.tagName === 'html') }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    appendChild(c) { c._parent = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    remove() { if (this._parent) { this._parent.children = this._parent.children.filter((x) => x !== this); this._parent = null } }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k) }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt)
+    }
+    closest(sel) { return this.matches(sel) ? this : (this._parent?.closest?.(sel) || null) }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attrMatch = p.match(/^([a-z0-9-]+)?\[([a-z0-9-]+)="([^"]*)"\]$/i)
+        if (attrMatch) {
+          if (attrMatch[1] && attrMatch[1].toLowerCase() !== el.tagName.toLowerCase()) return false
+          return el.getAttribute(attrMatch[2]) === attrMatch[3] || el[attrMatch[2]] === attrMatch[3]
+        }
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const runMusicHarness = ({ savedVolume = null, rememberMusicVolume = true } = {}) => {
+    const html = new El('html')
+    const head = html.appendChild(new El('head'))
+    const body = html.appendChild(new El('body'))
+    const volWrap = body.appendChild(new El('div'))
+    volWrap.className = 'ytMusicMiniPlayerVolumeWrapper'
+    const wizSlider = volWrap.appendChild(new El('input'))
+    wizSlider.type = 'range'
+    wizSlider.setAttribute('type', 'range')
+    wizSlider.value = '50'
+    let sliderEvents = 0
+    wizSlider.addEventListener('input', () => { sliderEvents++ })
+    const muteBtn = volWrap.appendChild(new El('button'))
+    muteBtn.className = 'ytMusicMiniPlayerMuteButton'
+
+    let playerVol = 50
+    let playerMuted = false
+    const player = body.appendChild(new El('div'))
+    player.id = 'movie_player'
+    player.getVolume = () => playerVol
+    player.setVolume = (v) => { playerVol = Number(v); video.volume = Number(v) / 100 }
+    player.isMuted = () => playerMuted
+    player.mute = () => { playerMuted = true; video.muted = true }
+    player.unMute = () => { playerMuted = false; video.muted = false }
+    const video = player.appendChild(new El('video'))
+    video.volume = 0.5
+
+    const docListeners = new Map()
+    const winListeners = new Map()
+    const lsMap = new Map()
+    const ssMap = new Map()
+    const localStorage = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+    }
+    const sessionStorage = {
+      getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+      setItem: (k, v) => ssMap.set(k, String(v)),
+    }
+
+    let extCfg = { ...configApi.DEFAULT_EXT_CONFIG, rememberMusicVolume }
+    let syncedState = savedVolume ? { ...savedVolume } : null
+    const savedCalls = []
+    const storageListeners = new Set()
+    const cfgListeners = new Set()
+    const fakeTimers = createFakeTimers()
+    let now = 10_000
+    const MockDate = class extends Date { static now() { return now } }
+
+    const win = {
+      document: {
+        readyState: 'complete',
+        head,
+        body,
+        documentElement: html,
+        createElement: (t) => new El(t),
+        querySelector: (s) => html.querySelector(s),
+        querySelectorAll: (s) => html.querySelectorAll(s),
+        addEventListener: (t, fn) => {
+          if (!docListeners.has(t)) docListeners.set(t, [])
+          docListeners.get(t).push(fn)
+        },
+        removeEventListener: (t, fn) => {
+          if (docListeners.has(t)) docListeners.set(t, docListeners.get(t).filter((f) => f !== fn))
+        },
+      },
+      localStorage,
+      sessionStorage,
+      location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+      innerWidth: 1280,
+      innerHeight: 720,
+      MutationObserver: class { observe() {} disconnect() {} },
+      AbortController,
+      Node: El,
+      HTMLElement: El,
+      addEventListener: (t, fn) => {
+        if (!winListeners.has(t)) winListeners.set(t, [])
+        winListeners.get(t).push(fn)
+      },
+      removeEventListener: (t, fn) => {
+        if (winListeners.has(t)) winListeners.set(t, winListeners.get(t).filter((f) => f !== fn))
+      },
+      __youtubeTweaksExt: {
+        getConfig: () => ({ ...extCfg }),
+        getSyncedData: () => ({ musicVolume: syncedState ? { ...syncedState } : null, hydrated: true }),
+        saveMusicVolume: (next) => {
+          syncedState = { ...next }
+          savedCalls.push({ ...next })
+        },
+        onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+        onStorageSync: (fn) => { storageListeners.add(fn); return () => storageListeners.delete(fn) },
+      },
+    }
+    win.window = win
+    win.globalThis = win
+
+    runScript('content/player-tweaks.js', {
+      ...win,
+      setTimeout: fakeTimers.setTimeout,
+      clearTimeout: fakeTimers.clearTimeout,
+      setInterval: fakeTimers.setInterval,
+      clearInterval: fakeTimers.clearInterval,
+      console,
+      Date: MockDate,
+    })
+
+    const emitDoc = (type, evt) => {
+      for (const fn of docListeners.get(type) || []) fn(evt)
+    }
+
+    return {
+      getPlayerVol: () => playerVol,
+      setPlayerVolRaw: (v) => { playerVol = v; video.volume = v / 100 },
+      getWizVol: () => wizSlider.value,
+      getSliderEvents: () => sliderEvents,
+      getLsMap: () => lsMap,
+      getSavedCalls: () => savedCalls,
+      wizSlider,
+      muteBtn,
+      volWrap,
+      video,
+      fakeTimers,
+      emitDoc,
+      setNow: (t) => { now = t },
+      setRemember: (v) => { extCfg = { ...extCfg, rememberMusicVolume: v }; for (const fn of cfgListeners) fn(extCfg) },
+    }
+  }
+
+  // 1. Cold start restores 24% immediately and overrides YouTube's reset to 50 without corrupting saved 24%
+  const h1 = runMusicHarness({ savedVolume: { volume: 24, muted: false } })
+  assert.equal(h1.getPlayerVol(), 24)
+  assert.equal(h1.getWizVol(), '24')
+  assert.ok(h1.getSliderEvents() >= 1)
+  assert.deepEqual(JSON.parse(JSON.parse(h1.getLsMap().get('yt-player-volume')).data), { volume: 24, muted: false })
+
+  // Simulate YouTube Music cold-start resetting volume back to 50 before first playing stabilizes
+  h1.setPlayerVolRaw(50)
+  h1.wizSlider.value = '50'
+  h1.emitDoc('loadedmetadata', { target: h1.video })
+  assert.equal(h1.getPlayerVol(), 24)
+  assert.equal(h1.getWizVol(), '24')
+
+  h1.setPlayerVolRaw(50)
+  h1.emitDoc('volumechange', { target: h1.video })
+  assert.equal(h1.getPlayerVol(), 24)
+  h1.fakeTimers.runAll()
+  assert.equal(h1.getSavedCalls().length, 0)
+
+  // 2. Real user wheel & slider drag persist the new volume cleanly
+  h1.emitDoc('wheel', {
+    target: h1.volWrap,
+    deltaY: -100,
+    ctrlKey: false,
+    preventDefault: () => {},
+    stopImmediatePropagation: () => {},
+  })
+  assert.equal(h1.getPlayerVol(), 29)
+  assert.deepEqual(JSON.parse(h1.getLsMap().get(configApi.LOCAL_STORAGE_KEYS.musicVolume)), { volume: 29, muted: false })
+  h1.fakeTimers.runAll()
+  assert.deepEqual(h1.getSavedCalls().at(-1), { volume: 29, muted: false })
+
+  // User drags range slider to 65 and releases (change triggers immediate sync)
+  h1.emitDoc('pointerdown', { target: h1.wizSlider })
+  h1.wizSlider.value = '65'
+  h1.emitDoc('change', { type: 'change', target: h1.wizSlider })
+  assert.deepEqual(h1.getSavedCalls().at(-1), { volume: 65, muted: false })
+
+  // 3. Disabled rememberMusicVolume leaves 50 untouched and does not save
+  const h2 = runMusicHarness({ savedVolume: { volume: 18, muted: false }, rememberMusicVolume: false })
+  assert.equal(h2.getPlayerVol(), 50)
+  h2.emitDoc('wheel', {
+    target: h2.volWrap,
+    deltaY: -100,
+    ctrlKey: false,
+    preventDefault: () => {},
+    stopImmediatePropagation: () => {},
+  })
+  h2.fakeTimers.runAll()
+  assert.equal(h2.getSavedCalls().length, 0)
 })
 
 // =========================================================================
@@ -1928,6 +2210,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   const wheelVolume = makeEl('input', 'wheel-volume-enabled')
   const maxVolumeGain = makeEl('input', 'max-volume-gain', { value: '3' })
   const maxVolumeGainOut = makeEl('output', 'max-volume-gain-output')
+  const rememberMusicVolume = makeEl('input', 'remember-music-volume')
   makeEl('input', 'speed-button-enabled')
   const screenshotEnabled = makeEl('input', 'screenshot-enabled')
   const screenshotUseSub = makeEl('input', 'screenshot-use-subfolder')
@@ -1982,7 +2265,14 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.0')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.1')
+  assert.equal(rememberMusicVolume.checked, true)
+  rememberMusicVolume.checked = false
+  await rememberMusicVolume.dispatchEvent({ type: 'change' })
+  assert.equal(chrome.storage.sync._store.get('extConfig').rememberMusicVolume, false)
+  rememberMusicVolume.checked = true
+  await rememberMusicVolume.dispatchEvent({ type: 'change' })
+  assert.equal(chrome.storage.sync._store.get('extConfig').rememberMusicVolume, true)
   assert.equal(elements.get('sync-badge').hidden, false)
   assert.equal(elements.get('sync-badge').textContent, '已自動遷移舊資料')
   assert.equal(maxVolumeGain.value, '2.5')

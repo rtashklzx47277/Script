@@ -7,6 +7,7 @@
 
   const LOCAL_STORAGE_KEYS = Object.freeze({
     extConfig: 'youtube-tweaks-ext-config-v1',
+    musicVolume: 'youtube-tweaks-music-volume-v1',
     chatSettings: 'youtube-live-chat-tweaks-settings-v1',
     supportFilter: 'youtube-live-chat-tweaks-support-filter-v1',
     targetProfiles: 'youtube-live-chat-tweaks-target-profiles-v1',
@@ -15,6 +16,8 @@
   const STORAGE_KEYS = Object.freeze({
     extConfig: 'extConfig',
     extConfigFallback: 'extConfigFallback',
+    musicVolume: 'musicVolume',
+    musicVolumeFallback: 'musicVolumeFallback',
     chatSettings: 'chatSettings',
     chatSettingsFallback: 'chatSettingsFallback',
     supportFilter: 'supportFilter',
@@ -37,6 +40,7 @@
     shortsTweaksEnabled: true,
     wheelVolumeEnabled: true,
     maxVolumeGain: 3,
+    rememberMusicVolume: true,
     speedButtonEnabled: true,
     screenshotEnabled: true,
     screenshotUseSubfolder: true,
@@ -142,6 +146,7 @@
       shortsTweaksEnabled: src.shortsTweaksEnabled !== false,
       wheelVolumeEnabled: src.wheelVolumeEnabled !== false,
       maxVolumeGain: clampNumber(src.maxVolumeGain, 1, 5, DEFAULT_EXT_CONFIG.maxVolumeGain, 1),
+      rememberMusicVolume: src.rememberMusicVolume !== false,
       speedButtonEnabled: src.speedButtonEnabled !== false,
       screenshotEnabled: src.screenshotEnabled !== false,
       screenshotUseSubfolder: src.screenshotUseSubfolder !== false,
@@ -162,6 +167,22 @@
       liveClockEnabled: src.liveClockEnabled !== false,
       liveClockFormat,
       chatEnabled: src.chatEnabled !== false,
+    }
+  }
+
+  const normalizeMusicVolume = (raw) => {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return {
+        volume: Math.round(Math.min(100, Math.max(0, raw))),
+        muted: false,
+      }
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const num = Number(raw.volume)
+    if (!Number.isFinite(num)) return null
+    return {
+      volume: Math.round(Math.min(100, Math.max(0, num))),
+      muted: raw.muted === true,
     }
   }
 
@@ -367,6 +388,7 @@
     sanitizeSubfolder,
     sanitizeFilename,
     normalizeExtConfig,
+    normalizeMusicVolume,
     normalizeAccount,
     normalizeUsers,
     normalizeChatSettings,

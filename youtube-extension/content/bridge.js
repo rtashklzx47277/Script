@@ -27,15 +27,18 @@
     STORAGE_KEYS,
     DEFAULT_EXT_CONFIG,
     normalizeExtConfig,
+    normalizeMusicVolume,
     normalizeChatSettings,
     normalizeSupportFilter,
     normalizeTargetProfiles,
   } = configApi
 
   const isMainYouTubeHost = () => location?.hostname === 'www.youtube.com'
+  const isMusicYouTubeHost = () => location?.hostname === 'music.youtube.com'
 
   const snapshot = {
     extConfig: normalizeExtConfig(DEFAULT_EXT_CONFIG),
+    musicVolume: null,
     chatSettings: null,
     supportFilter: null,
     targetProfiles: null,
@@ -130,6 +133,7 @@
       changedKeys,
       extConfig: snapshot.extConfig,
       syncedData: {
+        musicVolume: snapshot.musicVolume,
         chatSettings: snapshot.chatSettings,
         supportFilter: snapshot.supportFilter,
         targetProfiles: snapshot.targetProfiles,
@@ -144,6 +148,7 @@
     try {
       syncData = await chrome.storage.sync.get([
         STORAGE_KEYS.extConfig,
+        STORAGE_KEYS.musicVolume,
         STORAGE_KEYS.chatSettings,
         STORAGE_KEYS.supportFilter,
       ])
@@ -151,6 +156,7 @@
     try {
       localData = await chrome.storage.local.get([
         STORAGE_KEYS.extConfigFallback,
+        STORAGE_KEYS.musicVolumeFallback,
         STORAGE_KEYS.chatSettingsFallback,
         STORAGE_KEYS.supportFilterFallback,
         STORAGE_KEYS.targetProfiles,
@@ -169,6 +175,32 @@
     mirrorToLocalStorage(LOCAL_STORAGE_KEYS.extConfig, snapshot.extConfig)
 
     const mainHost = isMainYouTubeHost()
+    const musicHost = isMusicYouTubeHost()
+
+    const musicEntry = readSyncWithFallback(
+      syncData,
+      localData,
+      STORAGE_KEYS.musicVolume,
+      STORAGE_KEYS.musicVolumeFallback
+    )
+    if (musicEntry.exists) {
+      snapshot.musicVolume = normalizeMusicVolume(musicEntry.value)
+      if (musicHost && snapshot.musicVolume) {
+        mirrorToLocalStorage(LOCAL_STORAGE_KEYS.musicVolume, snapshot.musicVolume)
+      }
+    } else if (musicHost) {
+      const legacyMusic = readLocalStorageJson(LOCAL_STORAGE_KEYS.musicVolume)
+      const normalized = normalizeMusicVolume(legacyMusic)
+      if (normalized) {
+        snapshot.musicVolume = normalized
+        await writeSyncWithFallback(
+          STORAGE_KEYS.musicVolume,
+          STORAGE_KEYS.musicVolumeFallback,
+          normalized
+        )
+        migratedKeys.push('musicVolume')
+      }
+    }
 
     const chatEntry = readSyncWithFallback(
       syncData,
@@ -261,7 +293,7 @@
     }
 
     snapshot.hydrated = true
-    dispatchSyncState(['extConfig', 'chatSettings', 'supportFilter', 'targetProfiles'])
+    dispatchSyncState(['extConfig', 'musicVolume', 'chatSettings', 'supportFilter', 'targetProfiles'])
   }
 
   const initPromise = loadAndMigrateAll()
@@ -301,7 +333,27 @@
     if (type === 'MAIN_READY') {
       ;(async () => {
         await initPromise
-        dispatchSyncState(['extConfig', 'chatSettings', 'supportFilter', 'targetProfiles'])
+        dispatchSyncState(['extConfig', 'musicVolume', 'chatSettings', 'supportFilter', 'targetProfiles'])
+      })()
+      return
+    }
+
+    if (type === 'SAVE_MUSIC_VOLUME') {
+      ;(async () => {
+        await initPromise
+        const normalized = normalizeMusicVolume(payload.value)
+        if (!normalized) return
+        if (!jsonEqual(snapshot.musicVolume, normalized)) {
+          snapshot.musicVolume = normalized
+        }
+        if (isMusicYouTubeHost()) {
+          mirrorToLocalStorage(LOCAL_STORAGE_KEYS.musicVolume, normalized)
+        }
+        await writeSyncWithFallback(
+          STORAGE_KEYS.musicVolume,
+          STORAGE_KEYS.musicVolumeFallback,
+          normalized
+        )
       })()
       return
     }
@@ -387,6 +439,25 @@
         if (!changes || typeof changes !== 'object') return
         const changedKeys = []
         const mainHost = isMainYouTubeHost()
+        const musicHost = isMusicYouTubeHost()
+
+        if (
+          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolume)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolumeFallback))
+        ) {
+          const change =
+            areaName === 'sync'
+              ? changes[STORAGE_KEYS.musicVolume]
+              : changes[STORAGE_KEYS.musicVolumeFallback]
+          if (change && change.newValue !== undefined) {
+            const next = normalizeMusicVolume(change.newValue)
+            if (next && !jsonEqual(snapshot.musicVolume, next)) {
+              snapshot.musicVolume = next
+              if (musicHost) mirrorToLocalStorage(LOCAL_STORAGE_KEYS.musicVolume, next)
+              changedKeys.push('musicVolume')
+            }
+          }
+        }
 
         if (
           (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.extConfig)) ||

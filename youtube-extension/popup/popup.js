@@ -62,6 +62,7 @@
       const wheelVolumeEl = doc.getElementById('wheel-volume-enabled')
       const maxVolumeGainEl = doc.getElementById('max-volume-gain')
       const maxVolumeGainOutput = doc.getElementById('max-volume-gain-output')
+      const rememberMusicVolumeEl = doc.getElementById('remember-music-volume')
       const speedButtonEnabledEl = doc.getElementById('speed-button-enabled')
       const screenshotEnabledEl = doc.getElementById('screenshot-enabled')
       const screenshotUseSubfolderEl = doc.getElementById('screenshot-use-subfolder')
@@ -173,6 +174,7 @@
         if (shortsTweaksEnabledEl) shortsTweaksEnabledEl.checked = extConfig.shortsTweaksEnabled
         if (wheelVolumeEl) wheelVolumeEl.checked = extConfig.wheelVolumeEnabled
         if (maxVolumeGainEl) maxVolumeGainEl.value = String(extConfig.maxVolumeGain)
+        if (rememberMusicVolumeEl) rememberMusicVolumeEl.checked = extConfig.rememberMusicVolume
         if (speedButtonEnabledEl) speedButtonEnabledEl.checked = extConfig.speedButtonEnabled
         if (screenshotEnabledEl) screenshotEnabledEl.checked = extConfig.screenshotEnabled
         if (screenshotUseSubfolderEl) screenshotUseSubfolderEl.checked = extConfig.screenshotUseSubfolder
@@ -207,6 +209,7 @@
           shortsTweaksEnabled: shortsTweaksEnabledEl?.checked,
           wheelVolumeEnabled: wheelVolumeEl?.checked,
           maxVolumeGain: maxVolumeGainEl?.value,
+          rememberMusicVolume: rememberMusicVolumeEl?.checked,
           speedButtonEnabled: speedButtonEnabledEl?.checked,
           screenshotEnabled: screenshotEnabledEl?.checked,
           screenshotUseSubfolder: screenshotUseSubfolderEl?.checked,
@@ -330,6 +333,7 @@
         hidePlayerClutterEl,
         shortsTweaksEnabledEl,
         wheelVolumeEl,
+        rememberMusicVolumeEl,
         speedButtonEnabledEl,
         screenshotEnabledEl,
         screenshotUseSubfolderEl,

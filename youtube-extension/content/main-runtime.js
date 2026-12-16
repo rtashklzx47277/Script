@@ -19,6 +19,7 @@
   const BRIDGE_DIR_TO_MAIN = 'to-main'
   const BRIDGE_DIR_TO_BRIDGE = 'to-bridge'
   const EXT_CONFIG_LOCAL_KEY = 'youtube-tweaks-ext-config-v1'
+  const MUSIC_VOLUME_LOCAL_KEY = 'youtube-tweaks-music-volume-v1'
   const MAX_TARGET_PROFILES = 200
   const SC_COLOR_KEYS = Object.freeze(['blue', 'cyan', 'green', 'yellow', 'orange', 'magenta', 'red'])
 
@@ -29,6 +30,7 @@
     shortsTweaksEnabled: true,
     wheelVolumeEnabled: true,
     maxVolumeGain: 3,
+    rememberMusicVolume: true,
     speedButtonEnabled: true,
     screenshotEnabled: true,
     screenshotUseSubfolder: true,
@@ -99,6 +101,7 @@
       shortsTweaksEnabled: src.shortsTweaksEnabled !== false,
       wheelVolumeEnabled: src.wheelVolumeEnabled !== false,
       maxVolumeGain: clampNumber(src.maxVolumeGain, 1, 5, DEFAULT_EXT_CONFIG.maxVolumeGain, 1),
+      rememberMusicVolume: src.rememberMusicVolume !== false,
       speedButtonEnabled: src.speedButtonEnabled !== false,
       screenshotEnabled: src.screenshotEnabled !== false,
       screenshotUseSubfolder: src.screenshotUseSubfolder !== false,
@@ -119,6 +122,22 @@
       liveClockEnabled: src.liveClockEnabled !== false,
       liveClockFormat,
       chatEnabled: src.chatEnabled !== false,
+    }
+  }
+
+  const normalizeMusicVolume = (raw) => {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return {
+        volume: Math.round(Math.min(100, Math.max(0, raw))),
+        muted: false,
+      }
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const num = Number(raw.volume)
+    if (!Number.isFinite(num)) return null
+    return {
+      volume: Math.round(Math.min(100, Math.max(0, num))),
+      muted: raw.muted === true,
     }
   }
 
@@ -296,8 +315,20 @@
     return normalizeExtConfig(DEFAULT_EXT_CONFIG)
   }
 
+  const readInitialMusicVolume = () => {
+    if (location?.hostname !== 'music.youtube.com') return null
+    try {
+      const raw = window.localStorage?.getItem(MUSIC_VOLUME_LOCAL_KEY)
+      if (!raw) return null
+      return normalizeMusicVolume(JSON.parse(raw))
+    } catch (_) {
+      return null
+    }
+  }
+
   let extConfig = readInitialExtConfig()
   let syncedData = {
+    musicVolume: readInitialMusicVolume(),
     chatSettings: null,
     supportFilter: null,
     targetProfiles: null,
@@ -376,6 +407,10 @@
       extConfig = nextConfig
 
       const incoming = payload.syncedData || {}
+      const nextMusicVolume =
+        incoming.musicVolume !== undefined && incoming.musicVolume !== null
+          ? normalizeMusicVolume(incoming.musicVolume) || syncedData.musicVolume
+          : syncedData.musicVolume
       const nextChat =
         incoming.chatSettings && typeof incoming.chatSettings === 'object'
           ? normalizeChatSettings(incoming.chatSettings)
@@ -394,11 +429,13 @@
           : syncedData.targetProfiles
 
       const storageChangedKeys = []
+      if (!jsonEqual(syncedData.musicVolume, nextMusicVolume)) storageChangedKeys.push('musicVolume')
       if (!jsonEqual(syncedData.chatSettings, nextChat)) storageChangedKeys.push('chatSettings')
       if (!jsonEqual(syncedData.supportFilter, nextSupport)) storageChangedKeys.push('supportFilter')
       if (!jsonEqual(syncedData.targetProfiles, nextProfiles)) storageChangedKeys.push('targetProfiles')
 
       syncedData = {
+        musicVolume: nextMusicVolume,
         chatSettings: nextChat,
         supportFilter: nextSupport,
         targetProfiles: nextProfiles,
@@ -435,6 +472,7 @@
   const api = {
     getConfig: () => ({ ...extConfig }),
     getSyncedData: () => ({
+      musicVolume: syncedData.musicVolume ? { ...syncedData.musicVolume } : null,
       chatSettings: syncedData.chatSettings
         ? {
             ...syncedData.chatSettings,
@@ -460,6 +498,12 @@
       if (typeof fn !== 'function') return () => {}
       storageListeners.add(fn)
       return () => storageListeners.delete(fn)
+    },
+    saveMusicVolume: (next) => {
+      const normalized = normalizeMusicVolume(next)
+      if (!normalized) return
+      syncedData = { ...syncedData, musicVolume: normalized }
+      sendToBridge({ type: 'SAVE_MUSIC_VOLUME', value: normalized })
     },
     saveChatSettings: (next) => {
       const normalized = normalizeChatSettings(next)
