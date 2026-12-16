@@ -57,6 +57,18 @@
     supportFilter: 0,
     targetProfiles: 0,
   }
+  const writeQueues = {
+    musicVolume: Promise.resolve(),
+    chatSettings: Promise.resolve(),
+    supportFilter: Promise.resolve(),
+    targetProfiles: Promise.resolve(),
+  }
+  const inFlightSaves = {
+    musicVolume: 0,
+    chatSettings: 0,
+    supportFilter: 0,
+    targetProfiles: 0,
+  }
 
   const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
@@ -318,6 +330,27 @@
     dispatchSyncState(['extConfig', 'musicVolume', 'chatSettings', 'supportFilter', 'targetProfiles'])
   }
 
+  const enqueueSave = (key, seq, writeSeq, task) => {
+    inFlightSaves[key]++
+    const run = writeQueues[key]
+      .then(async () => {
+        await initPromise
+        if (seq !== saveSeq[key]) return
+        await task()
+        if (Number.isFinite(writeSeq) && writeSeq > ackWriteSeq[key]) {
+          ackWriteSeq[key] = writeSeq
+        }
+        if (seq === saveSeq[key]) {
+          dispatchSyncState([key])
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlightSaves[key] = Math.max(0, inFlightSaves[key] - 1)
+      })
+    writeQueues[key] = run
+  }
+
   const initPromise = loadAndMigrateAll()
 
   const safeSendMessage = async (msg) => {
@@ -365,15 +398,10 @@
       if (!normalized) return
       localOverride.add('musicVolume')
       const seq = ++saveSeq.musicVolume
-      if (Number.isFinite(payload.writeSeq) && payload.writeSeq > ackWriteSeq.musicVolume) {
-        ackWriteSeq.musicVolume = payload.writeSeq
-      }
       if (!jsonEqual(snapshot.musicVolume, normalized)) {
         snapshot.musicVolume = normalized
       }
-      ;(async () => {
-        await initPromise
-        if (seq !== saveSeq.musicVolume) return
+      enqueueSave('musicVolume', seq, payload.writeSeq, async () => {
         if (isMusicYouTubeHost()) {
           mirrorToLocalStorage(LOCAL_STORAGE_KEYS.musicVolume, normalized)
         }
@@ -382,8 +410,7 @@
           STORAGE_KEYS.musicVolumeFallback,
           normalized
         )
-        dispatchSyncState(['musicVolume'])
-      })()
+      })
       return
     }
 
@@ -391,15 +418,10 @@
       const normalized = normalizeChatSettings(payload.value)
       localOverride.add('chatSettings')
       const seq = ++saveSeq.chatSettings
-      if (Number.isFinite(payload.writeSeq) && payload.writeSeq > ackWriteSeq.chatSettings) {
-        ackWriteSeq.chatSettings = payload.writeSeq
-      }
       if (!jsonEqual(snapshot.chatSettings, normalized)) {
         snapshot.chatSettings = normalized
       }
-      ;(async () => {
-        await initPromise
-        if (seq !== saveSeq.chatSettings) return
+      enqueueSave('chatSettings', seq, payload.writeSeq, async () => {
         if (isMainYouTubeHost()) {
           mirrorToLocalStorage(LOCAL_STORAGE_KEYS.chatSettings, normalized)
         }
@@ -408,8 +430,7 @@
           STORAGE_KEYS.chatSettingsFallback,
           normalized
         )
-        dispatchSyncState(['chatSettings'])
-      })()
+      })
       return
     }
 
@@ -417,15 +438,10 @@
       const normalized = normalizeSupportFilter(payload.value)
       localOverride.add('supportFilter')
       const seq = ++saveSeq.supportFilter
-      if (Number.isFinite(payload.writeSeq) && payload.writeSeq > ackWriteSeq.supportFilter) {
-        ackWriteSeq.supportFilter = payload.writeSeq
-      }
       if (!jsonEqual(snapshot.supportFilter, normalized)) {
         snapshot.supportFilter = normalized
       }
-      ;(async () => {
-        await initPromise
-        if (seq !== saveSeq.supportFilter) return
+      enqueueSave('supportFilter', seq, payload.writeSeq, async () => {
         if (isMainYouTubeHost()) {
           mirrorToLocalStorage(LOCAL_STORAGE_KEYS.supportFilter, normalized)
         }
@@ -434,21 +450,15 @@
           STORAGE_KEYS.supportFilterFallback,
           normalized
         )
-        dispatchSyncState(['supportFilter'])
-      })()
+      })
       return
     }
 
     if (type === 'SAVE_TARGET_PROFILES') {
       localOverride.add('targetProfiles')
       const seq = ++saveSeq.targetProfiles
-      if (Number.isFinite(payload.writeSeq) && payload.writeSeq > ackWriteSeq.targetProfiles) {
-        ackWriteSeq.targetProfiles = payload.writeSeq
-      }
       const rawProfiles = payload.value
-      ;(async () => {
-        await initPromise
-        if (seq !== saveSeq.targetProfiles) return
+      enqueueSave('targetProfiles', seq, payload.writeSeq, async () => {
         const normalized = normalizeTargetProfiles(rawProfiles, getActiveChatUsers())
         if (!jsonEqual(snapshot.targetProfiles, normalized)) {
           snapshot.targetProfiles = normalized
@@ -459,8 +469,7 @@
         try {
           await chrome.storage.local.set({ [STORAGE_KEYS.targetProfiles]: normalized })
         } catch (_) {}
-        dispatchSyncState(['targetProfiles'])
-      })()
+      })
       return
     }
 
@@ -493,8 +502,9 @@
         const musicHost = isMusicYouTubeHost()
 
         if (
-          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolume)) ||
-          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolumeFallback))
+          inFlightSaves.musicVolume === 0 &&
+          ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolume)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolumeFallback)))
         ) {
           const change =
             areaName === 'sync'
@@ -529,8 +539,9 @@
         }
 
         if (
-          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettings)) ||
-          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettingsFallback))
+          inFlightSaves.chatSettings === 0 &&
+          ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettings)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettingsFallback)))
         ) {
           const change =
             areaName === 'sync'
@@ -547,8 +558,9 @@
         }
 
         if (
-          (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilter)) ||
-          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilterFallback))
+          inFlightSaves.supportFilter === 0 &&
+          ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilter)) ||
+          (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilterFallback)))
         ) {
           const change =
             areaName === 'sync'
@@ -564,7 +576,11 @@
           }
         }
 
-        if (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.targetProfiles)) {
+        if (
+          inFlightSaves.targetProfiles === 0 &&
+          areaName === 'local' &&
+          Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.targetProfiles)
+        ) {
           const change = changes[STORAGE_KEYS.targetProfiles]
           if (change && change.newValue !== undefined) {
             const next = normalizeTargetProfiles(change.newValue, getActiveChatUsers())

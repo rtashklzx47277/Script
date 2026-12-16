@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.3',
+  manifestVersion = '1.0.4',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.3')
+  assert.equal(manifest.version, '1.0.4')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.3')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.4')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -2793,7 +2793,14 @@ test('v1.0.3 regression: chat-tweaks search switch, CSS chip var, reader positio
       return c
     }
     contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
-    getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 40, bottom: 40 } }
+    getBoundingClientRect() {
+      if (this.parentElement?.classList?.contains('ytcf-list')) {
+        const idx = this.parentElement.children.indexOf(this)
+        const top = idx * 50 - (Number(this.parentElement.scrollTop) || 0)
+        return { left: 0, top, width: 340, height: 50, bottom: top + 50 }
+      }
+      return { left: 0, top: 0, width: 340, height: 100, bottom: 100 }
+    }
     getClientRects() { return [this.getBoundingClientRect()] }
     matches(sel) {
       const matchAtom = (el, p) => {
@@ -3060,4 +3067,415 @@ test('v1.0.3 regression: chat-tweaks search switch, CSS chip var, reader positio
   for (let i = 0; i < 65; i++) emptyChTimers.runAll()
   await flushMicrotasks()
   assert.equal(emptyChTimers.count(), 0)
+})
+
+// =========================================================================
+// 10. Audit regression tests (v1.0.4)
+// =========================================================================
+test('v1.0.4 regression: serialized bridge saves, scroll reset restoration, watchdog panel guard, 500-user cap feedback, and popup hide flush', async () => {
+  // 10a. Bridge serialized writes prevent stale onChanged echoes and out-of-order storage overwrites
+  const syncChrome = createChromeMock({
+    syncInitial: { [configApi.STORAGE_KEYS.musicVolume]: { volume: 24, muted: false } },
+  })
+  const origSyncSet = syncChrome.storage.sync.set
+  let releaseFirstSet
+  let setCalls = 0
+  syncChrome.storage.sync.set = async (obj) => {
+    setCalls++
+    if (setCalls === 1) {
+      await new Promise((resolve) => { releaseFirstSet = resolve })
+    }
+    return origSyncSet(obj)
+  }
+  const bridgeHarness = createDualWorldHarness({
+    chrome: syncChrome,
+    url: 'https://music.youtube.com/watch?v=seq1',
+  })
+  await flushMicrotasks()
+
+  bridgeHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 40, muted: false })
+  bridgeHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 45, muted: false })
+  await flushMicrotasks()
+  assert.equal(setCalls, 1) // First save superseded before running; only 45 reached sync.set
+  if (releaseFirstSet) releaseFirstSet()
+  await flushMicrotasks()
+
+  // Simulate post-hydration rapid consecutive saves where first write enters sync.set before second arrives
+  setCalls = 0
+  let releaseWriteA
+  syncChrome.storage.sync.set = async (obj) => {
+    setCalls++
+    const currentCall = setCalls
+    if (currentCall === 1) {
+      await new Promise((resolve) => { releaseWriteA = resolve })
+    }
+    return origSyncSet(obj)
+  }
+  bridgeHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 40, muted: false })
+  await flushMicrotasks()
+  assert.equal(setCalls, 1)
+  bridgeHarness.mainWin.__youtubeTweaksExt.saveMusicVolume({ volume: 45, muted: false })
+  await flushMicrotasks()
+  assert.equal(setCalls, 1) // Second write waits in queue while writeA is in-flight!
+  releaseWriteA()
+  await flushMicrotasks()
+  assert.equal(setCalls, 2)
+  assert.deepEqual(plain(bridgeHarness.mainWin.__youtubeTweaksExt.getSyncedData().musicVolume), { volume: 45, muted: false })
+  assert.deepEqual(plain(syncChrome.storage.sync._store.get(configApi.STORAGE_KEYS.musicVolume)), { volume: 45, muted: false })
+  assert.deepEqual(JSON.parse(bridgeHarness.localMap.get(configApi.LOCAL_STORAGE_KEYS.musicVolume)), { volume: 45, muted: false })
+
+  // External cross-tab change after inFlightSaves settles still syncs cleanly
+  await origSyncSet({ [configApi.STORAGE_KEYS.musicVolume]: { volume: 60, muted: false } })
+  await flushMicrotasks()
+  assert.deepEqual(plain(bridgeHarness.mainWin.__youtubeTweaksExt.getSyncedData().musicVolume), { volume: 60, muted: false })
+
+  // 10b. Chat-tweaks: scroll reset recovery from display:none, watchdog not blocked when panel is hidden, and 500-user cap UI message
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollTop = 0
+      this.scrollHeight = 400
+      this.clientHeight = 100
+      this.inert = false
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === doc || cur === htmlEl) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() { return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children] }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => { const s = set(); const next = force === undefined ? !s.has(n) : !!force; if (next) s.add(n); else s.delete(n); commit(s); return next },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx + 1, 0, el) }
+      else if (pos === 'beforebegin' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx, 0, el) }
+      return el
+    }
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null } }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    removeEventListener() {}
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    getBoundingClientRect() {
+      if (this.parentElement?.classList?.contains('ytcf-list')) {
+        const idx = this.parentElement.children.indexOf(this)
+        const top = idx * 50 - (Number(this.parentElement.scrollTop) || 0)
+        return { left: 0, top, width: 340, height: 50, bottom: top + 50 }
+      }
+      return { left: 0, top: 0, width: 340, height: 100, bottom: 100 }
+    }
+    getClientRects() { return [this.getBoundingClientRect()] }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const app = body.appendChild(new El('yt-live-chat-app'))
+  const renderer = app.appendChild(new El('yt-live-chat-renderer'))
+  renderer.data = { continuations: [{ timedContinuationData: { timeoutMs: 5000 } }] }
+  const header = renderer.appendChild(new El('yt-live-chat-header-renderer'))
+  const headerActions = header.appendChild(new El('div'))
+  headerActions.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  headerActions.appendChild(new El('div')).id = 'close-button'
+  const itemList = renderer.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scroller = itemList.appendChild(new El('div'))
+  scroller.id = 'item-scroller'
+  const items = scroller.appendChild(new El('div'))
+  items.id = 'items'
+  itemList.appendChild(new El('div')).id = 'show-more'
+  for (let i = 0; i < 10; i++) {
+    const msg = items.appendChild(new El('yt-live-chat-text-message-renderer'))
+    msg.id = `mod-msg-${i}`
+    msg.setAttribute('author-type', 'moderator')
+    const aEl = msg.appendChild(new El('span'))
+    aEl.id = 'author-name'
+    aEl.textContent = `@mod${i}`
+    const bEl = msg.appendChild(new El('span'))
+    bEl.id = 'message'
+    bEl.textContent = `hello ${i}`
+  }
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => htmlEl.querySelector(s),
+    querySelectorAll: (s) => htmlEl.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  const initialUsers = Array.from({ length: 500 }, (_, i) => `UC${String(i).padStart(22, '0')}`)
+  const initialProfiles = Object.fromEntries(
+    initialUsers.map((id, i) => [id, { channelId: id, handle: `@User${i}`, name: `User ${i}` }])
+  )
+  const savedSettings = []
+  const fakeTimers = createFakeTimers()
+  let nowTime = 1_000_000
+  let reloadCalls = 0
+  const MockDate = class extends Date { static now() { return nowTime } }
+  const ssMap = new Map()
+  const chatWin = {
+    document: doc,
+    location: { href: 'https://www.youtube.com/live_chat?v=v1', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=v1', reload: () => { reloadCalls++ } },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    sessionStorage: { getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null), setItem: (k, v) => ssMap.set(k, String(v)), removeItem: (k) => ssMap.delete(k) },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden', backgroundColor: '' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date: MockDate,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: initialUsers },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: initialProfiles,
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: (v) => savedSettings.push(v),
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  chatWin.window = chatWin
+  chatWin.globalThis = chatWin
+  runScript('content/chat-tweaks.js', chatWin)
+  await flushMicrotasks()
+
+  // Open funnel, scroll up, open 目標設定, simulate Chromium resetting scrollTop=0 under display:none
+  doc.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  const listEl = doc.querySelector('.ytcf-list')
+  listEl.scrollTop = 120
+  listEl.dispatchEvent({ type: 'wheel' })
+  listEl.dispatchEvent({ type: 'scroll' })
+
+  doc.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+  listEl.scrollTop = 0 // Simulate display:none scrollTop reset
+
+  // 501st UCID shows explicit limit message without saving
+  doc.querySelector('[name="users"]').value = 'UCzzzzzzzzzzzzzzzzzzzzzz'
+  doc.querySelector('.ytcf-users').dispatchEvent({ type: 'submit', preventDefault: () => {} })
+  assert.equal(savedSettings.length, 0)
+  assert.match(doc.querySelector('.ytcf-target-status').textContent, /上限（500 位）/)
+
+  // Close funnel while staying on 目標設定 -> watchdog Stage 3 reload must NOT be blocked
+  doc.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  assert.equal(doc.querySelector('.ytcf-panel').hidden, true)
+  assert.equal(doc.querySelector('.ytcf-targets').hidden, false)
+  renderer.dispatchEvent({ type: 'yt-live-chat-continuation-behavior-incremental-failure' })
+  nowTime += 4000
+  fakeTimers.runAll() // Stage 1
+  nowTime += 13000
+  fakeTimers.runAll() // Stage 2
+  nowTime += 16000
+  fakeTimers.runAll() // Stage 3
+  assert.equal(reloadCalls, 1)
+
+  // Reopen funnel & switch back to 篩選訊息 -> scrollTop (120) is restored instead of remaining 0
+  doc.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  doc.querySelector('.ytcf-view-messages').dispatchEvent({ type: 'click' })
+  assert.equal(listEl.scrollTop, 120)
+
+  // 10c. YouTube Music unlockMusicAudioContext skips getSyncedData once userAdjustedMusicVolume is true
+  const mHtml = new El('html')
+  const mHead = mHtml.appendChild(new El('head'))
+  const mBody = mHtml.appendChild(new El('body'))
+  const mWrap = mBody.appendChild(new El('div'))
+  mWrap.className = 'ytMusicMiniPlayerVolumeWrapper'
+  const mSlider = mWrap.appendChild(new El('input'))
+  mSlider.setAttribute('type', 'range')
+  mSlider.value = '50'
+  const mPlayer = mBody.appendChild(new El('div'))
+  mPlayer.id = 'movie_player'
+  mPlayer.getVolume = () => 50
+  mPlayer.setVolume = () => {}
+  mPlayer.appendChild(new El('video'))
+  let musicSyncReads = 0
+  const mDocListeners = new Map()
+  const mTimers = createFakeTimers()
+  const mWin = {
+    document: {
+      readyState: 'complete',
+      head: mHead,
+      body: mBody,
+      documentElement: mHtml,
+      createElement: (t) => new El(t),
+      querySelector: (s) => mHtml.querySelector(s),
+      querySelectorAll: (s) => mHtml.querySelectorAll(s),
+      addEventListener: (t, fn) => {
+        if (!mDocListeners.has(t)) mDocListeners.set(t, [])
+        mDocListeners.get(t).push(fn)
+      },
+      removeEventListener: () => {},
+    },
+    location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => { musicSyncReads++; return { musicVolume: { volume: 30, muted: false }, hydrated: true } },
+      saveMusicVolume: () => {},
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+    },
+  }
+  mWin.window = mWin
+  mWin.globalThis = mWin
+  runScript('content/player-tweaks.js', { ...mWin, console, Date, setTimeout: mTimers.setTimeout, clearTimeout: mTimers.clearTimeout, setInterval: mTimers.setInterval, clearInterval: mTimers.clearInterval })
+  // Trusted slider change marks userAdjustedMusicVolume = true
+  mSlider.value = '42'
+  for (const fn of mDocListeners.get('change') || []) fn({ type: 'change', isTrusted: true, target: mSlider })
+  const readsBeforeKey = musicSyncReads
+  for (const fn of mDocListeners.get('keydown') || []) fn({ key: 'a', ctrlKey: false, altKey: false, metaKey: false, target: mBody })
+  for (const fn of mDocListeners.get('pointerdown') || []) fn({ target: mBody })
+  assert.equal(musicSyncReads, readsBeforeKey)
+
+  // 10d. Popup flushes debounced settings save immediately on visibilitychange=hidden
+  const pChrome = createChromeMock()
+  const pEls = new Map()
+  const pDocListeners = new Map()
+  const pMake = (tag, id, extra = {}) => {
+    const l = new Map()
+    const el = {
+      tagName: tag,
+      id,
+      checked: false,
+      disabled: false,
+      hidden: false,
+      value: '',
+      textContent: '',
+      options: [],
+      addEventListener: (t, fn) => { if (!l.has(t)) l.set(t, []); l.get(t).push(fn) },
+      dispatchEvent: async (evt) => { for (const fn of l.get(evt.type) || []) await fn(evt) },
+      ...extra,
+    }
+    pEls.set(id, el)
+    return el
+  }
+  pMake('form', 'settings-form')
+  const subfolderInput = pMake('input', 'screenshot-subfolder', { value: 'ScreenShot' })
+  const pTimers = createFakeTimers()
+  const pDoc = {
+    readyState: 'loading',
+    visibilityState: 'visible',
+    activeElement: subfolderInput,
+    addEventListener: (t, fn) => { if (!pDocListeners.has(t)) pDocListeners.set(t, []); pDocListeners.get(t).push(fn) },
+    getElementById: (id) => pEls.get(id) || null,
+  }
+  const pCtx = runScript('popup/popup.js', {
+    chrome: pChrome,
+    document: pDoc,
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+    setTimeout: pTimers.setTimeout,
+    clearTimeout: pTimers.clearTimeout,
+    module: { exports: {} },
+  })
+  await pCtx.module.exports.initPopup(pDoc)
+  subfolderInput.value = 'MyClips'
+  await subfolderInput.dispatchEvent({ type: 'input' })
+  assert.equal(pChrome.storage.sync._store.get('extConfig'), undefined)
+  pDoc.visibilityState = 'hidden'
+  for (const fn of pDocListeners.get('visibilitychange') || []) fn()
+  await flushMicrotasks()
+  assert.equal(pChrome.storage.sync._store.get('extConfig')?.screenshotSubfolder, 'MyClips')
 })

@@ -2897,7 +2897,7 @@
 
     const unlockMusicAudioContext = () => {
       const cfg = getExtConfig()
-      if (!isRememberMusicVolumeEnabled() || !cfg.wheelVolumeEnabled) return
+      if (userAdjustedMusicVolume || !isRememberMusicVolumeEnabled() || !cfg.wheelVolumeEnabled) return
       const video = getMusicVideo(getMusicPlayer())
       if (!video) return
       if (volumeAudioContext?.state === 'running' && volumeSources.has(video) && volumeGainEnabled) return

@@ -744,8 +744,9 @@
   }
 
   const isTargetManagerOpen = () => {
+    const panel = $('.ytcf-panel')
     const targets = $('.ytcf-targets')
-    return Boolean(targets && !targets.hidden)
+    return Boolean(panel && !panel.hidden && targets && !targets.hidden)
   }
 
   const isParentVideoEnded = () => {
@@ -1191,6 +1192,7 @@
     let targetProfilesLoaded = false
     const TARGET_PROFILE_FAIL_TTL = 30000
     const MAX_TARGET_PROFILES = 200
+    const MAX_TARGET_USERS = 500
     const viewRecords = new WeakMap()
     const nowMs = () => typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
     const yieldToMain = () => (typeof scheduler !== 'undefined' && typeof scheduler?.yield === 'function'
@@ -1251,7 +1253,7 @@
       return /^[^\s@/\\,，;；?#&]{1,100}$/u.test(handle) ? `@${handle}` : ''
     }
     const normalizeUsers = value => [...new Set(String(value || '').split(/[\s,，;；]+/)
-      .map(normalizeAccount).filter(Boolean))]
+      .map(normalizeAccount).filter(Boolean))].slice(0, MAX_TARGET_USERS)
 
     const storageObjectCache = new Map()
     const readStorageObject = key => {
@@ -3572,7 +3574,14 @@
       }
       if (state.empty) state.empty.textContent = supportOnly ? '本次頁面尚未收到 SC 或會員事件。'
         : '尚無符合條件的發言。新增目標帳號後開始收集。'
-      if (enabled) restoreReaderPosition(state, state.history.readerPositions?.[supportOnly ? 'support' : 'filtered'])
+      if (enabled) {
+        if (!supportOnly && state.panel.classList?.contains('ytcf-managing')) {
+          renderTargets(state)
+          resolveMissingTargets(state)
+        } else {
+          restoreReaderPosition(state, state.history.readerPositions?.[supportOnly ? 'support' : 'filtered'])
+        }
+      }
     }
 
     const showTargetStatus = (state, message = '') => {
@@ -3985,6 +3994,11 @@
           showTargetStatus(state, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
           return
         }
+        const currentList = state.history.settings[key] || []
+        if (!currentList.includes(rawInput) && currentList.length >= MAX_TARGET_USERS) {
+          showTargetStatus(state, `名單已達上限（${MAX_TARGET_USERS} 位），請先移除舊項目。`)
+          return
+        }
         const nextSettings = changeTargetUsers(state.history.settings, rawInput, false, exclude)
         if (!nextSettings) {
           showTargetStatus(state, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
@@ -4016,6 +4030,9 @@
       const messagesButton = $('.ytcf-view-messages', panel)
       const setTargetsOpen = (open, silent = false) => {
         const nextOpen = Boolean(open)
+        if (nextOpen && !silent && !state.panel.classList?.contains('ytcf-managing')) {
+          rememberReaderPosition(state)
+        }
         targetSettings.hidden = !nextOpen
         targetButton.setAttribute('aria-expanded', String(nextOpen))
         targetButton.setAttribute('aria-pressed', String(nextOpen))
@@ -4029,7 +4046,7 @@
           renderTargets(state)
           resolveMissingTargets(state)
         } else if (state.history.enabled && !state.history.supportOnly) {
-          renderMessages(state)
+          restoreReaderPosition(state, state.history.readerPositions?.filtered)
         } else {
           syncPanelCount(state)
         }

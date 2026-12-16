@@ -251,6 +251,13 @@
         }, SAVE_DEBOUNCE_MS)
       }
 
+      const flushPendingExtConfigSave = () => {
+        if (!extConfigSaveTimer) return
+        clearTimeout(extConfigSaveTimer)
+        extConfigSaveTimer = 0
+        persistExtConfig(readExtConfigFromForm())
+      }
+
       const loadAll = async () => {
         try {
           const manifest = chrome.runtime?.getManifest?.()
@@ -438,6 +445,12 @@
           if (updated) renderAll()
         })
       } catch (_) {}
+
+      const popupWin = doc.defaultView || (typeof window !== 'undefined' ? window : null)
+      popupWin?.addEventListener?.('pagehide', flushPendingExtConfigSave)
+      doc.addEventListener?.('visibilitychange', () => {
+        if (doc.visibilityState === 'hidden') flushPendingExtConfigSave()
+      })
 
       const controller = {
         getState: () => ({ extConfig, chatSettings, targetProfileCount }),
