@@ -24,6 +24,23 @@
 
 其他站點腳本由獨立私人 repo 管理，不納入此公開 repo 的版控。
 
+## YouTube 瀏覽器擴充功能
+
+[`youtube-extension/`](./youtube-extension/) 將全部 7 支 YouTube 使用者腳本（`YouTubePlayerTweaks`、`YouTubeLiveClock`、`YouTubeLiveLayout`、`YouTubeLiveChatTweaks`、`YouTubeAutoDisableSubtitles`、`YouTubeDefaultMaxQuality`、`YouTubeChannelAutoPause`）整合為零外部依賴的 Manifest V3 瀏覽器擴充功能（原本 7 支獨立 `.user.js` 檔案仍保留供單獨使用）。
+
+### 安裝方式（Chrome / Edge）
+
+1. 開啟瀏覽器的擴充功能管理頁（`chrome://extensions` 或 `edge://extensions`）。
+2. 開啟右上角的「開發人員模式」。
+3. 點選「載入未封裝項目」，選擇此儲存庫下的 `youtube-extension` 資料夾。
+4. 若先前已在 Tampermonkey 安裝過任何 YouTube 相關使用者腳本，請先停用或移除這些腳本，避免重複注入與衝突。
+
+### 擴充功能整合項目
+
+- **Popup 設定面板（即時套用）**：無須重新整理分頁即可切換播放器強化（解鎖無回看直播並放寬至 7 天、隱藏雜項元件、Shorts 頁籤面板與資訊隱藏、滾輪音量與最大增益 `1.0×–5.0×`、播放速度鈕、截圖鈕與 `S` 快捷鍵、追直播倍速 `1.10×–2.00×` 與目標緩衝 `0.2–3.0 s`）、播放自動化（自動關字幕、自動最高畫質、頻道預告自動暫停）、直播響應式劇院版面、直播時間顯示與存檔時刻格式（1–6），以及聊天室強化開關。
+- **跨裝置同步與舊版自動遷移**：設定、聊天室篩選名單與 SC／會員篩選狀態儲存在 `chrome.storage.sync`（超過配額時自動退回 `chrome.storage.local`），目標頻道快取儲存在 `chrome.storage.local`；7 天聊天紀錄與 SC／會員事件則保留在頁面 IndexedDB。首次載入 `www.youtube.com` 會自動遷移舊版 `localStorage` 設定，清除站點資料時也會自動還原。
+- **截圖子資料夾分類**：保留原解析度 PNG 編碼與剪貼簿寫入效能，並透過 `chrome.downloads.onDeterminingFilename` 將 YouTube 截圖自動存至瀏覽器下載目錄下的指定子資料夾（預設 `ScreenShot/`，可於 Popup 自訂或停用）。
+
 ## Twitch 瀏覽器擴充功能
 
 [`twitch-extension/`](./twitch-extension/) 將 `TwitchPlayerTweaks` 與 `TwitchLiveChatTweaks` 整合為零外部依賴的 Manifest V3 瀏覽器擴充功能（原本兩支獨立 `.user.js` 檔案仍保留供單獨使用）。
@@ -88,7 +105,7 @@ YouTube 與 Twitch 的「目標用戶」預設收合，按標題才展開管理�
 node --test tests/*.test.cjs
 ```
 
-測試涵蓋播放器追平與速度恢復、截圖 Worker 及失敗回退、SPA 導覽與等待清理、聊天室跟隨、時鐘重建、版面初始化、字幕與畫質就緒、網址跳轉、巴哈姆特哈啦區黑暗模式文字配色與主題切換還原，以及 `tests/twitch-extension.test.cjs` 驗證 Twitch MV3 擴充功能的 manifest／圖示／CSP、設定正規化、Service Worker 下載與通知路由、雙環境儲存遷移橋接、播放器／聊天室即時設定切換與 Popup 介面。私人站點腳本與對應測試由私人 repo 管理。
+測試涵蓋播放器追平與速度恢復、截圖 Worker 及失敗回退、SPA 導覽與等待清理、聊天室跟隨、時鐘重建、版面初始化、字幕與畫質就緒、網址跳轉、巴哈姆特哈啦區黑暗模式文字配色與主題切換還原、`tests/youtube-extension.test.cjs` 驗證 YouTube MV3 擴充功能（manifest／圖示／CSP、設定正規化、Service Worker 下載路由、跨世界儲存遷移橋接、播放器／時鐘／版面／自動化／聊天室即時設定切換與 Popup 介面），以及 `tests/twitch-extension.test.cjs` 驗證 Twitch MV3 擴充功能的 manifest／圖示／CSP、設定正規化、Service Worker 下載與通知路由、雙環境儲存遷移橋接、播放器／聊天室即時設定切換與 Popup 介面。私人站點腳本與對應測試由私人 repo 管理。
 
 測試在 Node.js VM 中模擬瀏覽器 API;實際網站 DOM、CSS 排版、剪貼簿權限與 PNG 像素仍需在瀏覽器驗證。
 

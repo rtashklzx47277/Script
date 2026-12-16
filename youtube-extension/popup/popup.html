@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>YouTube Tweaks 設定</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="header-title">
+      <h1>YouTube Tweaks</h1>
+      <span id="ext-version" class="version-badge">v1.0.0</span>
+    </div>
+    <span id="sync-badge" class="sync-badge" hidden></span>
+  </header>
+
+  <main>
+    <form id="settings-form" aria-label="擴充功能設定">
+      <fieldset class="card">
+        <legend>播放器強化</legend>
+
+        <div class="toggle-row master-row">
+          <label for="player-enabled">啟用播放器強化</label>
+          <input type="checkbox" switch id="player-enabled" name="playerEnabled">
+        </div>
+
+        <fieldset id="player-options" class="sub-fieldset">
+          <legend class="visually-hidden">播放器細部選項</legend>
+
+          <div class="toggle-row">
+            <label for="dvr-unlock-enabled">解鎖無回看直播並放寬至 7 天</label>
+            <input type="checkbox" switch id="dvr-unlock-enabled" name="dvrUnlockEnabled">
+          </div>
+
+          <div class="toggle-row">
+            <label for="hide-player-clutter">隱藏播放器與頁面雜項元件</label>
+            <input type="checkbox" switch id="hide-player-clutter" name="hidePlayerClutter">
+          </div>
+
+          <div class="toggle-row">
+            <label for="shorts-tweaks-enabled">Shorts 隱藏影片內資訊與右側頁籤面板</label>
+            <input type="checkbox" switch id="shorts-tweaks-enabled" name="shortsTweaksEnabled">
+          </div>
+
+          <div class="toggle-row">
+            <label for="wheel-volume-enabled">滾輪調音量與音量增益（含 Shorts／Music）</label>
+            <input type="checkbox" switch id="wheel-volume-enabled" name="wheelVolumeEnabled">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="max-volume-gain">最大音量增益</label>
+              <output id="max-volume-gain-output" for="max-volume-gain">3.0×（300%）</output>
+            </div>
+            <input type="range" id="max-volume-gain" name="maxVolumeGain" min="1" max="5" step="0.5" value="3">
+          </div>
+
+          <div class="toggle-row">
+            <label for="speed-button-enabled">播放器速度調整按鈕</label>
+            <input type="checkbox" switch id="speed-button-enabled" name="speedButtonEnabled">
+          </div>
+
+          <div class="toggle-row">
+            <label for="screenshot-enabled">播放器截圖按鈕與快捷鍵（S）</label>
+            <input type="checkbox" switch id="screenshot-enabled" name="screenshotEnabled">
+          </div>
+
+          <div class="toggle-row">
+            <label for="screenshot-use-subfolder">截圖存於下載子資料夾</label>
+            <input type="checkbox" switch id="screenshot-use-subfolder" name="screenshotUseSubfolder">
+          </div>
+
+          <div class="text-field">
+            <label for="screenshot-subfolder">子資料夾名稱</label>
+            <span id="subfolder-hint" class="hint">存於瀏覽器下載目錄下的子資料夾（留空則存於下載根目錄）</span>
+            <input
+              type="text"
+              id="screenshot-subfolder"
+              name="screenshotSubfolder"
+              maxlength="64"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              enterkeyhint="done"
+              aria-describedby="subfolder-hint"
+              value="ScreenShot"
+            >
+          </div>
+
+          <div class="toggle-row">
+            <label for="live-catchup-enabled">直播追平最低延遲按鈕</label>
+            <input type="checkbox" switch id="live-catchup-enabled" name="liveCatchupEnabled">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="live-catchup-rate">追直播倍速</label>
+              <output id="live-catchup-rate-output" for="live-catchup-rate">1.50×</output>
+            </div>
+            <input type="range" id="live-catchup-rate" name="liveCatchupRate" min="1.1" max="2.0" step="0.05" value="1.5">
+          </div>
+
+          <div class="range-field">
+            <div class="range-header">
+              <label for="live-catchup-target-buffer">追平目標緩衝</label>
+              <output id="live-catchup-target-buffer-output" for="live-catchup-target-buffer">0.5 s</output>
+            </div>
+            <input type="range" id="live-catchup-target-buffer" name="liveCatchupTargetBuffer" min="0.2" max="3.0" step="0.1" value="0.5">
+          </div>
+        </fieldset>
+      </fieldset>
+
+      <fieldset class="card">
+        <legend>播放自動化與直播版面</legend>
+
+        <div class="toggle-row">
+          <label for="auto-disable-subtitles-enabled">進入影片／直播自動關閉字幕</label>
+          <input type="checkbox" switch id="auto-disable-subtitles-enabled" name="autoDisableSubtitlesEnabled">
+        </div>
+
+        <div class="toggle-row">
+          <label for="default-max-quality-enabled">自動選擇最高畫質</label>
+          <input type="checkbox" switch id="default-max-quality-enabled" name="defaultMaxQualityEnabled">
+        </div>
+
+        <div class="toggle-row">
+          <label for="channel-auto-pause-enabled">頻道頁自動暫停預告影片</label>
+          <input type="checkbox" switch id="channel-auto-pause-enabled" name="channelAutoPauseEnabled">
+        </div>
+
+        <div class="toggle-row">
+          <label for="live-layout-enabled">直播響應式劇院版面與無聊天室滿版</label>
+          <input type="checkbox" switch id="live-layout-enabled" name="liveLayoutEnabled">
+        </div>
+
+        <div class="toggle-row">
+          <label for="live-clock-enabled">直播經過時間與存檔絕對時刻</label>
+          <input type="checkbox" switch id="live-clock-enabled" name="liveClockEnabled">
+        </div>
+
+        <div class="select-field">
+          <label for="live-clock-format">存檔時間顯示格式</label>
+          <select id="live-clock-format" name="liveClockFormat">
+            <option value="1">1: 2022/10/31 06:37:10</option>
+            <option value="2">2: 10/31/2022 06:37:10</option>
+            <option value="3">3: 31/10/2022 06:37:10</option>
+            <option value="4">4: Mon 31/10/2022 06:37:10</option>
+            <option value="5">5: Monday 31/10/2022 06:37:10</option>
+            <option value="6">6: Monday 31 October 2022 06:37:10</option>
+          </select>
+        </div>
+      </fieldset>
+
+      <fieldset class="card">
+        <legend>聊天室強化</legend>
+
+        <div class="toggle-row master-row">
+          <label for="chat-enabled">啟用聊天室篩選、SC 紀錄與資訊卡</label>
+          <input type="checkbox" switch id="chat-enabled" name="chatEnabled">
+        </div>
+
+        <p id="synced-summary" class="summary">已同步：包含 0 · 排除 0 · 已快取頻道 0</p>
+      </fieldset>
+    </form>
+  </main>
+
+  <footer class="footer">
+    <div class="actions">
+      <button type="button" id="reset-btn">恢復預設</button>
+    </div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+  </footer>
+
+  <script src="../shared/config.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,2032 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+
+const ROOT = path.join(__dirname, '..')
+const EXT_DIR = path.join(ROOT, 'youtube-extension')
+const configApi = require(path.join(EXT_DIR, 'shared', 'config.js'))
+
+const plain = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+
+function createFakeTimers() {
+  let nextId = 1
+  const timers = new Map()
+  return {
+    setTimeout: (fn, delay = 0) => {
+      const id = nextId++
+      timers.set(id, { fn, delay, interval: false })
+      return id
+    },
+    clearTimeout: (id) => {
+      timers.delete(id)
+    },
+    setInterval: (fn, delay = 0) => {
+      const id = nextId++
+      timers.set(id, { fn, delay, interval: true })
+      return id
+    },
+    clearInterval: (id) => {
+      timers.delete(id)
+    },
+    runAll: () => {
+      for (const [id, entry] of [...timers.entries()]) {
+        if (!entry.interval) timers.delete(id)
+        entry.fn()
+      }
+    },
+    count: () => timers.size,
+  }
+}
+
+function createStorageArea(initial = {}, { failOnSet = false } = {}) {
+  const store = new Map(Object.entries(initial).map(([k, v]) => [k, structuredClone(v)]))
+  return {
+    _store: store,
+    failOnSet,
+    async get(keys) {
+      if (keys === null || keys === undefined) {
+        const out = {}
+        for (const [k, v] of store.entries()) out[k] = structuredClone(v)
+        return out
+      }
+      const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys))
+      const defaults = typeof keys === 'object' && !Array.isArray(keys) ? keys : {}
+      const out = {}
+      for (const k of list) {
+        if (store.has(k)) out[k] = structuredClone(store.get(k))
+        else if (Object.prototype.hasOwnProperty.call(defaults, k)) out[k] = structuredClone(defaults[k])
+      }
+      return out
+    },
+    async set(obj) {
+      if (this.failOnSet) throw new Error('QUOTA_BYTES_PER_ITEM quota exceeded')
+      const changes = {}
+      for (const [k, v] of Object.entries(obj)) {
+        const oldValue = store.has(k) ? structuredClone(store.get(k)) : undefined
+        const newValue = structuredClone(v)
+        store.set(k, newValue)
+        changes[k] = { oldValue, newValue }
+      }
+      return changes
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys]
+      const changes = {}
+      for (const k of list) {
+        if (store.has(k)) {
+          const oldValue = structuredClone(store.get(k))
+          store.delete(k)
+          changes[k] = { oldValue, newValue: undefined }
+        }
+      }
+      return changes
+    },
+  }
+}
+
+function createChromeMock({
+  syncInitial = {},
+  localInitial = {},
+  sessionInitial = {},
+  failSyncSet = false,
+  manifestVersion = '1.0.0',
+} = {}) {
+  const storageListeners = new Set()
+  const messageListeners = new Set()
+  const installedListeners = new Set()
+  const determiningListeners = new Set()
+
+  const syncArea = createStorageArea(syncInitial, { failOnSet: failSyncSet })
+  const localArea = createStorageArea(localInitial)
+  const sessionArea = createStorageArea(sessionInitial)
+
+  const wrapArea = (area, areaName) => ({
+    get: (keys) => area.get(keys),
+    set: async (obj) => {
+      const changes = await area.set(obj)
+      if (Object.keys(changes).length) {
+        for (const fn of [...storageListeners]) fn(changes, areaName)
+      }
+    },
+    remove: async (keys) => {
+      const changes = await area.remove(keys)
+      if (Object.keys(changes).length) {
+        for (const fn of [...storageListeners]) fn(changes, areaName)
+      }
+    },
+    _store: area._store,
+    setFailOnSet: (flag) => { area.failOnSet = flag },
+  })
+
+  let activeSender = {
+    id: 'mock-id',
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    tab: { id: 42, windowId: 7, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+  }
+
+  const chrome = {
+    runtime: {
+      id: 'mock-id',
+      getManifest: () => ({ version: manifestVersion }),
+      getURL: (p) => `chrome-extension://mock-id/${p.replace(/^\/+/, '')}`,
+      onInstalled: { addListener: (fn) => installedListeners.add(fn) },
+      onMessage: { addListener: (fn) => messageListeners.add(fn) },
+      sendMessage: (msg) =>
+        new Promise((resolve) => {
+          let responded = false
+          const sendResponse = (res) => {
+            if (responded) return
+            responded = true
+            resolve(res)
+          }
+          for (const fn of [...messageListeners]) {
+            const ret = fn(msg, activeSender, sendResponse)
+            if (ret === true) return
+          }
+          if (!responded) resolve(undefined)
+        }),
+    },
+    storage: {
+      sync: wrapArea(syncArea, 'sync'),
+      local: wrapArea(localArea, 'local'),
+      session: wrapArea(sessionArea, 'session'),
+      onChanged: { addListener: (fn) => storageListeners.add(fn) },
+    },
+    downloads: {
+      onDeterminingFilename: { addListener: (fn) => determiningListeners.add(fn) },
+    },
+    _emitInstalled: async (details = { reason: 'install' }) => {
+      for (const fn of [...installedListeners]) await fn(details)
+    },
+    _emitDeterminingFilename: (item) =>
+      new Promise((resolve) => {
+        let handled = false
+        for (const fn of [...determiningListeners]) {
+          const ret = fn(item, (suggestion) => {
+            handled = true
+            resolve({ async: true, suggestion })
+          })
+          if (ret === true) return
+        }
+        if (!handled) resolve({ async: false, suggestion: undefined })
+      }),
+    _setSender: (s) => { activeSender = s },
+  }
+
+  return chrome
+}
+
+function runScript(relPath, contextObj) {
+  const code = fs.readFileSync(path.join(EXT_DIR, relPath), 'utf8')
+  const ctx = vm.createContext(contextObj)
+  vm.runInContext(code, ctx, { filename: relPath })
+  return ctx
+}
+
+const flushMicrotasks = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => setImmediate(r))
+  }
+}
+
+// =========================================================================
+// 1. Manifest, icons, and Popup HTML static invariants
+// =========================================================================
+test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () => {
+  const manifestPath = path.join(EXT_DIR, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+
+  assert.equal(manifest.manifest_version, 3)
+  assert.equal(manifest.version, '1.0.0')
+  assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
+  assert.equal(manifest.host_permissions, undefined)
+
+  // Verify no .js file appears in multiple content_scripts blocks
+  const seenContentScripts = new Set()
+  for (const cs of manifest.content_scripts) {
+    for (const file of cs.js) {
+      assert.equal(
+        seenContentScripts.has(file),
+        false,
+        `Duplicate content script path across blocks: ${file}`
+      )
+      seenContentScripts.add(file)
+      assert.ok(fs.existsSync(path.join(EXT_DIR, file)), `Missing content script ${file}`)
+    }
+    if (cs.world === 'MAIN') {
+      assert.equal(cs.js.includes('shared/config.js'), false, 'shared/config.js must stay in ISOLATED world')
+    }
+  }
+
+  // Verify exact block layout and all_frames flags
+  assert.equal(manifest.content_scripts.length, 5)
+  assert.equal(manifest.content_scripts[0].world, 'ISOLATED')
+  assert.equal(manifest.content_scripts[0].all_frames, true)
+  assert.equal(manifest.content_scripts[1].world, 'MAIN')
+  assert.equal(manifest.content_scripts[1].all_frames, true)
+  assert.equal(manifest.content_scripts[2].world, 'MAIN')
+  assert.equal(manifest.content_scripts[2].all_frames, false)
+  assert.equal(manifest.content_scripts[3].world, 'MAIN')
+  assert.equal(manifest.content_scripts[3].all_frames, true)
+  assert.deepEqual(manifest.content_scripts[3].matches, [
+    'https://www.youtube.com/live_chat*',
+    'https://www.youtube.com/live_chat_replay*',
+  ])
+  assert.equal(manifest.content_scripts[4].world, 'MAIN')
+  assert.equal(manifest.content_scripts[4].all_frames, false)
+  assert.equal(manifest.content_scripts[4].run_at, 'document_idle')
+
+  // Verify service worker and popup exist
+  assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.background.service_worker)))
+  assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.action.default_popup)))
+
+  // Verify no legacy CustomEvent bridge calls or innerHTML sinks in extension files
+  for (const rel of [
+    'shared/config.js',
+    'content/bridge.js',
+    'content/main-runtime.js',
+  ]) {
+    const src = fs.readFileSync(path.join(EXT_DIR, rel), 'utf8')
+    assert.equal(src.includes('CustomEvent'), false, `${rel} should not use CustomEvent`)
+  }
+  for (const rel of [
+    'shared/config.js',
+    'background/service-worker.js',
+    'content/bridge.js',
+    'content/main-runtime.js',
+    'content/player-tweaks.js',
+    'content/live-clock.js',
+    'content/live-layout.js',
+    'content/auto-disable-subtitles.js',
+    'content/default-max-quality.js',
+    'content/channel-auto-pause.js',
+    'popup/popup.js',
+  ]) {
+    const src = fs.readFileSync(path.join(EXT_DIR, rel), 'utf8')
+    assert.equal(/\.innerHTML\s*=/.test(src), false, `${rel} must not assign innerHTML`)
+  }
+
+  // Verify icons exist, have PNG signature, and exact pixel dimensions in IHDR
+  for (const [sizeStr, iconRel] of Object.entries(manifest.icons)) {
+    const size = Number(sizeStr)
+    const iconPath = path.join(EXT_DIR, iconRel)
+    assert.ok(fs.existsSync(iconPath), `Missing icon ${iconRel}`)
+    const buf = fs.readFileSync(iconPath)
+    assert.deepEqual([...buf.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR')
+    assert.equal(buf.readUInt32BE(16), size)
+    assert.equal(buf.readUInt32BE(20), size)
+  }
+
+  // Verify popup HTML invariants
+  const popupHtml = fs.readFileSync(path.join(EXT_DIR, 'popup', 'popup.html'), 'utf8')
+  assert.match(popupHtml, /<html[^>]+lang="zh-Hant"/i)
+  assert.match(popupHtml, /<meta[^>]+name="color-scheme"[^>]+content="light dark"/i)
+  assert.match(popupHtml, /<title>[^<]+<\/title>/i)
+  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(popupHtml), false)
+  assert.equal(/\son[a-z]+\s*=/i.test(popupHtml), false)
+})
+
+// =========================================================================
+// 2. shared/config.js normalization, sanitization & formatting
+// =========================================================================
+test('youtube-extension shared/config.js normalizes ranges, sanitizes filenames/paths, and migrates chat configs', () => {
+  assert.equal(configApi.sanitizeSubfolder('..\\..\\ScreenShot\\YouTube:Clips*?'), 'ScreenShot/YouTubeClips')
+  assert.equal(configApi.sanitizeSubfolder('', 'ScreenShot'), '')
+  assert.equal(configApi.sanitizeSubfolder(undefined, 'ScreenShot'), 'ScreenShot')
+  assert.equal(configApi.sanitizeSubfolder('   ...   '), '')
+
+  assert.equal(configApi.sanitizeFilename('C:\\temp\\video - 01m23s.png'), 'video - 01m23s.png')
+  assert.equal(configApi.sanitizeFilename('evil.exe'), '')
+  assert.equal(configApi.sanitizeFilename('a<b>c.png'), 'abc.png')
+
+  // Long CJK/emoji title preserves .png and avoids surrogate split
+  const longEmoji = `${'😀'.repeat(180)}.png`
+  const sanitizedLong = configApi.sanitizeFilename(longEmoji)
+  assert.ok(sanitizedLong.endsWith('.png'))
+  assert.equal([...sanitizedLong.slice(0, -4)].length, 150)
+  assert.equal(/[\uD800-\uDBFF]$/.test(sanitizedLong.slice(0, -4)), false)
+
+  const normalized = configApi.normalizeExtConfig({
+    maxVolumeGain: 99,
+    liveCatchupRate: 0.5,
+    liveCatchupTargetBuffer: 10,
+    liveClockFormat: 9,
+    screenshotSubfolder: '..\\Caps',
+    playerEnabled: false,
+  })
+  assert.equal(normalized.playerEnabled, false)
+  assert.equal(normalized.maxVolumeGain, 5)
+  assert.equal(normalized.liveCatchupRate, 1.1)
+  assert.equal(normalized.liveCatchupTargetBuffer, 3)
+  assert.equal(normalized.liveClockFormat, 1)
+  assert.equal(normalized.screenshotSubfolder, 'Caps')
+
+  // Legacy per-channel + @global YouTube chat settings migration
+  const chat = configApi.normalizeChatSettings({
+    '@global': {
+      moderators: false,
+      verified: false,
+      users: ['https://www.youtube.com/@AliceChan', 'UCaaaaaaaaaaaaaaaaaaaaaa'],
+    },
+    'channel:@bob': {
+      users: ['Bob', 'https://www.youtube.com/channel/UCbbbbbbbbbbbbbbbbbbbbbb'],
+      excludedUsers: ['@TrollOne'],
+    },
+  })
+  assert.equal(chat.moderators, false)
+  assert.equal(chat.broadcaster, true)
+  assert.equal(chat.verified, false)
+  assert.deepEqual(chat.users, [
+    '@alicechan',
+    'UCaaaaaaaaaaaaaaaaaaaaaa',
+    '@bob',
+    'UCbbbbbbbbbbbbbbbbbbbbbb',
+  ])
+  assert.deepEqual(chat.excludedUsers, ['@trollone'])
+
+  const support = configApi.normalizeSupportFilter({
+    membership: false,
+    colors: { red: false },
+  })
+  assert.equal(support.membership, false)
+  assert.equal(support.milestone, true)
+  assert.equal(support.colors.red, false)
+  assert.equal(support.colors.blue, true)
+
+  // Target profiles cap keeps active targets first
+  const manyProfiles = {}
+  for (let i = 0; i < 205; i++) {
+    manyProfiles[`@user_${i}`] = { channelId: '', handle: `@User_${i}`, name: `User ${i}` }
+  }
+  const capped = configApi.normalizeTargetProfiles(manyProfiles, ['@user_0'])
+  assert.equal(Object.keys(capped).length, 200)
+  assert.ok(capped['@user_0'])
+
+  assert.equal(configApi.formatLiveClockPreview(1), '2022/10/31 06:37:10')
+  assert.equal(configApi.formatLiveClockPreview(4), 'Mon 31/10/2022 06:37:10')
+})
+
+// =========================================================================
+// 3. background/service-worker.js
+// =========================================================================
+test('youtube-extension service-worker handles install, sender checks, and blob PNG routing', async () => {
+  const chrome = createChromeMock()
+  let now = 1_700_000_000_000
+  const RealDate = Date
+  const MockDate = class extends RealDate {
+    static now() { return now }
+  }
+
+  runScript('background/service-worker.js', {
+    chrome,
+    console,
+    Date: MockDate,
+    importScripts: (rel) => {
+      const resolved = path.posix.normalize(path.posix.join('background', rel))
+      const code = fs.readFileSync(path.join(EXT_DIR, resolved), 'utf8')
+      vm.runInThisContext(code)
+    },
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+  })
+
+  await chrome._emitInstalled({ reason: 'install' })
+  assert.deepEqual(chrome.storage.sync._store.get('extConfig'), configApi.DEFAULT_EXT_CONFIG)
+
+  // Sync quota fallback on install
+  const chromeFallback = createChromeMock({ failSyncSet: true })
+  runScript('background/service-worker.js', {
+    chrome: chromeFallback,
+    console,
+    Date: MockDate,
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+  })
+  await chromeFallback._emitInstalled({ reason: 'install' })
+  assert.deepEqual(chromeFallback.storage.local._store.get('extConfigFallback'), configApi.DEFAULT_EXT_CONFIG)
+
+  // Non-YouTube or non-png returns synchronously false
+  const nonYt = await chrome._emitDeterminingFilename({
+    url: 'https://example.com/file.png',
+    filename: 'file.png',
+    mime: 'image/png',
+  })
+  assert.equal(nonYt.async, false)
+
+  // Prepare screenshot download and intercept www.youtube.com blob download
+  const prepRes = await chrome.runtime.sendMessage({
+    type: 'PREPARE_SCREENSHOT_DOWNLOAD',
+    filename: 'stream - 01m10s.png',
+    subfolder: '..\\ScreenShot\\YouTube',
+  })
+  assert.equal(prepRes.ok, true)
+
+  const matchRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.youtube.com/1234-5678',
+    filename: 'stream - 01m10s.png',
+    mime: 'image/png',
+  })
+  assert.equal(matchRes.async, true)
+  assert.deepEqual(plain(matchRes.suggestion), {
+    filename: 'ScreenShot/YouTube/stream - 01m10s.png',
+    conflictAction: 'uniquify',
+  })
+
+  // Second download without pending entry calls suggest() with no filename override
+  const unmatchedRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.youtube.com/9999',
+    filename: 'stream - 01m10s.png',
+    mime: 'image/png',
+  })
+  assert.equal(unmatchedRes.async, true)
+  assert.equal(unmatchedRes.suggestion, undefined)
+
+  // music.youtube.com sender and blob URL allowed
+  chrome._setSender({
+    id: 'mock-id',
+    url: 'https://music.youtube.com/watch?v=abc',
+    tab: { id: 43, windowId: 7, url: 'https://music.youtube.com/watch?v=abc' },
+  })
+  const musicPrep = await chrome.runtime.sendMessage({
+    type: 'PREPARE_SCREENSHOT_DOWNLOAD',
+    filename: 'music.png',
+    subfolder: 'MusicCaps',
+  })
+  assert.equal(musicPrep.ok, true)
+  const musicMatch = await chrome._emitDeterminingFilename({
+    url: 'blob:https://music.youtube.com/abcd',
+    filename: 'music.png',
+    mime: 'image/png',
+  })
+  assert.equal(musicMatch.async, true)
+  assert.deepEqual(plain(musicMatch.suggestion), {
+    filename: 'MusicCaps/music.png',
+    conflictAction: 'uniquify',
+  })
+
+  // Expired entry should not rewrite
+  await chrome.runtime.sendMessage({
+    type: 'PREPARE_SCREENSHOT_DOWNLOAD',
+    filename: 'expired.png',
+    subfolder: 'ScreenShot',
+  })
+  now += 70_000
+  const expiredRes = await chrome._emitDeterminingFilename({
+    url: 'blob:https://www.youtube.com/expired',
+    filename: 'expired.png',
+    mime: 'image/png',
+  })
+  assert.equal(expiredRes.async, true)
+  assert.equal(expiredRes.suggestion, undefined)
+
+  // Insecure HTTP blob URL must not match
+  const httpBlob = await chrome._emitDeterminingFilename({
+    url: 'blob:http://www.youtube.com/1234',
+    filename: 'http-shot.png',
+    mime: 'image/png',
+  })
+  assert.equal(httpBlob.async, false)
+
+  // Foreign origin or wrong extension ID rejected
+  chrome._setSender({
+    id: 'mock-id',
+    url: 'https://evil.example/',
+    tab: { id: 99, windowId: 1, url: 'https://evil.example/' },
+  })
+  assert.equal(
+    await chrome.runtime.sendMessage({ type: 'PREPARE_SCREENSHOT_DOWNLOAD', filename: 'x.png', subfolder: 'S' }),
+    undefined
+  )
+  chrome._setSender({
+    id: 'other-ext',
+    url: 'https://www.youtube.com/watch?v=x',
+    tab: { id: 42, windowId: 7, url: 'https://www.youtube.com/watch?v=x' },
+  })
+  assert.equal(
+    await chrome.runtime.sendMessage({ type: 'PREPARE_SCREENSHOT_DOWNLOAD', filename: 'x.png', subfolder: 'S' }),
+    undefined
+  )
+})
+
+// =========================================================================
+// 4. content/bridge.js + content/main-runtime.js
+// =========================================================================
+function createDualWorldHarness({
+  chrome,
+  initialLocalStorage = {},
+  url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+  isIframe = false,
+  clock = { now: 1000 },
+} = {}) {
+  const fakeTimers = createFakeTimers()
+  const localMap = new Map(Object.entries(initialLocalStorage))
+  const localStorageMock = {
+    getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+    setItem: (k, v) => localMap.set(k, String(v)),
+    removeItem: (k) => localMap.delete(k),
+  }
+
+  const parsedUrl = new URL(url)
+  const mainMessageListeners = new Set()
+  const bridgeMessageListeners = new Set()
+
+  const broadcastMessage = (data) => {
+    const cloned = data === undefined ? undefined : JSON.parse(JSON.stringify(data))
+    queueMicrotask(() => {
+      for (const fn of [...mainMessageListeners]) {
+        fn({ data: structuredClone(cloned), source: mainWin, origin: parsedUrl.origin })
+      }
+      for (const fn of [...bridgeMessageListeners]) {
+        fn({ data: structuredClone(cloned), source: bridgeWin, origin: parsedUrl.origin })
+      }
+    })
+  }
+
+  const mainWin = {
+    localStorage: localStorageMock,
+    location: {
+      href: parsedUrl.href,
+      origin: parsedUrl.origin,
+      hostname: parsedUrl.hostname,
+      pathname: parsedUrl.pathname,
+    },
+    addEventListener: (type, fn) => {
+      if (type === 'message') mainMessageListeners.add(fn)
+    },
+    postMessage: (data) => broadcastMessage(data),
+  }
+  mainWin.window = mainWin
+  mainWin.globalThis = mainWin
+  mainWin.top = isIframe ? {} : mainWin
+
+  const bridgeWin = {
+    localStorage: localStorageMock,
+    location: {
+      href: parsedUrl.href,
+      origin: parsedUrl.origin,
+      hostname: parsedUrl.hostname,
+      pathname: parsedUrl.pathname,
+    },
+    addEventListener: (type, fn) => {
+      if (type === 'message') bridgeMessageListeners.add(fn)
+    },
+    postMessage: (data) => broadcastMessage(data),
+    chrome,
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+  }
+  bridgeWin.window = bridgeWin
+  bridgeWin.globalThis = bridgeWin
+  bridgeWin.top = isIframe ? {} : bridgeWin
+
+  runScript('content/bridge.js', {
+    ...bridgeWin,
+    Date: class extends Date { static now() { return clock.now } },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+  })
+
+  runScript('content/main-runtime.js', {
+    ...mainWin,
+    Date,
+    URL,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+  })
+
+  return { mainWin, bridgeWin, localMap, mainMessageListeners, bridgeMessageListeners, fakeTimers }
+}
+
+test('bridge migrates localStorage on www.youtube.com, skips unrelated iframes, and syncs live changes', async () => {
+  const legacyChat = {
+    moderators: true,
+    broadcaster: true,
+    verified: false,
+    users: ['@TargetA'],
+    excludedUsers: ['@TrollX'],
+  }
+  const legacySupport = {
+    membership: false,
+    milestone: true,
+    membershipGift: true,
+    gift: true,
+    colors: { blue: true, cyan: true, green: true, yellow: false, orange: true, magenta: true, red: true },
+  }
+  const legacyProfiles = {
+    '@targeta': { channelId: 'UCaaaaaaaaaaaaaaaaaaaaaa', handle: '@TargetA', name: 'Target A' },
+  }
+
+  const chrome = createChromeMock()
+  const { mainWin, localMap } = createDualWorldHarness({
+    chrome,
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.chatSettings]: JSON.stringify(legacyChat),
+      [configApi.LOCAL_STORAGE_KEYS.supportFilter]: JSON.stringify(legacySupport),
+      [configApi.LOCAL_STORAGE_KEYS.targetProfiles]: JSON.stringify(legacyProfiles),
+    },
+  })
+
+  await flushMicrotasks()
+
+  assert.equal(mainWin.__YOUTUBE_TWEAKS_EXT_ACTIVE__, true)
+  const synced = plain(mainWin.__youtubeTweaksExt.getSyncedData())
+  assert.equal(synced.hydrated, true)
+  assert.equal(synced.chatSettings.verified, false)
+  assert.deepEqual(synced.chatSettings.users, ['@targeta'])
+  assert.equal(synced.supportFilter.membership, false)
+  assert.equal(synced.supportFilter.colors.yellow, false)
+  assert.equal(synced.targetProfiles['@targeta'].name, 'Target A')
+
+  const meta = plain(chrome.storage.local._store.get(configApi.STORAGE_KEYS.migrationMeta))
+  assert.equal(meta.migratedFromLocalStorage, true)
+  assert.deepEqual(meta.migratedKeys.sort(), ['chatSettings', 'supportFilter', 'targetProfiles'])
+
+  // Cleared localStorage is restored from chrome.storage on next tab
+  const harness2 = createDualWorldHarness({ chrome, initialLocalStorage: {} })
+  await flushMicrotasks()
+  assert.ok(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.chatSettings))
+  assert.ok(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.supportFilter))
+  assert.ok(harness2.localMap.get(configApi.LOCAL_STORAGE_KEYS.targetProfiles))
+
+  // Unrelated /embed/ iframe bails out without initializing bridge or main-runtime
+  const embedHarness = createDualWorldHarness({
+    chrome,
+    url: 'https://www.youtube.com/embed/dQw4w9WgXcQ',
+    isIframe: true,
+  })
+  await flushMicrotasks()
+  assert.equal(embedHarness.mainWin.__youtubeTweaksExt, undefined)
+
+  // Embedded /live_chat iframe DOES initialize bridge and main-runtime
+  const chatFrameHarness = createDualWorldHarness({
+    chrome,
+    url: 'https://www.youtube.com/live_chat?v=dQw4w9WgXcQ',
+    isIframe: true,
+  })
+  await flushMicrotasks()
+  assert.equal(chatFrameHarness.mainWin.__YOUTUBE_TWEAKS_EXT_ACTIVE__, true)
+  assert.deepEqual(plain(chatFrameHarness.mainWin.__youtubeTweaksExt.getSyncedData().chatSettings.users), ['@targeta'])
+
+  // music.youtube.com does NOT migrate chat localStorage keys
+  const musicChrome = createChromeMock()
+  const musicHarness = createDualWorldHarness({
+    chrome: musicChrome,
+    url: 'https://music.youtube.com/watch?v=abc',
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.chatSettings]: JSON.stringify(legacyChat),
+    },
+  })
+  await flushMicrotasks()
+  assert.equal(musicChrome.storage.sync._store.get(configApi.STORAGE_KEYS.chatSettings), undefined)
+  assert.ok(musicHarness.localMap.get(configApi.LOCAL_STORAGE_KEYS.extConfig))
+
+  // Live storage.onChanged propagates extConfig to main-runtime without reload
+  const observed = []
+  chatFrameHarness.mainWin.__youtubeTweaksExt.onConfigChange((cfg) => {
+    observed.push({ format: cfg.liveClockFormat, chat: cfg.chatEnabled })
+  })
+  await chrome.storage.sync.set({
+    [configApi.STORAGE_KEYS.extConfig]: {
+      ...configApi.DEFAULT_EXT_CONFIG,
+      liveClockFormat: 4,
+      chatEnabled: false,
+    },
+  })
+  await flushMicrotasks()
+  assert.deepEqual(observed, [{ format: 4, chat: false }])
+
+  // Foreign message events must be ignored
+  for (const fn of chatFrameHarness.mainMessageListeners) {
+    fn({
+      source: {},
+      origin: 'https://www.youtube.com',
+      data: {
+        __youtubeTweaksBridge: configApi.BRIDGE_CHANNEL,
+        direction: configApi.BRIDGE_DIR_TO_MAIN,
+        payload: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, liveClockFormat: 6 } },
+      },
+    })
+    fn({
+      source: chatFrameHarness.mainWin,
+      origin: 'https://evil.example',
+      data: {
+        __youtubeTweaksBridge: configApi.BRIDGE_CHANNEL,
+        direction: configApi.BRIDGE_DIR_TO_MAIN,
+        payload: { type: 'SYNC_STATE', extConfig: { ...configApi.DEFAULT_EXT_CONFIG, liveClockFormat: 6 } },
+      },
+    })
+  }
+  await flushMicrotasks()
+  assert.equal(chatFrameHarness.mainWin.__youtubeTweaksExt.getConfig().liveClockFormat, 4)
+
+  // __youtubeTweaksExt API is frozen and non-enumerable
+  assert.equal(Object.isFrozen(chatFrameHarness.mainWin.__youtubeTweaksExt), true)
+  assert.equal(Object.prototype.propertyIsEnumerable.call(chatFrameHarness.mainWin, '__youtubeTweaksExt'), false)
+
+  // Cold-start synchronous extConfig seed prevents disabled flash
+  const coldStart = createDualWorldHarness({
+    chrome,
+    initialLocalStorage: {
+      [configApi.LOCAL_STORAGE_KEYS.extConfig]: JSON.stringify({
+        ...configApi.DEFAULT_EXT_CONFIG,
+        playerEnabled: false,
+        chatEnabled: false,
+      }),
+    },
+  })
+  assert.equal(coldStart.mainWin.__youtubeTweaksExt.getConfig().playerEnabled, false)
+  assert.equal(coldStart.mainWin.__youtubeTweaksExt.getConfig().chatEnabled, false)
+
+  // Sync quota fallback + screenshot round-trip
+  chrome.storage.sync.setFailOnSet(true)
+  chatFrameHarness.mainWin.__youtubeTweaksExt.saveSupportFilter({ membership: false })
+  await flushMicrotasks()
+  assert.equal(
+    chrome.storage.local._store.get(configApi.STORAGE_KEYS.supportFilterFallback).membership,
+    false
+  )
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'PREPARE_SCREENSHOT_DOWNLOAD') sendResponse({ ok: true })
+  })
+  const prep = await chatFrameHarness.mainWin.__youtubeTweaksExt.prepareScreenshotDownload('shot.png', 'ScreenShot', 200)
+  assert.equal(prep.ok, true)
+  assert.equal(localMap.size, 4)
+})
+
+// =========================================================================
+// 5. content/player-tweaks.js
+// =========================================================================
+test('player-tweaks gates DVR unlock, controls, wheel volume, catchup, screenshot, and music host', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const cfgListeners = new Set()
+  const prepCalls = []
+  const downloadClicks = []
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this._hidden = false
+      this.textContent = ''
+    }
+    get hidden() { return this._hidden }
+    set hidden(v) { this._hidden = Boolean(v) }
+    get isConnected() { return Boolean(this._parent || this.tagName === 'html') }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    get nextElementSibling() {
+      const sibs = this._parent?.children
+      if (!sibs) return null
+      const i = sibs.indexOf(this)
+      return i >= 0 ? (sibs[i + 1] || null) : null
+    }
+    appendChild(c) {
+      c.remove?.()
+      c._parent = this
+      this.children.push(c)
+      return c
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(n)
+    }
+    insertBefore(c, ref) {
+      c.remove?.()
+      c._parent = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      return c
+    }
+    remove() {
+      if (!this._parent) return
+      const i = this._parent.children.indexOf(this)
+      if (i !== -1) this._parent.children.splice(i, 1)
+      this._parent = null
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v))
+      if (k === 'class') this.className = String(v)
+      if (k === 'id') this.id = String(v)
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+        this.dataset[camel] = String(v)
+      }
+      if (k === 'hidden') this._hidden = true
+    }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) {
+      this.attrs.delete(k)
+      if (k === 'hidden') this._hidden = false
+    }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    removeEventListener() {}
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt)
+    }
+    click() {
+      if (this.tagName === 'a' && this.download) downloadClicks.push(this.download)
+    }
+    closest(sel) { return this.matches(sel) ? this : (this._parent?.closest?.(sel) || null) }
+    contains(node) {
+      if (node === this) return true
+      return this.children.some((c) => c.contains(node))
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 450 } }
+    matches(sel) {
+      return sel.split(',').some((p) => {
+        p = p.trim()
+        if (!p) return false
+        if (p.startsWith('#')) return this.id === p.slice(1) || this.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return this.tagName === 'button' && (this.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('a.')) return this.tagName === 'a' && (this.className || '').split(/\s+/).includes(p.slice(2))
+        if (p.startsWith('.')) return (this.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === this.tagName.toLowerCase()
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children
+        .filter((c) => c.nodeType === 1)
+        .flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+
+  const moviePlayer = body.appendChild(new El('div'))
+  moviePlayer.id = 'movie_player'
+  moviePlayer.className = 'html5-video-player'
+  let currentVolume = 50
+  let currentRate = 1
+  let isLive = true
+  moviePlayer.getVolume = () => currentVolume
+  moviePlayer.setVolume = (v) => { currentVolume = v }
+  moviePlayer.unMute = () => {}
+  moviePlayer.getPlaybackRate = () => currentRate
+  moviePlayer.setPlaybackRate = (r) => { currentRate = r }
+  moviePlayer.getVideoData = () => ({ isLive })
+
+  const videoContainer = moviePlayer.appendChild(new El('div'))
+  videoContainer.className = 'html5-video-container'
+  const video = videoContainer.appendChild(new El('video'))
+  video.videoWidth = 1920
+  video.videoHeight = 1080
+  video.volume = 0.5
+  video.playbackRate = 1
+  video.paused = false
+  video.ended = false
+  video.currentSrc = 'blob:https://www.youtube.com/stream'
+  video.buffered = { length: 1, start: () => 0, end: () => 4 }
+  video.currentTime = 0
+
+  const rightControls = moviePlayer.appendChild(new El('div'))
+  rightControls.className = 'ytp-right-controls'
+  const sizeBtn = rightControls.appendChild(new El('button'))
+  sizeBtn.className = 'ytp-size-button ytp-button'
+
+  const progressBar = moviePlayer.appendChild(new El('div'))
+  progressBar.className = 'ytp-progress-bar'
+  progressBar.setAttribute('aria-valuenow', '125')
+
+  const titleLink = moviePlayer.appendChild(new El('a'))
+  titleLink.className = 'ytp-title-link'
+  titleLink.textContent = '😀'.repeat(150)
+
+  let gainNodeRef = null
+  class AudioContextMock {
+    constructor() { this.state = 'running'; this.destination = {} }
+    createGain() {
+      gainNodeRef = { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }
+      return gainNodeRef
+    }
+    createMediaElementSource() { return { connect: () => {}, disconnect: () => {} } }
+  }
+
+  const docListeners = new Map()
+  const doc = {
+    readyState: 'complete',
+    head,
+    body,
+    documentElement: htmlEl,
+    title: 'Test - YouTube',
+    createElement: (t) => {
+      const e = new El(t)
+      if (t === 'canvas') {
+        e.getContext = () => ({ drawImage: () => {} })
+        e.toBlob = (cb) => cb(new Blob())
+      }
+      return e
+    },
+    createElementNS: (_ns, t) => new El(t),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, [])
+      docListeners.get(type).push(fn)
+    },
+    removeEventListener: () => {},
+  }
+
+  class URLMock extends URL {
+    static createObjectURL() { return 'blob:https://www.youtube.com/shot' }
+    static revokeObjectURL() {}
+  }
+
+  const ytcfgStore = {
+    WEB_PLAYER_CONTEXT_CONFIGS: {
+      WEB_PLAYER_CONTEXT_CONFIG_ID_KEVLAR_WATCH: {
+        serializedExperimentFlags: 'foo=1&html5_max_live_dvr_window_plus_margin_secs=43200&bar=2',
+      },
+    },
+  }
+  const ytcfgMock = {
+    d: () => ytcfgStore,
+    set: () => {},
+  }
+
+  const win = {
+    document: doc,
+    location: {
+      href: 'https://www.youtube.com/watch?v=live123',
+      hostname: 'www.youtube.com',
+      origin: 'https://www.youtube.com',
+      pathname: '/watch',
+    },
+    AudioContext: AudioContextMock,
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    URL: URLMock,
+    navigator: {},
+    JSON: { parse: JSON.parse },
+    ytcfg: ytcfgMock,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+      prepareScreenshotDownload: async (filename, subfolder) => {
+        prepCalls.push({ filename, subfolder })
+        return { ok: true }
+      },
+    },
+  }
+  win.window = win
+  win.globalThis = win
+
+  const fakeTimers = createFakeTimers()
+  runScript('content/player-tweaks.js', {
+    ...win,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    Blob: class {},
+    console,
+    Date,
+  })
+
+  await flushMicrotasks()
+
+  // Root attrs & DVR unlock active
+  assert.equal(htmlEl.dataset.yttHideClutter, 'true')
+  assert.equal(htmlEl.dataset.yttShortsTweaks, 'true')
+  assert.match(
+    ytcfgStore.WEB_PLAYER_CONTEXT_CONFIGS.WEB_PLAYER_CONTEXT_CONFIG_ID_KEVLAR_WATCH.serializedExperimentFlags,
+    /html5_max_live_dvr_window_plus_margin_secs=604800/
+  )
+
+  const parsedWhenEnabled = win.JSON.parse(JSON.stringify({
+    videoDetails: { isLive: true, isLiveDvrEnabled: false },
+  }))
+  assert.equal(parsedWhenEnabled.videoDetails.isLiveDvrEnabled, true)
+
+  extCfg = { ...extCfg, dvrUnlockEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  const parsedWhenDisabled = win.JSON.parse(JSON.stringify({
+    videoDetails: { isLive: true, isLiveDvrEnabled: false },
+  }))
+  assert.equal(parsedWhenDisabled.videoDetails.isLiveDvrEnabled, false)
+
+  // Control buttons order: [live, speed, photo, size]
+  assert.deepEqual(
+    rightControls.children.map((c) => c.className),
+    [
+      'ytp-live-catchup-button ytp-button',
+      'ytp-speed-button ytp-button',
+      'ytp-photo-button ytp-button',
+      'ytp-size-button ytp-button',
+    ]
+  )
+
+  // Wheel volume + live maxVolumeGain updates
+  for (const fn of docListeners.get('wheel') || []) {
+    fn({
+      target: video,
+      deltaY: -100,
+      ctrlKey: false,
+      preventDefault: () => {},
+      stopImmediatePropagation: () => {},
+    })
+  }
+  assert.equal(currentVolume, 55)
+  assert.ok(gainNodeRef)
+  assert.ok(Math.abs(gainNodeRef.gain.value - 1.65) < 1e-9)
+
+  extCfg = { ...extCfg, maxVolumeGain: 2, hidePlayerClutter: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(htmlEl.dataset.yttHideClutter, 'false')
+  assert.ok(Math.abs(gainNodeRef.gain.value - 1.1) < 1e-9)
+
+  // Disabling wheelVolumeEnabled resets gain to 1
+  extCfg = { ...extCfg, wheelVolumeEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(gainNodeRef.gain.value, 1)
+
+  // Live catchup uses custom rate and stops when liveCatchupEnabled becomes false
+  extCfg = { ...extCfg, liveCatchupRate: 1.75, liveCatchupTargetBuffer: 0.5 }
+  for (const fn of cfgListeners) fn(extCfg)
+  const liveBtn = rightControls.querySelector('button.ytp-live-catchup-button')
+  liveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(currentRate, 1.75)
+
+  extCfg = { ...extCfg, liveCatchupEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(rightControls.querySelector('button.ytp-live-catchup-button'), null)
+  assert.equal(currentRate, 1)
+
+  // Screenshot preserves .png even on 150-emoji title and calls prepareScreenshotDownload
+  const photoBtn = rightControls.querySelector('button.ytp-photo-button')
+  photoBtn.dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(prepCalls.length, 1)
+  assert.equal(prepCalls[0].subfolder, 'ScreenShot')
+  assert.ok(prepCalls[0].filename.endsWith(' - 2m05s.png'))
+  assert.equal(downloadClicks.length, 1)
+  assert.equal(downloadClicks[0], prepCalls[0].filename)
+
+  // Master disable tears down injected buttons & floating bar
+  extCfg = { ...extCfg, playerEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.equal(rightControls.children.length, 1)
+  assert.equal(moviePlayer.querySelector('#yt-player-tweaks-float-bar'), null)
+})
+
+test('player-tweaks skips DOM injection at cold start when playerEnabled is false and gates YouTube Music', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG, playerEnabled: false }
+  const cfgListeners = new Set()
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = {}
+      this.listeners = new Map()
+      this.textContent = ''
+    }
+    get isConnected() { return Boolean(this._parent || this.tagName === 'html') }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    get nextElementSibling() {
+      const sibs = this._parent?.children
+      if (!sibs) return null
+      const i = sibs.indexOf(this)
+      return i >= 0 ? (sibs[i + 1] || null) : null
+    }
+    appendChild(c) { c._parent = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    insertBefore(c) { c._parent = this; this.children.push(c); return c }
+    remove() { if (this._parent) { this._parent.children = this._parent.children.filter((x) => x !== this); this._parent = null } }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k) }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    closest(sel) { return this.matches(sel) ? this : (this._parent?.closest?.(sel) || null) }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
+        if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const player = body.appendChild(new El('div'))
+  player.id = 'movie_player'
+  player.appendChild(new El('div')).className = 'html5-video-container'
+  const rightControls = player.appendChild(new El('div'))
+  rightControls.className = 'ytp-right-controls'
+  rightControls.appendChild(new El('button')).className = 'ytp-size-button'
+  player.appendChild(new El('div')).className = 'ytp-progress-bar'
+  player.appendChild(new El('video'))
+
+  const doc = {
+    readyState: 'complete',
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    querySelector: (s) => htmlEl.querySelector(s),
+    querySelectorAll: (s) => htmlEl.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  const win = {
+    document: doc,
+    location: { href: 'https://www.youtube.com/watch?v=x', hostname: 'www.youtube.com', origin: 'https://www.youtube.com', pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    JSON: { parse: JSON.parse },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+    },
+  }
+  win.window = win
+  win.globalThis = win
+  const fakeTimers = createFakeTimers()
+  runScript('content/player-tweaks.js', {
+    ...win,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+  })
+  await flushMicrotasks()
+
+  assert.equal(rightControls.children.length, 1)
+  assert.equal(head.querySelector('#ytt-player-tweaks-style').disabled, true)
+
+  extCfg = { ...extCfg, playerEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  await flushMicrotasks()
+  assert.equal(head.querySelector('#ytt-player-tweaks-style').disabled, false)
+  assert.equal(rightControls.children.length, 4)
+
+  // YouTube Music wheel volume gating
+  const mHtml = new El('html')
+  const mHead = mHtml.appendChild(new El('head'))
+  const mBody = mHtml.appendChild(new El('body'))
+  const volWrap = mBody.appendChild(new El('div'))
+  volWrap.className = 'ytMusicMiniPlayerVolumeWrapper'
+  const volTarget = volWrap.appendChild(new El('div'))
+  let musicVol = 40
+  const mPlayer = mBody.appendChild(new El('div'))
+  mPlayer.id = 'movie_player'
+  mPlayer.getVolume = () => musicVol
+  mPlayer.setVolume = (v) => { musicVol = v }
+  mPlayer.unMute = () => {}
+  mPlayer.appendChild(new El('video'))
+
+  const mDocListeners = new Map()
+  let mCfg = { ...configApi.DEFAULT_EXT_CONFIG, wheelVolumeEnabled: false }
+  const mWin = {
+    document: {
+      readyState: 'complete',
+      head: mHead,
+      body: mBody,
+      documentElement: mHtml,
+      createElement: (t) => new El(t),
+      querySelector: (s) => mHtml.querySelector(s),
+      querySelectorAll: (s) => mHtml.querySelectorAll(s),
+      addEventListener: (t, fn) => {
+        if (!mDocListeners.has(t)) mDocListeners.set(t, [])
+        mDocListeners.get(t).push(fn)
+      },
+    },
+    location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+    innerWidth: 1280,
+    innerHeight: 720,
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...mCfg }),
+      onConfigChange: () => () => {},
+    },
+  }
+  mWin.window = mWin
+  mWin.globalThis = mWin
+  runScript('content/player-tweaks.js', {
+    ...mWin,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    console,
+    Date,
+  })
+  for (const fn of mDocListeners.get('wheel') || []) {
+    fn({ target: volTarget, deltaY: -100, ctrlKey: false, preventDefault: () => {}, stopImmediatePropagation: () => {} })
+  }
+  assert.equal(musicVol, 40)
+  mCfg = { ...mCfg, wheelVolumeEnabled: true }
+  for (const fn of mDocListeners.get('wheel') || []) {
+    fn({ target: volTarget, deltaY: -100, ctrlKey: false, preventDefault: () => {}, stopImmediatePropagation: () => {} })
+  }
+  assert.equal(musicVol, 45)
+})
+
+// =========================================================================
+// 6. Idle scripts: live-clock, live-layout, auto-disable-subtitles, default-max-quality, channel-auto-pause
+// =========================================================================
+test('idle scripts support live config toggles, instant liveClockFormat updates, and ignore unrelated changes', async () => {
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.textContent = ''
+      this.paused = false
+    }
+    get isConnected() { return Boolean(this._parent || this.tagName === 'html') }
+    get parentElement() { return this._parent || null }
+    set parentElement(p) { this._parent = p }
+    get classList() {
+      const self = this
+      return {
+        contains: (name) => (self.className || '').split(/\s+/).includes(name),
+      }
+    }
+    appendChild(c) { c._parent = this; this.children.push(c); return c }
+    remove() { if (this._parent) { this._parent.children = this._parent.children.filter((x) => x !== this); this._parent = null } }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v) }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    removeEventListener(type, fn) { if (this.listeners.has(type)) this.listeners.set(type, this.listeners.get(type).filter((x) => x !== fn)) }
+    closest() { return null }
+    pause() { this.paused = true }
+    click() {}
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        p = p.replace(/:not\([^)]+\)/g, '')
+        if (!p || p === '*') return true
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
+        if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  // 6a. live-clock.js
+  let clockCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const clockListeners = new Set()
+  const cHtml = new El('html')
+  const cHead = cHtml.appendChild(new El('head'))
+  const cBody = cHtml.appendChild(new El('body'))
+  const bottom = cBody.appendChild(new El('div'))
+  bottom.className = 'ytp-chrome-bottom'
+  const timeContents = bottom.appendChild(new El('div'))
+  timeContents.className = 'ytp-time-contents'
+  bottom.appendChild(new El('div')).className = 'ytp-time-wrapper'
+  const pb = bottom.appendChild(new El('div'))
+  pb.className = 'ytp-progress-bar'
+  pb.setAttribute('aria-valuenow', '10')
+  const mf = cBody.appendChild(new El('div'))
+  mf.id = 'microformat'
+  const mfScript = mf.appendChild(new El('script'))
+  const startIso = new Date(2022, 9, 31, 6, 37, 0).toISOString()
+  const endIso = new Date(2022, 9, 31, 7, 37, 0).toISOString()
+  mfScript.textContent = JSON.stringify({
+    embedUrl: 'https://www.youtube.com/embed/vid1',
+    publication: { startDate: startIso, endDate: endIso },
+  })
+
+  const fakeTimers = createFakeTimers()
+  const clockWin = {
+    document: {
+      head: cHead,
+      body: cBody,
+      documentElement: cHtml,
+      createElement: (t) => new El(t),
+      querySelector: (s) => cHtml.querySelector(s),
+      querySelectorAll: (s) => cHtml.querySelectorAll(s),
+      addEventListener: () => {},
+    },
+    location: { href: 'https://www.youtube.com/watch?v=vid1', origin: 'https://www.youtube.com', pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    URL,
+    Intl,
+    Date,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...clockCfg }),
+      onConfigChange: (fn) => { clockListeners.add(fn); return () => clockListeners.delete(fn) },
+    },
+  }
+  clockWin.window = clockWin
+  runScript('content/live-clock.js', clockWin)
+  await flushMicrotasks()
+  const clockEl = cHtml.querySelector('#yt-live-clock-absolute')
+  assert.ok(clockEl)
+  assert.equal(clockEl.textContent, '(2022/10/31 06:37:10)')
+
+  clockCfg = { ...clockCfg, liveClockFormat: 4 }
+  for (const fn of clockListeners) fn(clockCfg)
+  assert.equal(clockEl.textContent, '(Mon 31/10/2022 06:37:10)')
+
+  clockCfg = { ...clockCfg, liveClockEnabled: false }
+  for (const fn of clockListeners) fn(clockCfg)
+  assert.equal(cHtml.querySelector('#yt-live-clock-absolute'), null)
+
+  clockCfg = { ...clockCfg, liveClockEnabled: true }
+  for (const fn of clockListeners) fn(clockCfg)
+  await flushMicrotasks()
+  assert.ok(cHtml.querySelector('#yt-live-clock-absolute'))
+
+  // 6b. live-layout.js
+  let layoutCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const layoutListeners = new Set()
+  const lHtml = new El('html')
+  const lHead = lHtml.appendChild(new El('head'))
+  const lBody = lHtml.appendChild(new El('body'))
+  const flexy = lBody.appendChild(new El('ytd-watch-flexy'))
+  flexy.theater = true
+  const mp = lBody.appendChild(new El('div'))
+  mp.id = 'movie_player'
+  mp.appendChild(new El('video'))
+  let resizeEvents = 0
+  const lWin = {
+    document: {
+      head: lHead,
+      body: lBody,
+      documentElement: lHtml,
+      fullscreenElement: null,
+      querySelector: (s) => lHtml.querySelector(s),
+      createElement: (t) => new El(t),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    location: { pathname: '/watch' },
+    innerWidth: 1600,
+    innerHeight: 900,
+    scrollY: 0,
+    scrollTo: () => {},
+    screen: { availWidth: 1920 },
+    getComputedStyle: () => ({ display: 'none', visibility: 'hidden' }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    Event: class { constructor(t) { this.type = t } },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: (e) => { if (e.type === 'resize') resizeEvents++ },
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...layoutCfg }),
+      onConfigChange: (fn) => { layoutListeners.add(fn); return () => layoutListeners.delete(fn) },
+    },
+  }
+  lWin.window = lWin
+  runScript('content/live-layout.js', lWin)
+  await flushMicrotasks()
+  assert.ok(lHead.querySelector('#yt-theater-fill'))
+
+  layoutCfg = { ...layoutCfg, liveLayoutEnabled: false }
+  for (const fn of layoutListeners) fn(layoutCfg)
+  assert.equal(lHead.querySelector('#yt-theater-fill'), null)
+  assert.ok(resizeEvents >= 1)
+
+  // 6c. auto-disable-subtitles.js ignores unrelated changes after manual re-enable
+  let subCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const subListeners = new Set()
+  let subtitlesOn = true
+  let toggleCount = 0
+  const sHtml = new El('html')
+  const sPlayer = sHtml.appendChild(new El('div'))
+  sPlayer.id = 'movie_player'
+  sPlayer.isSubtitlesOn = () => subtitlesOn
+  sPlayer.toggleSubtitles = () => { subtitlesOn = !subtitlesOn; toggleCount++ }
+  runScript('content/auto-disable-subtitles.js', {
+    window: {},
+    document: {
+      documentElement: sHtml,
+      querySelector: (s) => sHtml.querySelector(s),
+      addEventListener: () => {},
+    },
+    location: { pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...subCfg }),
+      onConfigChange: (fn) => { subListeners.add(fn); return () => subListeners.delete(fn) },
+    },
+  })
+  await flushMicrotasks()
+  assert.equal(subtitlesOn, false)
+  assert.equal(toggleCount, 1)
+
+  // User manually turns subtitles back on; unrelated config change does not re-disable
+  subtitlesOn = true
+  subCfg = { ...subCfg, maxVolumeGain: 4 }
+  for (const fn of subListeners) fn(subCfg)
+  await flushMicrotasks()
+  assert.equal(subtitlesOn, true)
+  assert.equal(toggleCount, 1)
+
+  // 6d. default-max-quality.js
+  let qCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const qListeners = new Set()
+  let appliedQ = []
+  const qHtml = new El('html')
+  const qPlayer = qHtml.appendChild(new El('div'))
+  qPlayer.id = 'movie_player'
+  qPlayer.getAvailableQualityLevels = () => ['hd2160', 'hd1080']
+  qPlayer.setPlaybackQualityRange = (q) => appliedQ.push(q)
+  runScript('content/default-max-quality.js', {
+    window: {},
+    document: {
+      documentElement: qHtml,
+      querySelector: (s) => qHtml.querySelector(s),
+      addEventListener: () => {},
+    },
+    location: { pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...qCfg }),
+      onConfigChange: (fn) => { qListeners.add(fn); return () => qListeners.delete(fn) },
+    },
+  })
+  await flushMicrotasks()
+  assert.deepEqual(appliedQ, ['hd2160'])
+  qCfg = { ...qCfg, maxVolumeGain: 2 }
+  for (const fn of qListeners) fn(qCfg)
+  await flushMicrotasks()
+  assert.deepEqual(appliedQ, ['hd2160'])
+
+  // 6e. channel-auto-pause.js
+  let pCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const pListeners = new Set()
+  const pHtml = new El('html')
+  const browse = pHtml.appendChild(new El('ytd-browse'))
+  const chVideo = browse.appendChild(new El('video'))
+  chVideo.paused = false
+  runScript('content/channel-auto-pause.js', {
+    window: {},
+    document: {
+      documentElement: pHtml,
+      querySelector: (s) => pHtml.querySelector(s),
+      addEventListener: () => {},
+    },
+    location: { pathname: '/@testchannel' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...pCfg }),
+      onConfigChange: (fn) => { pListeners.add(fn); return () => pListeners.delete(fn) },
+    },
+  })
+  await flushMicrotasks()
+  assert.equal(chVideo.paused, true)
+})
+
+// =========================================================================
+// 7. content/chat-tweaks.js
+// =========================================================================
+test('chat-tweaks gates styles, UI mounts, and storage sync cleanly with deterministic clock', async () => {
+  let extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const cfgListeners = new Set()
+  const syncListeners = new Set()
+  const savedCalls = { chatSettings: [], supportFilter: [], targetProfiles: [] }
+  let nowPerf = 1000
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.disabled = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollTop = 0
+      this.scrollHeight = 100
+      this.clientHeight = 100
+      this.inert = false
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === doc || cur === htmlEl) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() {
+      return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children]
+    }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => {
+          const s = set()
+          const next = force === undefined ? !s.has(n) : !!force
+          if (next) s.add(n); else s.delete(n)
+          commit(s)
+          return next
+        },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) {
+        el.remove?.()
+        el.parentElement = this.parentElement
+        sibs.splice(idx + 1, 0, el)
+      } else if (pos === 'beforebegin' && idx >= 0) {
+        el.remove?.()
+        el.parentElement = this.parentElement
+        sibs.splice(idx, 0, el)
+      }
+      return el
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((x) => x !== this)
+        this.parentElement = null
+      }
+    }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    removeEventListener() {}
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 500, bottom: 500 } }
+    getClientRects() { return [this.getBoundingClientRect()] }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        const tagClass = p.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
+        if (tagClass) return el.tagName === tagClass[1].toLowerCase() && (el.className || '').split(/\s+/).includes(tagClass[2])
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const app = body.appendChild(new El('yt-live-chat-app'))
+  const renderer = app.appendChild(new El('yt-live-chat-renderer'))
+  const header = renderer.appendChild(new El('yt-live-chat-header-renderer'))
+  const headerActions = header.appendChild(new El('div'))
+  const contextMenu = headerActions.appendChild(new El('div'))
+  contextMenu.id = 'live-chat-header-context-menu'
+  const closeBtn = headerActions.appendChild(new El('div'))
+  closeBtn.id = 'close-button'
+  closeBtn.appendChild(new El('button'))
+  const itemList = renderer.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scroller = itemList.appendChild(new El('div'))
+  scroller.id = 'item-scroller'
+  const items = scroller.appendChild(new El('div'))
+  items.id = 'items'
+  const showMore = itemList.appendChild(new El('div'))
+  showMore.id = 'show-more'
+
+  const msgLine = items.appendChild(new El('yt-live-chat-text-message-renderer'))
+  const authorName = msgLine.appendChild(new El('span'))
+  authorName.id = 'author-name'
+  authorName.textContent = '@alice'
+  const msgBody = msgLine.appendChild(new El('span'))
+  msgBody.id = 'message'
+  msgBody.textContent = 'hi'
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => htmlEl.querySelector(s),
+    querySelectorAll: (s) => htmlEl.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+
+  const win = {
+    document: doc,
+    location: { href: 'https://www.youtube.com/live_chat?v=abc', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=abc' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['@synced_user'] },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: (fn) => { cfgListeners.add(fn); return () => cfgListeners.delete(fn) },
+      onStorageSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
+      saveChatSettings: (v) => savedCalls.chatSettings.push(v),
+      saveSupportFilter: (v) => savedCalls.supportFilter.push(v),
+      saveTargetProfiles: (v) => savedCalls.targetProfiles.push(v),
+    },
+  }
+  win.window = win
+  win.globalThis = win
+
+  const fakeTimers = createFakeTimers()
+  runScript('content/chat-tweaks.js', {
+    ...win,
+    performance: { now: () => nowPerf },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+  })
+
+  // Style elements mounted and active; buttons mounted in [contextMenu, filter, sc, reload, close] order
+  const chatStyles = head.querySelectorAll('style')
+  assert.equal(chatStyles.length, 3)
+  assert.ok(chatStyles.every((s) => s.disabled === false))
+  assert.deepEqual(
+    headerActions.children.map((c) => c.id),
+    [
+      'live-chat-header-context-menu',
+      'yt-chat-tweaks-filter-button',
+      'yt-chat-tweaks-sc-button',
+      'yt-chat-tweaks-reload-button',
+      'close-button',
+    ]
+  )
+  assert.equal(authorName.getAttribute('role'), 'button')
+  assert.equal(doc.querySelector('.ytcf-mode-include').textContent, '＋ 包含（1）')
+
+  // Toggling verified role persists via __youtubeTweaksExt.saveChatSettings
+  const verifiedToggle = doc.querySelector('[name="verified"]')
+  verifiedToggle.checked = false
+  verifiedToggle.dispatchEvent({ type: 'change' })
+  assert.equal(savedCalls.chatSettings.length, 1)
+  assert.equal(savedCalls.chatSettings[0].verified, false)
+
+  // Unrelated config change does not unmount or disrupt header buttons
+  extCfg = { ...extCfg, maxVolumeGain: 4 }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.ok(doc.querySelector('#yt-chat-tweaks-filter-button'))
+
+  // Disabling chatEnabled removes injected buttons/panel, disables styles, and strips author role
+  extCfg = { ...extCfg, chatEnabled: false }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.ok(chatStyles.every((s) => s.disabled === true))
+  assert.equal(doc.querySelector('#yt-chat-tweaks-filter-button'), null)
+  assert.equal(doc.querySelector('#yt-chat-tweaks-sc-button'), null)
+  assert.equal(doc.querySelector('#yt-chat-tweaks-reload-button'), null)
+  assert.equal(doc.querySelector('.ytcf-panel'), null)
+  assert.equal(authorName.getAttribute('role'), null)
+
+  // Re-enabling restores buttons cleanly in order
+  extCfg = { ...extCfg, chatEnabled: true }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.ok(chatStyles.every((s) => s.disabled === false))
+  assert.deepEqual(
+    headerActions.children.map((c) => c.id),
+    [
+      'live-chat-header-context-menu',
+      'yt-chat-tweaks-filter-button',
+      'yt-chat-tweaks-sc-button',
+      'yt-chat-tweaks-reload-button',
+      'close-button',
+    ]
+  )
+})
+
+// =========================================================================
+// 8. popup/popup.js
+// =========================================================================
+test('youtube-extension popup hydrates settings, disables dependencies, locks during load, and preserves lists on reset', async () => {
+  const chrome = createChromeMock({
+    syncInitial: {
+      [configApi.STORAGE_KEYS.extConfig]: {
+        ...configApi.DEFAULT_EXT_CONFIG,
+        maxVolumeGain: 2.5,
+        liveClockFormat: 3,
+      },
+      [configApi.STORAGE_KEYS.chatSettings]: {
+        ...configApi.DEFAULT_CHAT_SETTINGS,
+        users: ['@alice', '@bob'],
+        excludedUsers: ['@troll'],
+      },
+    },
+    localInitial: {
+      [configApi.STORAGE_KEYS.targetProfiles]: {
+        '@alice': { channelId: 'UCaaaaaaaaaaaaaaaaaaaaaa', handle: '@Alice', name: 'Alice' },
+      },
+      [configApi.STORAGE_KEYS.migrationMeta]: {
+        migratedFromLocalStorage: true,
+        migratedAt: 1000,
+        migratedKeys: ['chatSettings'],
+      },
+    },
+  })
+
+  let releaseSyncGet
+  const origSyncGet = chrome.storage.sync.get
+  chrome.storage.sync.get = (keys) => new Promise((resolve) => {
+    releaseSyncGet = () => resolve(origSyncGet(keys))
+  })
+
+  const elements = new Map()
+  const makeEl = (tag, id, extra = {}) => {
+    const listeners = new Map()
+    const el = {
+      tagName: tag,
+      id,
+      checked: false,
+      disabled: false,
+      hidden: false,
+      value: '',
+      textContent: '',
+      options: extra.options || [],
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, [])
+        listeners.get(type).push(fn)
+      },
+      dispatchEvent: async (evt) => {
+        if (el.disabled) return
+        for (const fn of listeners.get(evt.type) || []) await fn(evt)
+      },
+      ...extra,
+    }
+    elements.set(id, el)
+    return el
+  }
+
+  const formEl = makeEl('form', 'settings-form')
+  makeEl('span', 'ext-version')
+  makeEl('span', 'sync-badge', { hidden: true })
+  makeEl('p', 'status')
+  makeEl('p', 'synced-summary')
+
+  const playerEnabled = makeEl('input', 'player-enabled')
+  const playerOptions = makeEl('fieldset', 'player-options')
+  makeEl('input', 'dvr-unlock-enabled')
+  makeEl('input', 'hide-player-clutter')
+  makeEl('input', 'shorts-tweaks-enabled')
+  const wheelVolume = makeEl('input', 'wheel-volume-enabled')
+  const maxVolumeGain = makeEl('input', 'max-volume-gain', { value: '3' })
+  const maxVolumeGainOut = makeEl('output', 'max-volume-gain-output')
+  makeEl('input', 'speed-button-enabled')
+  const screenshotEnabled = makeEl('input', 'screenshot-enabled')
+  const screenshotUseSub = makeEl('input', 'screenshot-use-subfolder')
+  const screenshotSubfolder = makeEl('input', 'screenshot-subfolder', { value: 'ScreenShot' })
+  const liveCatchupEnabled = makeEl('input', 'live-catchup-enabled')
+  const liveCatchupRate = makeEl('input', 'live-catchup-rate', { value: '1.5' })
+  makeEl('output', 'live-catchup-rate-output')
+  const liveCatchupBuffer = makeEl('input', 'live-catchup-target-buffer', { value: '0.5' })
+  makeEl('output', 'live-catchup-target-buffer-output')
+
+  makeEl('input', 'auto-disable-subtitles-enabled')
+  makeEl('input', 'default-max-quality-enabled')
+  makeEl('input', 'channel-auto-pause-enabled')
+  makeEl('input', 'live-layout-enabled')
+  const liveClockEnabled = makeEl('input', 'live-clock-enabled')
+  const liveClockFormat = makeEl('select', 'live-clock-format', {
+    options: [1, 2, 3, 4, 5, 6].map((v) => ({ value: String(v), textContent: '' })),
+  })
+  const chatEnabled = makeEl('input', 'chat-enabled')
+  const resetBtn = makeEl('button', 'reset-btn')
+
+  const doc = {
+    readyState: 'loading',
+    activeElement: null,
+    addEventListener: () => {},
+    getElementById: (id) => elements.get(id) || null,
+  }
+
+  const fakeTimers = createFakeTimers()
+  const ctx = runScript('popup/popup.js', {
+    chrome,
+    document: doc,
+    __YOUTUBE_TWEAKS_CONFIG__: configApi,
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    module: { exports: {} },
+  })
+
+  const initPromise1 = ctx.module.exports.initPopup(doc)
+  const initPromise2 = ctx.module.exports.initPopup(doc)
+
+  // Locked before load completes
+  assert.equal(playerEnabled.disabled, true)
+  assert.equal(chatEnabled.disabled, true)
+  assert.equal(playerOptions.disabled, true)
+  assert.equal(resetBtn.disabled, true)
+  await resetBtn.dispatchEvent({ type: 'click' })
+
+  releaseSyncGet()
+  const [ctrl1, ctrl2] = await Promise.all([initPromise1, initPromise2])
+  assert.equal(ctrl1, ctrl2)
+  assert.equal(playerEnabled.disabled, false)
+  assert.equal(resetBtn.disabled, false)
+
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.0')
+  assert.equal(elements.get('sync-badge').hidden, false)
+  assert.equal(elements.get('sync-badge').textContent, '已自動遷移舊資料')
+  assert.equal(maxVolumeGain.value, '2.5')
+  assert.equal(maxVolumeGainOut.textContent, '2.5×（250%）')
+  assert.equal(liveClockFormat.value, '3')
+  assert.equal(
+    elements.get('synced-summary').textContent,
+    '已同步：包含 2 · 排除 1 · 已快取頻道 1'
+  )
+
+  // Dependent disabled states
+  wheelVolume.checked = false
+  await wheelVolume.dispatchEvent({ type: 'change' })
+  assert.equal(maxVolumeGain.disabled, true)
+
+  screenshotEnabled.checked = false
+  await screenshotEnabled.dispatchEvent({ type: 'change' })
+  assert.equal(screenshotUseSub.disabled, true)
+  assert.equal(screenshotSubfolder.disabled, true)
+
+  liveCatchupEnabled.checked = false
+  await liveCatchupEnabled.dispatchEvent({ type: 'change' })
+  assert.equal(liveCatchupRate.disabled, true)
+  assert.equal(liveCatchupBuffer.disabled, true)
+
+  liveClockEnabled.checked = false
+  await liveClockEnabled.dispatchEvent({ type: 'change' })
+  assert.equal(liveClockFormat.disabled, true)
+
+  playerEnabled.checked = false
+  await playerEnabled.dispatchEvent({ type: 'change' })
+  assert.equal(playerOptions.disabled, true)
+  assert.equal(chrome.storage.sync._store.get('extConfig').playerEnabled, false)
+
+  // Form submit prevents navigation
+  let prevented = false
+  await formEl.dispatchEvent({ type: 'submit', preventDefault: () => { prevented = true } })
+  assert.equal(prevented, true)
+
+  // Reset restores extConfig defaults while preserving chat lists and target profiles
+  await resetBtn.dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(chrome.storage.sync._store.get('extConfig').playerEnabled, true)
+  assert.equal(chrome.storage.sync._store.get('extConfig').liveClockFormat, 1)
+  assert.deepEqual(chrome.storage.sync._store.get('chatSettings').users, ['@alice', '@bob'])
+  assert.ok(chrome.storage.local._store.get('targetProfiles')['@alice'])
+})

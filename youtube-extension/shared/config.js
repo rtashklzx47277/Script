@@ -1,0 +1,382 @@
+;(() => {
+  'use strict'
+
+  const BRIDGE_CHANNEL = 'youtube-tweaks-bridge-v1'
+  const BRIDGE_DIR_TO_MAIN = 'to-main'
+  const BRIDGE_DIR_TO_BRIDGE = 'to-bridge'
+
+  const LOCAL_STORAGE_KEYS = Object.freeze({
+    extConfig: 'youtube-tweaks-ext-config-v1',
+    chatSettings: 'youtube-live-chat-tweaks-settings-v1',
+    supportFilter: 'youtube-live-chat-tweaks-support-filter-v1',
+    targetProfiles: 'youtube-live-chat-tweaks-target-profiles-v1',
+  })
+
+  const STORAGE_KEYS = Object.freeze({
+    extConfig: 'extConfig',
+    extConfigFallback: 'extConfigFallback',
+    chatSettings: 'chatSettings',
+    chatSettingsFallback: 'chatSettingsFallback',
+    supportFilter: 'supportFilter',
+    supportFilterFallback: 'supportFilterFallback',
+    targetProfiles: 'targetProfiles',
+    migrationMeta: 'migrationMeta',
+  })
+
+  const SESSION_KEYS = Object.freeze({
+    pendingScreenshots: 'pendingScreenshots',
+  })
+
+  const MAX_TARGET_PROFILES = 200
+  const SC_COLOR_KEYS = Object.freeze(['blue', 'cyan', 'green', 'yellow', 'orange', 'magenta', 'red'])
+
+  const DEFAULT_EXT_CONFIG = Object.freeze({
+    playerEnabled: true,
+    dvrUnlockEnabled: true,
+    hidePlayerClutter: true,
+    shortsTweaksEnabled: true,
+    wheelVolumeEnabled: true,
+    maxVolumeGain: 3,
+    speedButtonEnabled: true,
+    screenshotEnabled: true,
+    screenshotUseSubfolder: true,
+    screenshotSubfolder: 'ScreenShot',
+    liveCatchupEnabled: true,
+    liveCatchupRate: 1.5,
+    liveCatchupTargetBuffer: 0.5,
+    autoDisableSubtitlesEnabled: true,
+    defaultMaxQualityEnabled: true,
+    channelAutoPauseEnabled: true,
+    liveLayoutEnabled: true,
+    liveClockEnabled: true,
+    liveClockFormat: 1,
+    chatEnabled: true,
+  })
+
+  const DEFAULT_CHAT_SETTINGS = Object.freeze({
+    moderators: true,
+    broadcaster: true,
+    verified: true,
+    users: [],
+    excludedUsers: [],
+  })
+
+  const DEFAULT_SUPPORT_FILTER = Object.freeze({
+    membership: true,
+    milestone: true,
+    membershipGift: true,
+    gift: true,
+    colors: Object.freeze({
+      blue: true,
+      cyan: true,
+      green: true,
+      yellow: true,
+      orange: true,
+      magenta: true,
+      red: true,
+    }),
+  })
+
+  const WEEK_SHORT_FORMAT = new Intl.DateTimeFormat('en-US', { weekday: 'short' })
+  const WEEK_FULL_FORMAT = new Intl.DateTimeFormat('en-US', { weekday: 'long' })
+  const MONTH_FULL_FORMAT = new Intl.DateTimeFormat('en-US', { month: 'long' })
+
+  const clampNumber = (value, min, max, fallback, decimals = null) => {
+    const num = Number(value)
+    if (!Number.isFinite(num)) return fallback
+    const clamped = Math.min(max, Math.max(min, num))
+    if (typeof decimals === 'number') {
+      const factor = 10 ** decimals
+      return Math.round(clamped * factor) / factor
+    }
+    return clamped
+  }
+
+  const sanitizeSubfolder = (raw, fallback = '') => {
+    if (raw === undefined || raw === null) return fallback
+    const text = String(raw).replace(/\\/g, '/')
+    const segments = []
+    for (const part of text.split('/')) {
+      const cleaned = part
+        .replace(/[\x00-\x1f\x7f<>:"|?*]/g, '')
+        .replace(/^[.\s]+|[.\s]+$/g, '')
+      if (!cleaned || cleaned === '.' || cleaned === '..') continue
+      segments.push(cleaned)
+    }
+    if (!segments.length) return ''
+    let joined = segments.join('/')
+    if (joined.length > 64) {
+      joined = joined.slice(0, 64).replace(/\/+$/g, '').replace(/[.\s]+$/g, '')
+    }
+    return joined
+  }
+
+  const sanitizeFilename = (raw) => {
+    if (typeof raw !== 'string') return ''
+    const base = raw.split(/[/\\]/).pop() || ''
+    const cleaned = base
+      .replace(/[\x00-\x1f\x7f<>:"|?*]/g, '')
+      .replace(/^[.\s]+|[.\s]+$/g, '')
+    if (!cleaned || cleaned === '.' || cleaned === '..') return ''
+    if (!/\.png$/i.test(cleaned)) return ''
+    const stem = cleaned.slice(0, -4).replace(/[.\s]+$/g, '')
+    if (!stem || stem === '.' || stem === '..') return ''
+    const truncatedStem = [...stem].slice(0, 150).join('').replace(/[.\s]+$/g, '')
+    if (!truncatedStem || truncatedStem === '.' || truncatedStem === '..') return ''
+    return `${truncatedStem}.png`
+  }
+
+  const normalizeExtConfig = (raw) => {
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    const subfolder = src.screenshotSubfolder === undefined || src.screenshotSubfolder === null
+      ? DEFAULT_EXT_CONFIG.screenshotSubfolder
+      : sanitizeSubfolder(src.screenshotSubfolder, '')
+    const rawFormat = Number(src.liveClockFormat)
+    const liveClockFormat = Number.isInteger(rawFormat) && rawFormat >= 1 && rawFormat <= 6
+      ? rawFormat
+      : DEFAULT_EXT_CONFIG.liveClockFormat
+    return {
+      playerEnabled: src.playerEnabled !== false,
+      dvrUnlockEnabled: src.dvrUnlockEnabled !== false,
+      hidePlayerClutter: src.hidePlayerClutter !== false,
+      shortsTweaksEnabled: src.shortsTweaksEnabled !== false,
+      wheelVolumeEnabled: src.wheelVolumeEnabled !== false,
+      maxVolumeGain: clampNumber(src.maxVolumeGain, 1, 5, DEFAULT_EXT_CONFIG.maxVolumeGain, 1),
+      speedButtonEnabled: src.speedButtonEnabled !== false,
+      screenshotEnabled: src.screenshotEnabled !== false,
+      screenshotUseSubfolder: src.screenshotUseSubfolder !== false,
+      screenshotSubfolder: subfolder,
+      liveCatchupEnabled: src.liveCatchupEnabled !== false,
+      liveCatchupRate: clampNumber(src.liveCatchupRate, 1.1, 2.0, DEFAULT_EXT_CONFIG.liveCatchupRate, 2),
+      liveCatchupTargetBuffer: clampNumber(
+        src.liveCatchupTargetBuffer,
+        0.2,
+        3.0,
+        DEFAULT_EXT_CONFIG.liveCatchupTargetBuffer,
+        1
+      ),
+      autoDisableSubtitlesEnabled: src.autoDisableSubtitlesEnabled !== false,
+      defaultMaxQualityEnabled: src.defaultMaxQualityEnabled !== false,
+      channelAutoPauseEnabled: src.channelAutoPauseEnabled !== false,
+      liveLayoutEnabled: src.liveLayoutEnabled !== false,
+      liveClockEnabled: src.liveClockEnabled !== false,
+      liveClockFormat,
+      chatEnabled: src.chatEnabled !== false,
+    }
+  }
+
+  const normalizeAccount = (input) => {
+    const raw = String(input || '').trim().normalize('NFC')
+    if (!raw) return ''
+    if (/^UC[\w-]{22}$/.test(raw)) return raw
+    if (/^https?:\/\//i.test(raw)) {
+      try {
+        const url = new URL(raw)
+        if (!/^(www\.)?youtube\.com$/i.test(url.hostname)) return ''
+        const id = url.pathname.match(/^\/channel\/(UC[\w-]{22})(?:\/|$)/)?.[1]
+        if (id) return id
+        const handleMatch = url.pathname.match(/^\/(@[^/]+)(?:\/|$)/)?.[1]
+        return handleMatch ? normalizeAccount(decodeURIComponent(handleMatch)) : ''
+      } catch (_) {
+        return ''
+      }
+    }
+    const handle = raw.replace(/^@/, '').toLowerCase()
+    return /^[^\s@/\\,，;；?#&]{1,100}$/u.test(handle) ? `@${handle}` : ''
+  }
+
+  const normalizeUsers = (value) => {
+    const items = Array.isArray(value)
+      ? value
+      : String(value || '').split(/[\s,，;；]+/)
+    return [...new Set(items.map(normalizeAccount).filter(Boolean))]
+  }
+
+  const normalizeChatSettings = (raw) => {
+    const stored = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    const flat =
+      typeof stored.moderators === 'boolean' ||
+      typeof stored.broadcaster === 'boolean' ||
+      typeof stored.verified === 'boolean' ||
+      Array.isArray(stored.users) ||
+      Array.isArray(stored.excludedUsers)
+
+    if (flat) {
+      return {
+        moderators: stored.moderators !== false,
+        broadcaster: stored.broadcaster !== false,
+        verified: stored.verified !== false,
+        users: normalizeUsers(Array.isArray(stored.users) ? stored.users : ''),
+        excludedUsers: normalizeUsers(Array.isArray(stored.excludedUsers) ? stored.excludedUsers : ''),
+      }
+    }
+
+    const entries = Object.entries(stored).filter(
+      ([, entry]) => entry && typeof entry === 'object' && !Array.isArray(entry)
+    )
+    if (!entries.length) {
+      return {
+        ...DEFAULT_CHAT_SETTINGS,
+        users: [],
+        excludedUsers: [],
+      }
+    }
+
+    let moderators
+    let broadcaster
+    let verified
+    const users = []
+    const excludedUsers = []
+    for (const [key, entry] of entries) {
+      if (key !== '@global') {
+        if (typeof moderators !== 'boolean' && typeof entry.moderators === 'boolean') moderators = entry.moderators
+        if (typeof broadcaster !== 'boolean' && typeof entry.broadcaster === 'boolean') broadcaster = entry.broadcaster
+        if (typeof verified !== 'boolean' && typeof entry.verified === 'boolean') verified = entry.verified
+      }
+      if (Array.isArray(entry.users)) users.push(...entry.users)
+      if (Array.isArray(entry.globalUsers)) users.push(...entry.globalUsers)
+      if (Array.isArray(entry.excludedUsers)) excludedUsers.push(...entry.excludedUsers)
+      if (Array.isArray(entry.globalExcludedUsers)) excludedUsers.push(...entry.globalExcludedUsers)
+    }
+    const legacyGlobal =
+      stored['@global'] && typeof stored['@global'] === 'object' ? stored['@global'] : null
+    if (typeof moderators !== 'boolean' && typeof legacyGlobal?.moderators === 'boolean') {
+      moderators = legacyGlobal.moderators
+    }
+    if (typeof broadcaster !== 'boolean' && typeof legacyGlobal?.broadcaster === 'boolean') {
+      broadcaster = legacyGlobal.broadcaster
+    }
+    if (typeof verified !== 'boolean' && typeof legacyGlobal?.verified === 'boolean') {
+      verified = legacyGlobal.verified
+    }
+
+    return {
+      moderators: moderators !== false,
+      broadcaster: broadcaster !== false,
+      verified: verified !== false,
+      users: normalizeUsers(users),
+      excludedUsers: normalizeUsers(excludedUsers),
+    }
+  }
+
+  const normalizeSupportFilter = (raw) => {
+    const colors = Object.fromEntries(SC_COLOR_KEYS.map((key) => [key, true]))
+    const filter = {
+      membership: true,
+      milestone: true,
+      membershipGift: true,
+      gift: true,
+      colors,
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return filter
+    filter.membership = raw.membership !== false
+    filter.milestone = raw.milestone !== false
+    filter.membershipGift = raw.membershipGift !== false
+    filter.gift = raw.gift !== false
+    if (raw.colors && typeof raw.colors === 'object' && !Array.isArray(raw.colors)) {
+      for (const key of SC_COLOR_KEYS) {
+        colors[key] = raw.colors[key] !== false
+      }
+    }
+    return filter
+  }
+
+  const displayHandle = (value) =>
+    typeof value === 'string' && value.trim().startsWith('@') && normalizeAccount(value)
+      ? value.trim()
+      : ''
+
+  const normalizeTargetProfiles = (raw, activeUsers = []) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const activeSet = new Set(normalizeUsers(activeUsers))
+    const entries = []
+    const seen = new Set()
+
+    for (const [rawKey, entry] of Object.entries(raw)) {
+      const key = normalizeAccount(rawKey)
+      if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const channelId =
+        typeof entry.channelId === 'string' && /^UC[\w-]{22}$/.test(entry.channelId)
+          ? entry.channelId
+          : ''
+      const handle = displayHandle(entry.handle) || ''
+      const name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 200) : ''
+      if (!channelId && !handle && !name) continue
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push([key, { channelId, handle, name }])
+    }
+
+    if (entries.length > MAX_TARGET_PROFILES) {
+      let overflow = entries.length - MAX_TARGET_PROFILES
+      const filtered = []
+      for (const item of entries) {
+        if (overflow > 0 && !activeSet.has(item[0])) {
+          overflow--
+          continue
+        }
+        filtered.push(item)
+      }
+      while (filtered.length > MAX_TARGET_PROFILES) {
+        filtered.shift()
+      }
+      return Object.fromEntries(filtered)
+    }
+
+    return Object.fromEntries(entries)
+  }
+
+  const twoDigit = (num) => String(num).padStart(2, '0')
+
+  const formatLiveClockPreview = (format, date = new Date(2022, 9, 31, 6, 37, 10)) => {
+    const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date(2022, 9, 31, 6, 37, 10)
+    const year = d.getFullYear()
+    const month = twoDigit(d.getMonth() + 1)
+    const day = twoDigit(d.getDate())
+    const time = `${twoDigit(d.getHours())}:${twoDigit(d.getMinutes())}:${twoDigit(d.getSeconds())}`
+
+    switch (Number(format)) {
+      case 2:
+        return `${month}/${day}/${year} ${time}`
+      case 3:
+        return `${day}/${month}/${year} ${time}`
+      case 4:
+        return `${WEEK_SHORT_FORMAT.format(d)} ${day}/${month}/${year} ${time}`
+      case 5:
+        return `${WEEK_FULL_FORMAT.format(d)} ${day}/${month}/${year} ${time}`
+      case 6:
+        return `${WEEK_FULL_FORMAT.format(d)} ${day} ${MONTH_FULL_FORMAT.format(d)} ${year} ${time}`
+      case 1:
+      default:
+        return `${year}/${month}/${day} ${time}`
+    }
+  }
+
+  const api = Object.freeze({
+    BRIDGE_CHANNEL,
+    BRIDGE_DIR_TO_MAIN,
+    BRIDGE_DIR_TO_BRIDGE,
+    LOCAL_STORAGE_KEYS,
+    STORAGE_KEYS,
+    SESSION_KEYS,
+    MAX_TARGET_PROFILES,
+    SC_COLOR_KEYS,
+    DEFAULT_EXT_CONFIG,
+    DEFAULT_CHAT_SETTINGS,
+    DEFAULT_SUPPORT_FILTER,
+    sanitizeSubfolder,
+    sanitizeFilename,
+    normalizeExtConfig,
+    normalizeAccount,
+    normalizeUsers,
+    normalizeChatSettings,
+    normalizeSupportFilter,
+    normalizeTargetProfiles,
+    formatLiveClockPreview,
+  })
+
+  globalThis.__YOUTUBE_TWEAKS_CONFIG__ = api
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api
+  }
+})()
