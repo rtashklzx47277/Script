@@ -1834,7 +1834,7 @@
     const vodMeta = vodLine ? readVodMeta(line, user, fiber) : null
     const id = getLineMessageId(line, user, fiber) || vodMeta?.id || ''
     const rawReply = fiberMsg?.reply && typeof fiberMsg.reply === 'object' ? fiberMsg.reply : null
-    const domReply = vodLine ? null : readDomReply(line, authorContainer, body)
+    const domReply = vodLine || (fiberMsg && !rawReply && 'reply' in fiberMsg) ? null : readDomReply(line, authorContainer, body)
     let reply = null
     if (!vodLine && (rawReply || domReply)) {
       const parentId = String(rawReply?.parentMsgId || domReply?.parentId || '').trim()
@@ -3419,6 +3419,15 @@
   }
 
   notifyCommunityIntegrityReady = () => {
+    if (pinnedNeedsIntegrity && !pinnedGqlInflight && isChatEnabled() && !document.hidden) {
+      const now = Date.now()
+      if (now - pinnedLastIntegrityRetryAt >= COMMUNITY_RETRY_COOLDOWN_MS) {
+        pinnedLastIntegrityRetryAt = now
+        pinnedGqlLastErrorAt = 0
+        pinnedNeedsIntegrity = false
+        schedulePinnedStreamersSync()
+      }
+    }
     if (!mounted || document.hidden) return
     const channel = mounted.history?.channel
     if (!channel || channel.startsWith('vod:') || !(mounted.history.settings?.watchUsers?.length > 0)) return
@@ -3905,10 +3914,9 @@
     }, 2000)
   }
 
-  const extractEmoteFromElement = node => {
-    if (!node || node.nodeType !== 1) return null
-    const btn = node.closest?.('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]')
-    if (!btn || btn.closest?.('.ttc-fav-emotes, [role="tablist"], .emote-picker__tabs, .emote-picker__header')) return null
+  const extractEmoteMetaFromButton = btn => {
+    if (!btn || btn.nodeType !== 1) return null
+    if (btn.closest?.('.ttc-fav-emotes, [role="tablist"], .emote-picker__tabs, .emote-picker__header')) return null
     const img = btn.tagName?.toLowerCase() === 'img' ? btn : $('img', btn)
     if (!img) return null
     const src = String(img.getAttribute?.('src') || '').trim()
@@ -3928,6 +3936,18 @@
       btn.getAttribute?.('aria-label') ||
       ''
     ).trim()
+    if (!code || code.length > 100 || /[\r\n]/.test(code)) return null
+    return { btn, img, src, code }
+  }
+
+  const extractEmoteCodeFast = btn => extractEmoteMetaFromButton(btn)?.code || ''
+
+  const extractEmoteFromElement = node => {
+    if (!node || node.nodeType !== 1) return null
+    const btn = node.closest?.('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]')
+    const meta = extractEmoteMetaFromButton(btn)
+    if (!meta) return null
+    const { img, src, code } = meta
     const srcIdMatch = src.match(/\/emoticons\/v2\/([^/?#]+)\//i)
     const id = String(
       btn.getAttribute?.('data-a-emote-id') ||
@@ -4148,11 +4168,13 @@
       return
     }
     for (const candidate of $$('button, [role="button"], .emote-picker__emote-link, [data-a-target="emote-picker-emote"]', picker)) {
-      if (candidate.closest?.('.ttc-fav-emotes')) continue
-      const extracted = extractEmoteFromElement(candidate)
-      if (!extracted) continue
-      if (favCodes.has(extracted.code)) candidate.setAttribute('data-ttc-fav', 'true')
-      else candidate.removeAttribute('data-ttc-fav')
+      const code = extractEmoteCodeFast(candidate)
+      if (!code) continue
+      if (favCodes.has(code)) {
+        if (candidate.getAttribute?.('data-ttc-fav') !== 'true') candidate.setAttribute('data-ttc-fav', 'true')
+      } else if (candidate.hasAttribute?.('data-ttc-fav') || candidate.getAttribute?.('data-ttc-fav') !== null) {
+        candidate.removeAttribute('data-ttc-fav')
+      }
     }
   }
 
@@ -4362,6 +4384,8 @@
   const pinnedLiveCache = new Map()
   let pinnedGqlInflight = null
   let pinnedGqlLastErrorAt = 0
+  let pinnedNeedsIntegrity = false
+  let pinnedLastIntegrityRetryAt = 0
 
   const loadPinnedMeta = () => {
     if (pinnedMetaCache) return pinnedMetaCache
@@ -4646,6 +4670,11 @@
     if (!sections.length) return false
     const pinned = loadPinnedStreamers()
     const pinIndex = new Map(pinned.map((login, index) => [login, index]))
+    if (pinnedLiveCache.size > pinIndex.size) {
+      for (const key of [...pinnedLiveCache.keys()]) {
+        if (!pinIndex.has(key)) pinnedLiveCache.delete(key)
+      }
+    }
     const metaMap = loadPinnedMeta()
     let metaDirty = false
     const missingForFetch = []
@@ -4822,13 +4851,17 @@
           const integrityFailed = errors.some(err =>
             err?.extensions?.code === 'IntegrityCheckFailed' || /integrity/i.test(String(err?.message || ''))
           )
-          if (integrityFailed && headers['Client-Integrity']) {
-            gqlSessionHeaders.integrity = ''
-            gqlSessionHeaders.integrityExpiresAt = 0
+          if (integrityFailed) {
+            pinnedNeedsIntegrity = true
+            if (headers['Client-Integrity']) {
+              gqlSessionHeaders.integrity = ''
+              gqlSessionHeaders.integrityExpiresAt = 0
+            }
           }
           throw new Error('GQL users error')
         }
         if (!Array.isArray(users)) throw new Error('Invalid users response')
+        pinnedNeedsIntegrity = false
         const metaMap = loadPinnedMeta()
         const checkedAt = Date.now()
         const returned = new Set()

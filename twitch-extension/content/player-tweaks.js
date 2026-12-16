@@ -353,6 +353,7 @@
         liveCatchupTimer: 0,
         liveCatchupVideo: null,
         liveCatchupPreviousRate: null,
+        settingsSlot: null,
         liveSlot: null,
         liveButton: null,
         vodClock: null,
@@ -362,6 +363,7 @@
         vodClockVideoHandler: null,
         vodClockId: null,
         vodClockStartMs: null,
+        vodClockLastKey: '',
       }
 
       player.addEventListener(
@@ -1615,7 +1617,13 @@
       state.liveButton?.isConnected &&
       player.contains(state.liveSlot)
     ) {
-      return
+      const parent = state.liveSlot.parentElement
+      const settingsOk = state.settingsSlot
+        ? (state.settingsSlot.isConnected &&
+            state.settingsSlot.parentElement === parent &&
+            state.liveSlot.previousElementSibling === state.settingsSlot)
+        : Boolean(parent && !$(SETTINGS_BUTTON_SELECTOR, parent))
+      if (settingsOk) return
     }
 
     const theaterButton = state.theaterButton?.isConnected
@@ -1669,6 +1677,7 @@
       state.liveButton = $('[data-twitch-player-tweaks="live-catchup"]', liveSlot)
     }
 
+    state.settingsSlot = settingsSlot || null
     state.liveSlot = liveSlot
     liveSlot.hidden = false
     liveSlot.removeAttribute?.('hidden')
@@ -1861,6 +1870,7 @@
     state.vodClockTimeEl = null
     state.vodClockId = null
     state.vodClockStartMs = null
+    state.vodClockLastKey = ''
     state.vodClock?.remove()
     state.vodClock = null
     const owner = [...activeVodClockPlayers].find((player) => playerStates.get(player) === state)
@@ -1881,10 +1891,14 @@
     if (!state.vodClock || !Number.isFinite(state.vodClockStartMs)) return
     const seconds = getPlayerSeconds(player, state.vodClockTimeEl)
     if (seconds === null) {
+      state.vodClockLastKey = ''
       state.vodClock.hidden = true
       if (state.vodClock.textContent !== '') state.vodClock.textContent = ''
       return
     }
+    const key = `${state.vodClockStartMs}|${seconds}|${getExtConfig().vodClockFormat}`
+    if (state.vodClockLastKey === key && !state.vodClock.hidden) return
+    state.vodClockLastKey = key
     const nextText = formatVodDate(new Date(state.vodClockStartMs + seconds * 1000))
     state.vodClock.hidden = false
     if (state.vodClock.textContent !== nextText) state.vodClock.textContent = nextText
@@ -1911,6 +1925,17 @@
     }
     if (!Number.isFinite(cached.value)) {
       removeVodClock(state)
+      return
+    }
+    if (
+      state.vodClock?.isConnected &&
+      state.vodClockId === vodId &&
+      state.vodClockStartMs === cached.value &&
+      state.vodClockTimeEl?.isConnected &&
+      state.vodClockVideo?.isConnected &&
+      player.contains(state.vodClock)
+    ) {
+      updateVodClock(player, state)
       return
     }
 

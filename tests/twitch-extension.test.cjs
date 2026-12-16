@@ -229,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.9')
+  assert.equal(manifest.version, '1.0.10')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -626,9 +626,13 @@ test('bridge migrates legacy localStorage once, restores cleared localStorage, a
   await flushMicrotasks()
   assert.equal(harness2.mainWin.__twitchTweaksExt.getConfig().vodClockFormat, 4)
 
-  // __twitchTweaksExt API is frozen and non-enumerable
+  // __twitchTweaksExt API is frozen and non-enumerable, and getConfig() returns a frozen cached snapshot
   assert.equal(Object.isFrozen(harness2.mainWin.__twitchTweaksExt), true)
   assert.equal(Object.prototype.propertyIsEnumerable.call(harness2.mainWin, '__twitchTweaksExt'), false)
+  const cfgRef1 = harness2.mainWin.__twitchTweaksExt.getConfig()
+  const cfgRef2 = harness2.mainWin.__twitchTweaksExt.getConfig()
+  assert.equal(Object.isFrozen(cfgRef1), true)
+  assert.equal(cfgRef1, cfgRef2)
 
   // Cold-start synchronous extConfig seed prevents disabled flash before SYNC_STATE arrives
   const coldStartHarness = createDualWorldHarness({
@@ -700,6 +704,12 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
     get isConnected() { return true }
     get parentElement() { return this._parent || null }
     set parentElement(p) { this._parent = p }
+    get previousElementSibling() {
+      const sibs = this.parentElement?.children
+      if (!sibs) return null
+      const idx = sibs.indexOf(this)
+      return idx > 0 ? sibs[idx - 1] : null
+    }
     appendChild(c) {
       c.remove?.()
       c._parent = this
@@ -765,6 +775,7 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
       return sel.split(',').some((p) => {
         p = p.trim()
         if (p.includes('player-theatre-mode-button')) return this.getAttribute('data-a-target') === 'player-theatre-mode-button'
+        if (p.includes('player-settings-button')) return this.getAttribute('data-a-target') === 'player-settings-button'
         if (p.includes('video-player')) return this.getAttribute('data-a-target') === 'video-player'
         if (p.includes('player-seekbar-current-time')) return this.getAttribute('data-a-target') === 'player-seekbar-current-time'
         if (p.includes('twitch-player-tweaks-slot')) {
@@ -969,6 +980,28 @@ test('player-tweaks honors live extConfig changes, volume gain reset, and screen
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(volumeBarEl.dataset.visible, 'true')
   assert.equal(volumeBarEl.textContent, '追直播中')
+
+  // Late-mounted settings button repositions existing live-catchup slot right after settingsSlot
+  const settingsSlot = controls.insertBefore(new El('div'), controls.children[0])
+  const settingsBtn = settingsSlot.appendChild(new El('div')).appendChild(new El('button'))
+  settingsBtn.setAttribute('data-a-target', 'player-settings-button')
+  for (const fn of cfgListeners) fn(extCfg)
+  const liveSlotEl = controls.children.find((c) => c.dataset?.twitchPlayerTweaksSlot === 'live-catchup')
+  assert.equal(liveSlotEl?.previousElementSibling, settingsSlot)
+
+  // VOD clock updates immediately when vodClockFormat changes even at the same second
+  win.location.href = 'https://www.twitch.tv/videos/123456'
+  win.location.pathname = '/videos/123456'
+  video.duration = 3600
+  extCfg = { ...extCfg, vodClockEnabled: true, vodClockFormat: 2 }
+  for (const fn of cfgListeners) fn(extCfg)
+  const vodClockEl = seekbarGroup.querySelector('[data-twitch-player-tweaks="vod-clock"]')
+  assert.ok(vodClockEl)
+  assert.match(vodClockEl.textContent, /^\(12\/13\/2026 10:00:10\)$/)
+  extCfg = { ...extCfg, vodClockFormat: 1 }
+  for (const fn of cfgListeners) fn(extCfg)
+  assert.match(vodClockEl.textContent, /^\(2026\/12\/13 10:00:10\)$/)
+
   extCfg = { ...extCfg, playerEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
   assert.equal(volumeBarEl.dataset.visible, 'false')
@@ -995,6 +1028,12 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
     get isConnected() { return true }
     get parentElement() { return this._parent || null }
     set parentElement(p) { this._parent = p }
+    get previousElementSibling() {
+      const sibs = this.parentElement?.children
+      if (!sibs) return null
+      const idx = sibs.indexOf(this)
+      return idx > 0 ? sibs[idx - 1] : null
+    }
     appendChild(c) { c.remove?.(); c._parent = this; this.children.push(c); return c }
     insertBefore(c, ref) {
       c.remove?.(); c._parent = this
@@ -1040,6 +1079,7 @@ test('player-tweaks skips DOM injection and wheel listeners when playerEnabled i
       return sel.split(',').some((p) => {
         p = p.trim()
         if (p.includes('player-theatre-mode-button')) return this.getAttribute('data-a-target') === 'player-theatre-mode-button'
+        if (p.includes('player-settings-button')) return this.getAttribute('data-a-target') === 'player-settings-button'
         if (p.includes('video-player')) return this.getAttribute('data-a-target') === 'video-player'
         if (p.includes('twitch-player-tweaks-slot')) {
           const m = p.match(/\[data-twitch-player-tweaks-slot="([^"]+)"\]/)
@@ -1826,14 +1866,46 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
   assert.ok(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'))
 
-  // Mount favorite emotes picker, then verify search input does not re-inject after chatEnabled=false
+  // Mount favorite emotes picker, verify native picker favorite marking skips non-matching buttons
   const picker = body.appendChild(doc.createElement('div'))
   picker.setAttribute('data-a-target', 'emote-picker')
   const pickerSearchInput = picker.appendChild(doc.createElement('input'))
   const pickerScroll = picker.appendChild(doc.createElement('div'))
   pickerScroll.className = 'emote-picker__scrollable-area'
+  const emoteBtnFav = pickerScroll.appendChild(doc.createElement('button'))
+  emoteBtnFav.setAttribute('data-a-target', 'emote-picker-emote')
+  emoteBtnFav.setAttribute('data-a-emote-name', 'Kappa')
+  const emoteBtnFavImg = emoteBtnFav.appendChild(doc.createElement('img'))
+  emoteBtnFavImg.setAttribute('src', 'https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0')
+  const emoteBtnOther = pickerScroll.appendChild(doc.createElement('button'))
+  emoteBtnOther.setAttribute('data-a-target', 'emote-picker-emote')
+  emoteBtnOther.setAttribute('data-a-emote-name', 'PogChamp')
+  const emoteBtnOtherImg = emoteBtnOther.appendChild(doc.createElement('img'))
+  emoteBtnOtherImg.setAttribute('src', 'https://static-cdn.jtvnw.net/emoticons/v2/88/default/dark/1.0')
   for (const fn of syncListeners) fn({ changedKeys: ['favoriteEmotes'] })
   assert.ok(doc.querySelector('.ttc-fav-emotes'))
+  assert.equal(emoteBtnFav.getAttribute('data-ttc-fav'), 'true')
+  assert.equal(emoteBtnOther.getAttribute('data-ttc-fav'), null)
+
+  // readMessage skips readDomReply when React fiber explicitly confirms reply: null, while keeping DOM reply when fiber is absent
+  const fiberNoReplyLine = makeChatLine({ user: 'fiber_no_reply', text: 'no reply' })
+  fiberNoReplyLine.__reactFiber$test = { memoizedProps: { message: { id: 'f1', user: { userLogin: 'fiber_no_reply' }, reply: null } } }
+  const fakeReplyP = fiberNoReplyLine.appendChild(doc.createElement('p'))
+  fakeReplyP.textContent = 'Replying to @synced_cloud_user: hello'
+  scroller.appendChild(fiberNoReplyLine)
+
+  const domReplyLine = makeChatLine({ user: 'dom_only_reply', text: 'hi back' })
+  const domReplyP = domReplyLine.appendChild(doc.createElement('p'))
+  domReplyP.setAttribute('title', 'target ping')
+  const domReplyAuthorSpan = domReplyP.appendChild(doc.createElement('span'))
+  domReplyAuthorSpan.setAttribute('dir', 'auto')
+  domReplyAuthorSpan.textContent = '@synced_cloud_user'
+  domReplyLine.setAttribute('data-reply-parent-user', 'synced_cloud_user')
+  scroller.appendChild(domReplyLine)
+
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(fiberNoReplyLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(domReplyLine.classList.contains('ttc-vod-mention-line'), true)
 
   extCfg = { ...extCfg, chatEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
