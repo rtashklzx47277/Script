@@ -550,7 +550,7 @@
   }
 
   const queueLayoutSync = () => {
-    if (!isLayoutEnabled() || layoutSyncFrame) return
+    if (!isLayoutEnabled() || document.hidden || layoutSyncFrame) return
 
     layoutSyncFrame = requestAnimationFrame(() => {
       layoutSyncFrame = 0
@@ -574,12 +574,16 @@
       attributeFilter: ['class']
     })
 
-    const heartbeat = setInterval(queueLayoutSync, 1000)
+    const heartbeat = setInterval(queueLayoutSync, 2500)
 
     const onLoadedMetadata = queueLayoutSync
     const onPlaybackState = queueLayoutSync
+    const onVisibilityChange = () => {
+      if (!document.hidden) queueLayoutSync()
+    }
 
     document.addEventListener('fullscreenchange', queueLayoutSync)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('resize', queueLayoutSync)
     monitoredVideo.addEventListener('loadedmetadata', onLoadedMetadata)
     monitoredVideo.addEventListener('play', onPlaybackState)
@@ -590,6 +594,7 @@
       playerObserver.disconnect()
       clearInterval(heartbeat)
       document.removeEventListener('fullscreenchange', queueLayoutSync)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('resize', queueLayoutSync)
       monitoredVideo.removeEventListener('loadedmetadata', onLoadedMetadata)
       monitoredVideo.removeEventListener('play', onPlaybackState)

@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.4',
+  manifestVersion = '1.0.5',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.4')
+  assert.equal(manifest.version, '1.0.5')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2018,7 +2018,7 @@ test('chat-tweaks gates styles, UI mounts, and storage sync cleanly with determi
       if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
       return c
     }
-    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
     getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 500, bottom: 500 } }
     getClientRects() { return [this.getBoundingClientRect()] }
     matches(sel) {
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.4')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.5')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -2792,7 +2792,7 @@ test('v1.0.3 regression: chat-tweaks search switch, CSS chip var, reader positio
       if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
       return c
     }
-    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
     getBoundingClientRect() {
       if (this.parentElement?.classList?.contains('ytcf-list')) {
         const idx = this.parentElement.children.indexOf(this)
@@ -3203,7 +3203,7 @@ test('v1.0.4 regression: serialized bridge saves, scroll reset restoration, watc
       if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
       return c
     }
-    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c.contains(t)))) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
     getBoundingClientRect() {
       if (this.parentElement?.classList?.contains('ytcf-list')) {
         const idx = this.parentElement.children.indexOf(this)
@@ -3478,4 +3478,492 @@ test('v1.0.4 regression: serialized bridge saves, scroll reset restoration, watc
   for (const fn of pDocListeners.get('visibilitychange') || []) fn()
   await flushMicrotasks()
   assert.equal(pChrome.storage.sync._store.get('extConfig')?.screenshotSubfolder, 'MyClips')
+})
+
+// =========================================================================
+// 11. Performance regression tests (v1.0.5)
+// =========================================================================
+test('v1.0.5 performance regression: host-scoped hydration, cached Music volume, bounded target queue, zero-reflow scroll, layout sleep, and lazy worker', async () => {
+  // 11a. bridge.js on music.youtube.com skips chat storage keys; player-tweaks uses getMusicVolume & caches across timeupdate
+  const requestedSyncKeys = []
+  const requestedLocalKeys = []
+  const scopedChrome = createChromeMock({
+    syncInitial: {
+      [configApi.STORAGE_KEYS.musicVolume]: { volume: 35, muted: false },
+      [configApi.STORAGE_KEYS.chatSettings]: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['@should_not_load'] },
+    },
+  })
+  const origSyncGet = scopedChrome.storage.sync.get
+  const origLocalGet = scopedChrome.storage.local.get
+  scopedChrome.storage.sync.get = (keys) => {
+    requestedSyncKeys.push(keys)
+    return origSyncGet(keys)
+  }
+  scopedChrome.storage.local.get = (keys) => {
+    requestedLocalKeys.push(keys)
+    return origLocalGet(keys)
+  }
+  const musicBridgeHarness = createDualWorldHarness({
+    chrome: scopedChrome,
+    url: 'https://music.youtube.com/watch?v=perf1',
+  })
+  await flushMicrotasks()
+  assert.equal(requestedSyncKeys.flat().includes(configApi.STORAGE_KEYS.chatSettings), false)
+  assert.equal(requestedLocalKeys.flat().includes(configApi.STORAGE_KEYS.targetProfiles), false)
+  assert.deepEqual(plain(musicBridgeHarness.mainWin.__youtubeTweaksExt.getMusicVolume()), { volume: 35, muted: false })
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollTop = 0
+      this.scrollHeight = 200
+      this.clientHeight = 100
+      this.paused = false
+      this.volume = 0.5
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === docRef || cur === curHtml) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() { return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children] }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => { const s = set(); const next = force === undefined ? !s.has(n) : !!force; if (next) s.add(n); else s.delete(n); commit(s); return next },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    insertBefore(c, ref) {
+      c._parent = this
+      c.parentElement = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      return c
+    }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx + 1, 0, el) }
+      else if (pos === 'beforebegin' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx, 0, el) }
+      return el
+    }
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null } }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    removeEventListener(t, fn) { if (this.listeners.has(t)) this.listeners.set(t, this.listeners.get(t).filter((f) => f !== fn)) }
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
+    click() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 40, bottom: 40 } }
+    getClientRects() { return [this.getBoundingClientRect()] }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  let docRef = null
+  let curHtml = new El('html')
+  const mHead = curHtml.appendChild(new El('head'))
+  const mBody = curHtml.appendChild(new El('body'))
+  const mPlayer = mBody.appendChild(new El('div'))
+  mPlayer.id = 'movie_player'
+  let mVol = 50
+  mPlayer.getVolume = () => mVol
+  mPlayer.setVolume = (v) => { mVol = Number(v); mVid.volume = Number(v) / 100 }
+  const mVid = mPlayer.appendChild(new El('video'))
+  let getMusicVolumeCalls = 0
+  let getSyncedDataCalls = 0
+  const mDocListeners = new Map()
+  const mTimers = createFakeTimers()
+  const mWin = {
+    document: {
+      readyState: 'complete',
+      head: mHead,
+      body: mBody,
+      documentElement: curHtml,
+      createElement: (t) => new El(t),
+      querySelector: (s) => curHtml.querySelector(s),
+      querySelectorAll: (s) => curHtml.querySelectorAll(s),
+      addEventListener: (t, fn) => { if (!mDocListeners.has(t)) mDocListeners.set(t, []); mDocListeners.get(t).push(fn) },
+      removeEventListener: () => {},
+    },
+    location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getMusicVolume: () => { getMusicVolumeCalls++; return { volume: 35, muted: false } },
+      getSyncedData: () => { getSyncedDataCalls++; return { musicVolume: { volume: 35, muted: false }, hydrated: true } },
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+    },
+  }
+  docRef = mWin.document
+  mWin.window = mWin
+  mWin.globalThis = mWin
+  runScript('content/player-tweaks.js', { ...mWin, console, Date, setTimeout: mTimers.setTimeout, clearTimeout: mTimers.clearTimeout, setInterval: mTimers.setInterval, clearInterval: mTimers.clearInterval })
+  const initialReads = getMusicVolumeCalls
+  for (let i = 0; i < 10; i++) {
+    for (const fn of mDocListeners.get('timeupdate') || []) fn({ target: mVid })
+  }
+  assert.equal(getSyncedDataCalls, 0)
+  assert.equal(getMusicVolumeCalls, initialReads)
+
+  // 11b. chat-tweaks: bounded target resolve queue (max 4), zero-reflow scroll filter, and skipped getChannel on message batches
+  curHtml = new El('html')
+  const cHead = curHtml.appendChild(new El('head'))
+  const cBody = curHtml.appendChild(new El('body'))
+  const app = cBody.appendChild(new El('yt-live-chat-app'))
+  const renderer = app.appendChild(new El('yt-live-chat-renderer'))
+  let rendererRectCalls = 0
+  renderer.getBoundingClientRect = () => { rendererRectCalls++; return { left: 0, top: 0, width: 340, height: 500, bottom: 500 } }
+  const header = renderer.appendChild(new El('yt-live-chat-header-renderer'))
+  const headerActions = header.appendChild(new El('div'))
+  headerActions.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  headerActions.appendChild(new El('div')).id = 'close-button'
+  const itemList = renderer.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scroller = itemList.appendChild(new El('div'))
+  scroller.id = 'item-scroller'
+  const items = scroller.appendChild(new El('div'))
+  items.id = 'items'
+  const ownerMsg = items.appendChild(new El('yt-live-chat-text-message-renderer'))
+  ownerMsg.setAttribute('author-type', 'owner')
+  const ownerName = ownerMsg.appendChild(new El('span'))
+  ownerName.id = 'author-name'
+  ownerName.textContent = '@chanowner'
+  const ownerBody = ownerMsg.appendChild(new El('span'))
+  ownerBody.id = 'message'
+  ownerBody.textContent = 'hi'
+  itemList.appendChild(new El('div')).id = 'show-more'
+
+  const lsReads = new Map()
+  let activeFetches = 0
+  let maxConcurrentFetches = 0
+  const pendingFetchResolvers = []
+  const winListeners = new Map()
+  let itemsObserverCb = null
+  const cTimers = createFakeTimers()
+  const cWin = {
+    document: {
+      readyState: 'complete',
+      hidden: false,
+      head: cHead,
+      body: cBody,
+      documentElement: curHtml,
+      createElement: (t) => new El(t),
+      createElementNS: (_ns, t) => new El(t),
+      createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+      querySelector: (s) => curHtml.querySelector(s),
+      querySelectorAll: (s) => curHtml.querySelectorAll(s),
+      addEventListener: () => {},
+    },
+    location: { href: 'https://www.youtube.com/live_chat?v=perf2', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=perf2' },
+    localStorage: {
+      getItem: (k) => { lsReads.set(k, (lsReads.get(k) || 0) + 1); return null },
+      setItem: () => {},
+    },
+    fetch: () => {
+      activeFetches++
+      maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches)
+      return new Promise((resolve) => {
+        pendingFetchResolvers.push(() => {
+          activeFetches--
+          resolve({ ok: false, json: async () => null })
+        })
+      })
+    },
+    MutationObserver: class {
+      constructor(cb) { this._cb = cb }
+      observe(target) { if (target === items) itemsObserverCb = this._cb }
+      disconnect() {}
+    },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden' }),
+    getSelection: () => null,
+    addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, []); winListeners.get(t).push(fn) },
+    performance: { now: () => 1000 },
+    setTimeout: cTimers.setTimeout,
+    clearTimeout: cTimers.clearTimeout,
+    setInterval: cTimers.setInterval,
+    clearInterval: cTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: {
+          ...configApi.DEFAULT_CHAT_SETTINGS,
+          users: Array.from({ length: 10 }, (_, i) => `UC${String(i).padStart(22, '0')}`),
+        },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: () => {},
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  docRef = cWin.document
+  cWin.window = cWin
+  cWin.globalThis = cWin
+  runScript('content/chat-tweaks.js', cWin)
+  await flushMicrotasks()
+
+  // Simulate 20 message mutation batches -> stream localStorage key is NOT re-read per mutation
+  const streamReadsBefore = lsReads.get('youtube-live-chat-tweaks-streams-v1') || 0
+  for (let i = 0; i < 20; i++) {
+    itemsObserverCb?.([{ type: 'childList', target: items, addedNodes: [], removedNodes: [] }])
+  }
+  assert.equal(lsReads.get('youtube-live-chat-tweaks-streams-v1') || 0, streamReadsBefore)
+
+  // Enable funnel & open 目標設定 -> at most 4 concurrent fetch calls while resolving 10 UCIDs
+  cWin.document.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  cWin.document.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+  assert.ok(maxConcurrentFetches <= 4 && maxConcurrentFetches > 0)
+  while (pendingFetchResolvers.length) {
+    pendingFetchResolvers.shift()()
+    await flushMicrotasks()
+  }
+
+  // Simulate inner .ytcf-list scroll under popover -> positionFilterPanel does NOT measure renderer again
+  const panelEl = cWin.document.querySelector('.ytcf-panel')
+  panelEl.showPopover = () => {}
+  panelEl.hidePopover = () => {}
+  cWin.document.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  cWin.document.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  const listEl = cWin.document.querySelector('.ytcf-list')
+  const rectCallsBeforeInnerScroll = rendererRectCalls
+  for (const fn of winListeners.get('scroll') || []) fn({ target: listEl })
+  assert.equal(rendererRectCalls, rectCallsBeforeInnerScroll)
+
+  // 11c. live-layout.js skips background heartbeat work when document.hidden=true and wakes on visibilitychange
+  curHtml = new El('html')
+  curHtml.appendChild(new El('head'))
+  const lBody = curHtml.appendChild(new El('body'))
+  const flexy = lBody.appendChild(new El('ytd-watch-flexy'))
+  flexy.theater = true
+  const lMp = lBody.appendChild(new El('div'))
+  lMp.id = 'movie_player'
+  lMp.appendChild(new El('video'))
+  let layoutResizes = 0
+  const lDocListeners = new Map()
+  const lTimers = createFakeTimers()
+  const lDoc = {
+    hidden: false,
+    head: curHtml.children[0],
+    body: lBody,
+    documentElement: curHtml,
+    fullscreenElement: null,
+    querySelector: (s) => curHtml.querySelector(s),
+    createElement: (t) => new El(t),
+    addEventListener: (t, fn) => { if (!lDocListeners.has(t)) lDocListeners.set(t, []); lDocListeners.get(t).push(fn) },
+    removeEventListener: () => {},
+  }
+  docRef = lDoc
+  const lWin = {
+    document: lDoc,
+    location: { pathname: '/watch' },
+    innerWidth: 1600,
+    innerHeight: 900,
+    scrollY: 0,
+    scrollTo: () => {},
+    screen: { availWidth: 1920 },
+    getComputedStyle: () => ({ display: 'none', visibility: 'hidden' }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    Event: class { constructor(t) { this.type = t } },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: (e) => { if (e.type === 'resize') layoutResizes++ },
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    setTimeout: lTimers.setTimeout,
+    clearTimeout: lTimers.clearTimeout,
+    setInterval: lTimers.setInterval,
+    clearInterval: lTimers.clearInterval,
+  }
+  lWin.window = lWin
+  runScript('content/live-layout.js', lWin)
+  await flushMicrotasks()
+  lDoc.hidden = true
+  flexy.theater = false
+  const resizesWhileHiddenBefore = layoutResizes
+  lTimers.runAll()
+  assert.equal(layoutResizes, resizesWhileHiddenBefore)
+  lDoc.hidden = false
+  for (const fn of lDocListeners.get('visibilitychange') || []) fn()
+  assert.ok(layoutResizes > resizesWhileHiddenBefore)
+
+  // 11d. player-tweaks lazy screenshot Worker & auto-terminate after 60s idle
+  curHtml = new El('html')
+  const wHead = curHtml.appendChild(new El('head'))
+  const wBody = curHtml.appendChild(new El('body'))
+  const wMp = wBody.appendChild(new El('div'))
+  wMp.id = 'movie_player'
+  const wCont = wMp.appendChild(new El('div'))
+  wCont.className = 'html5-video-container'
+  const wVid = wCont.appendChild(new El('video'))
+  wVid.videoWidth = 1280
+  wVid.videoHeight = 720
+  const wRight = wMp.appendChild(new El('div'))
+  wRight.className = 'ytp-right-controls'
+  wRight.appendChild(new El('button')).className = 'ytp-size-button'
+  wMp.appendChild(new El('div')).className = 'ytp-progress-bar'
+  let workerCreations = 0
+  let workerTerminations = 0
+  const wTimers = createFakeTimers()
+  class WorkerMock {
+    constructor() {
+      workerCreations++
+      this._listeners = new Map()
+    }
+    addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn) }
+    postMessage({ id }) {
+      queueMicrotask(() => {
+        for (const fn of this._listeners.get('message') || []) fn({ data: { id, blob: new Blob() } })
+      })
+    }
+    terminate() { workerTerminations++ }
+  }
+  const wDoc = {
+    readyState: 'complete',
+    head: wHead,
+    body: wBody,
+    documentElement: curHtml,
+    title: 'Worker - YouTube',
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    querySelector: (s) => curHtml.querySelector(s),
+    querySelectorAll: (s) => curHtml.querySelectorAll(s),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  docRef = wDoc
+  const wWin = {
+    document: wDoc,
+    location: { href: 'https://www.youtube.com/watch?v=worker1', hostname: 'www.youtube.com', origin: 'https://www.youtube.com', pathname: '/watch' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    Worker: WorkerMock,
+    OffscreenCanvas: function () {},
+    createImageBitmap: async () => ({ close: () => {} }),
+    URL: class extends URL { static createObjectURL() { return 'blob:https://www.youtube.com/w' } static revokeObjectURL() {} },
+    JSON: { parse: JSON.parse },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      onConfigChange: () => () => {},
+      prepareScreenshotDownload: async () => ({ ok: true }),
+    },
+  }
+  wWin.window = wWin
+  wWin.globalThis = wWin
+  runScript('content/player-tweaks.js', {
+    ...wWin,
+    Blob: class {},
+    console,
+    Date,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    setTimeout: wTimers.setTimeout,
+    clearTimeout: wTimers.clearTimeout,
+    setInterval: wTimers.setInterval,
+    clearInterval: wTimers.clearInterval,
+  })
+  await flushMicrotasks()
+  wTimers.runAll()
+  assert.equal(workerCreations, 0)
+
+  wMp.querySelector('button.ytp-photo-button').dispatchEvent({ type: 'click' })
+  await flushMicrotasks()
+  assert.equal(workerCreations, 1)
+  assert.equal(workerTerminations, 0)
+
+  wTimers.runAll()
+  assert.equal(workerTerminations, 1)
 })

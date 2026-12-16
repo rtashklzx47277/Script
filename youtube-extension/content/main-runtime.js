@@ -484,6 +484,7 @@
 
   const api = {
     getConfig: () => ({ ...extConfig }),
+    getMusicVolume: () => (syncedData.musicVolume ? { ...syncedData.musicVolume } : null),
     getSyncedData: () => ({
       musicVolume: syncedData.musicVolume ? { ...syncedData.musicVolume } : null,
       chatSettings: syncedData.chatSettings

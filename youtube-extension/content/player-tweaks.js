@@ -255,6 +255,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg'
   const SCREENSHOT_KEY = 's'
   const SCREENSHOT_WORKER_TIMEOUT = 15000
+  const SCREENSHOT_WORKER_IDLE_MS = 60000
   const TOOLTIP_VERTICAL_GAP = 22
   const FEEDBACK_DURATION = 3000
   const LIVE_CATCHUP_INTERVAL = 250
@@ -292,6 +293,7 @@
   let screenshotWorker = null
   let screenshotWorkerAvailable = true
   let screenshotWorkerJobId = 0
+  let screenshotWorkerIdleTimer = 0
   let screenshotInFlight = false
   const screenshotWorkerJobs = new Map()
   let watchButtonsSignal = null
@@ -750,7 +752,15 @@
     }, TOOLTIP_HOVER_GRACE)
   }
 
+  const clearScreenshotWorkerIdleTimer = () => {
+    if (screenshotWorkerIdleTimer) {
+      clearTimeout(screenshotWorkerIdleTimer)
+      screenshotWorkerIdleTimer = 0
+    }
+  }
+
   const stopScreenshotWorker = (error, disable = false) => {
+    clearScreenshotWorkerIdleTimer()
     screenshotWorker?.terminate()
     screenshotWorker = null
     if (disable) screenshotWorkerAvailable = false
@@ -760,6 +770,17 @@
       reject(error)
     }
     screenshotWorkerJobs.clear()
+  }
+
+  const scheduleScreenshotWorkerIdleStop = () => {
+    clearScreenshotWorkerIdleTimer()
+    if (!screenshotWorker || screenshotInFlight || screenshotWorkerJobs.size > 0) return
+    screenshotWorkerIdleTimer = setTimeout(() => {
+      screenshotWorkerIdleTimer = 0
+      if (!screenshotInFlight && screenshotWorkerJobs.size === 0 && screenshotWorker) {
+        stopScreenshotWorker(new Error('Screenshot worker idle timeout'))
+      }
+    }, SCREENSHOT_WORKER_IDLE_MS)
   }
 
   const getScreenshotWorker = () => {
@@ -817,6 +838,7 @@
         clearTimeout(job.timer)
         if (data.blob) job.resolve(data.blob)
         else job.reject(new Error(data.error || 'PNG encode failed'))
+        if (screenshotWorkerJobs.size === 0) scheduleScreenshotWorkerIdleStop()
       })
 
       const handleWorkerError = () => {
@@ -840,6 +862,7 @@
     if (worker !== screenshotWorker) {
       return Promise.reject(new Error('Screenshot worker is unavailable'))
     }
+    clearScreenshotWorkerIdleTimer()
     const id = ++screenshotWorkerJobId
 
     return new Promise((resolve, reject) => {
@@ -938,6 +961,9 @@
 
     const blobPromise = encodeScreenshot().finally(() => {
       screenshotInFlight = false
+      if (screenshotWorker && screenshotWorkerJobs.size === 0) {
+        scheduleScreenshotWorkerIdleStop()
+      }
     })
 
     try {
@@ -2308,6 +2334,7 @@
 
     const isRelevantShortsMutation = (mutations) => {
       if (!mutations?.length) return true
+      const hasShortsRoot = Boolean($('ytd-shorts'))
       for (const mutation of mutations) {
         if (isSelfTabBarMutation(mutation)) continue
         const target = mutation.target?.nodeType === 1
@@ -2321,10 +2348,11 @@
             if (node === tabBar || node.id === 'yt-shorts-panel-tabs' || node.closest?.('#yt-shorts-panel-tabs')) {
               continue
             }
-            if (
-              node.matches?.('ytd-shorts, ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel') ||
+            if (node.matches?.('ytd-shorts')) return true
+            if (!hasShortsRoot && (
+              node.matches?.('ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel') ||
               node.querySelector?.('ytd-shorts, ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel')
-            ) {
+            )) {
               return true
             }
           }
@@ -2499,6 +2527,7 @@
   }
 
   let musicVolumeStateCache = null
+  let musicVolumeCacheLoaded = false
   let musicVolumeSaveTimer = 0
   let pendingMusicVolumeState = null
   let lastKnownNonZeroMusicVolume = 0
@@ -2506,10 +2535,17 @@
   let isApplyingMusicVolume = false
   let applySavedMusicVolumeHook = null
 
-  const loadSavedMusicVolume = () => {
-    const synced = normalizeSavedMusicVolume(ext?.getSyncedData?.()?.musicVolume)
+  const loadSavedMusicVolume = ({ refresh = false } = {}) => {
+    if (!refresh && musicVolumeCacheLoaded) {
+      return musicVolumeStateCache ? { ...musicVolumeStateCache } : null
+    }
+    const rawSynced = typeof ext?.getMusicVolume === 'function'
+      ? ext.getMusicVolume()
+      : ext?.getSyncedData?.()?.musicVolume
+    const synced = normalizeSavedMusicVolume(rawSynced)
     if (synced) {
       musicVolumeStateCache = synced
+      musicVolumeCacheLoaded = true
       if (synced.volume > 0) lastKnownNonZeroMusicVolume = synced.volume
       return { ...synced }
     }
@@ -2519,11 +2555,13 @@
         const parsed = normalizeSavedMusicVolume(JSON.parse(raw))
         if (parsed) {
           musicVolumeStateCache = parsed
+          musicVolumeCacheLoaded = true
           if (parsed.volume > 0) lastKnownNonZeroMusicVolume = parsed.volume
           return { ...parsed }
         }
       }
     } catch (_) {}
+    musicVolumeCacheLoaded = true
     return musicVolumeStateCache ? { ...musicVolumeStateCache } : null
   }
 
@@ -2542,6 +2580,7 @@
     const state = normalizeSavedMusicVolume(rawState)
     if (!state || !isRememberMusicVolumeEnabled()) return
     musicVolumeStateCache = { ...state }
+    musicVolumeCacheLoaded = true
     if (state.volume > 0) lastKnownNonZeroMusicVolume = state.volume
     try {
       pageWindow.localStorage?.setItem(MUSIC_VOLUME_LOCAL_KEY, JSON.stringify(state))
@@ -2887,9 +2926,9 @@
       }
     }
 
-    const applySavedMusicVolume = ({ forcePlayer = false, activateGain = false } = {}) => {
+    const applySavedMusicVolume = ({ forcePlayer = false, activateGain = false, refresh = false } = {}) => {
       if (!isRememberMusicVolumeEnabled()) return false
-      const saved = loadSavedMusicVolume()
+      const saved = loadSavedMusicVolume({ refresh })
       if (!saved) return false
       return applyMusicVolumeState(saved, { forcePlayer, activateGain })
     }
@@ -2936,12 +2975,11 @@
 
     const unsubMusicStorage = ext?.onStorageSync?.(({ changedKeys }) => {
       if (signal.aborted) return
-      if (
-        Array.isArray(changedKeys) &&
-        changedKeys.includes('musicVolume') &&
-        !userAdjustedMusicVolume
-      ) {
-        applySavedMusicVolume({ forcePlayer: true, activateGain: false })
+      if (Array.isArray(changedKeys) && changedKeys.includes('musicVolume')) {
+        musicVolumeCacheLoaded = false
+        if (!userAdjustedMusicVolume) {
+          applySavedMusicVolume({ forcePlayer: true, activateGain: false, refresh: true })
+        }
       }
     })
 
@@ -3259,23 +3297,6 @@
       if (!latestCfg.playerEnabled || !latestCfg.wheelVolumeEnabled) return
       if (event.target?.closest?.('.ytp-volume-area')) ensureVolumeGain()
     }, { capture: true, signal })
-
-    const warmScreenshotWorker = () => {
-      const latestCfg = getExtConfig()
-      if (signal.aborted || !latestCfg.playerEnabled || !latestCfg.screenshotEnabled) return
-      try {
-        getScreenshotWorker()
-      } catch (_) {}
-    }
-    if (cfg.screenshotEnabled) {
-      if (typeof requestIdleCallback === 'function') {
-        const warmupId = requestIdleCallback(warmScreenshotWorker, { timeout: 1000 })
-        signal.addEventListener('abort', () => cancelIdleCallback(warmupId), { once: true })
-      } else {
-        const warmupId = setTimeout(warmScreenshotWorker, 250)
-        signal.addEventListener('abort', () => clearTimeout(warmupId), { once: true })
-      }
-    }
 
     document.addEventListener('wheel', handleWheelCapture, {
       capture: true,

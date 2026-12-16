@@ -169,25 +169,29 @@
   }
 
   const loadAndMigrateAll = async () => {
+    const mainHost = isMainYouTubeHost()
+    const musicHost = isMusicYouTubeHost()
+    const syncKeys = [STORAGE_KEYS.extConfig]
+    const localKeys = [STORAGE_KEYS.extConfigFallback, STORAGE_KEYS.migrationMeta]
+    if (musicHost) {
+      syncKeys.push(STORAGE_KEYS.musicVolume)
+      localKeys.push(STORAGE_KEYS.musicVolumeFallback)
+    }
+    if (mainHost) {
+      syncKeys.push(STORAGE_KEYS.chatSettings, STORAGE_KEYS.supportFilter)
+      localKeys.push(
+        STORAGE_KEYS.chatSettingsFallback,
+        STORAGE_KEYS.supportFilterFallback,
+        STORAGE_KEYS.targetProfiles
+      )
+    }
     let syncData = {}
     let localData = {}
     try {
-      syncData = await chrome.storage.sync.get([
-        STORAGE_KEYS.extConfig,
-        STORAGE_KEYS.musicVolume,
-        STORAGE_KEYS.chatSettings,
-        STORAGE_KEYS.supportFilter,
-      ])
+      syncData = await chrome.storage.sync.get(syncKeys)
     } catch (_) {}
     try {
-      localData = await chrome.storage.local.get([
-        STORAGE_KEYS.extConfigFallback,
-        STORAGE_KEYS.musicVolumeFallback,
-        STORAGE_KEYS.chatSettingsFallback,
-        STORAGE_KEYS.supportFilterFallback,
-        STORAGE_KEYS.targetProfiles,
-        STORAGE_KEYS.migrationMeta,
-      ])
+      localData = await chrome.storage.local.get(localKeys)
     } catch (_) {}
 
     const migratedKeys = []
@@ -200,22 +204,19 @@
     snapshot.extConfig = normalizeExtConfig(extEntry.value)
     mirrorToLocalStorage(LOCAL_STORAGE_KEYS.extConfig, snapshot.extConfig)
 
-    const mainHost = isMainYouTubeHost()
-    const musicHost = isMusicYouTubeHost()
-
-    const musicEntry = readSyncWithFallback(
-      syncData,
-      localData,
-      STORAGE_KEYS.musicVolume,
-      STORAGE_KEYS.musicVolumeFallback
-    )
-    if (!localOverride.has('musicVolume')) {
+    if (musicHost && !localOverride.has('musicVolume')) {
+      const musicEntry = readSyncWithFallback(
+        syncData,
+        localData,
+        STORAGE_KEYS.musicVolume,
+        STORAGE_KEYS.musicVolumeFallback
+      )
       if (musicEntry.exists) {
         snapshot.musicVolume = normalizeMusicVolume(musicEntry.value)
-        if (musicHost && snapshot.musicVolume) {
+        if (snapshot.musicVolume) {
           mirrorToLocalStorage(LOCAL_STORAGE_KEYS.musicVolume, snapshot.musicVolume)
         }
-      } else if (musicHost) {
+      } else {
         const legacyMusic = readLocalStorageJson(LOCAL_STORAGE_KEYS.musicVolume)
         const normalized = normalizeMusicVolume(legacyMusic)
         if (normalized) {
@@ -230,19 +231,17 @@
       }
     }
 
-    const chatEntry = readSyncWithFallback(
-      syncData,
-      localData,
-      STORAGE_KEYS.chatSettings,
-      STORAGE_KEYS.chatSettingsFallback
-    )
-    if (!localOverride.has('chatSettings')) {
+    if (mainHost && !localOverride.has('chatSettings')) {
+      const chatEntry = readSyncWithFallback(
+        syncData,
+        localData,
+        STORAGE_KEYS.chatSettings,
+        STORAGE_KEYS.chatSettingsFallback
+      )
       if (chatEntry.exists) {
         snapshot.chatSettings = normalizeChatSettings(chatEntry.value)
-        if (mainHost) {
-          mirrorToLocalStorage(LOCAL_STORAGE_KEYS.chatSettings, snapshot.chatSettings)
-        }
-      } else if (mainHost) {
+        mirrorToLocalStorage(LOCAL_STORAGE_KEYS.chatSettings, snapshot.chatSettings)
+      } else {
         const legacyChat = readLocalStorageJson(LOCAL_STORAGE_KEYS.chatSettings)
         if (hasNonEmptyObject(legacyChat)) {
           const normalized = normalizeChatSettings(legacyChat)
@@ -257,19 +256,17 @@
       }
     }
 
-    const supportEntry = readSyncWithFallback(
-      syncData,
-      localData,
-      STORAGE_KEYS.supportFilter,
-      STORAGE_KEYS.supportFilterFallback
-    )
-    if (!localOverride.has('supportFilter')) {
+    if (mainHost && !localOverride.has('supportFilter')) {
+      const supportEntry = readSyncWithFallback(
+        syncData,
+        localData,
+        STORAGE_KEYS.supportFilter,
+        STORAGE_KEYS.supportFilterFallback
+      )
       if (supportEntry.exists) {
         snapshot.supportFilter = normalizeSupportFilter(supportEntry.value)
-        if (mainHost) {
-          mirrorToLocalStorage(LOCAL_STORAGE_KEYS.supportFilter, snapshot.supportFilter)
-        }
-      } else if (mainHost) {
+        mirrorToLocalStorage(LOCAL_STORAGE_KEYS.supportFilter, snapshot.supportFilter)
+      } else {
         const legacySupport = readLocalStorageJson(LOCAL_STORAGE_KEYS.supportFilter)
         if (hasNonEmptyObject(legacySupport)) {
           const normalized = normalizeSupportFilter(legacySupport)
@@ -284,7 +281,7 @@
       }
     }
 
-    if (!localOverride.has('targetProfiles')) {
+    if (mainHost && !localOverride.has('targetProfiles')) {
       if (
         localData &&
         Object.prototype.hasOwnProperty.call(localData, STORAGE_KEYS.targetProfiles) &&
@@ -294,10 +291,8 @@
           localData[STORAGE_KEYS.targetProfiles],
           getActiveChatUsers()
         )
-        if (mainHost) {
-          mirrorToLocalStorage(LOCAL_STORAGE_KEYS.targetProfiles, snapshot.targetProfiles)
-        }
-      } else if (mainHost) {
+        mirrorToLocalStorage(LOCAL_STORAGE_KEYS.targetProfiles, snapshot.targetProfiles)
+      } else {
         const legacyProfiles = readLocalStorageJson(LOCAL_STORAGE_KEYS.targetProfiles)
         if (hasNonEmptyObject(legacyProfiles)) {
           const normalized = normalizeTargetProfiles(legacyProfiles, getActiveChatUsers())
@@ -502,6 +497,7 @@
         const musicHost = isMusicYouTubeHost()
 
         if (
+          musicHost &&
           inFlightSaves.musicVolume === 0 &&
           ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolume)) ||
           (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.musicVolumeFallback)))
@@ -539,6 +535,7 @@
         }
 
         if (
+          mainHost &&
           inFlightSaves.chatSettings === 0 &&
           ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettings)) ||
           (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.chatSettingsFallback)))
@@ -558,6 +555,7 @@
         }
 
         if (
+          mainHost &&
           inFlightSaves.supportFilter === 0 &&
           ((areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilter)) ||
           (areaName === 'local' && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.supportFilterFallback)))
@@ -577,6 +575,7 @@
         }
 
         if (
+          mainHost &&
           inFlightSaves.targetProfiles === 0 &&
           areaName === 'local' &&
           Object.prototype.hasOwnProperty.call(changes, STORAGE_KEYS.targetProfiles)

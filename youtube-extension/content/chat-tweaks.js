@@ -1162,8 +1162,24 @@
         return createDefaultSupportFilter()
       }
     }
+    const userSetCache = new WeakMap()
+    const getUserSet = (users) => {
+      if (!Array.isArray(users)) return null
+      let cached = userSetCache.get(users)
+      if (!cached) {
+        cached = new Set(users)
+        userSetCache.set(users, cached)
+      }
+      return cached
+    }
+    const MAX_CONCURRENT_TARGET_RESOLVES = 4
+    const targetResolveQueue = []
+    const targetResolveQueued = new Set()
+    let activeTargetResolves = 0
+    let filterStateVersion = 0
     const saveSupportFilter = filter => {
       const normalized = normalizeSupportFilter(filter)
+      filterStateVersion++
       for (const item of histories.values()) {
         item.supportFilter = cloneSupportFilter(normalized)
       }
@@ -1368,6 +1384,24 @@
       return recordTargetProfile({ channelId: record.channelId || '', handle, name }, persist)
     }
 
+    const indexRecordMeta = (history, record) => {
+      if (!history?.authorMetaIndex || !record) return
+      const channelId = /^UC[\w-]{22}$/.test(record.channelId) ? record.channelId : ''
+      const handle = displayHandle(record.profileHandle) || displayHandle(record.authorHandle) || displayHandle(record.authorName) || ''
+      const name = (record.profileName || (!String(record.authorName || '').startsWith('@') ? record.authorName : '') || '').trim()
+      if (!channelId && !handle && !name) return
+      const keys = [record.user, channelId].filter(Boolean)
+      for (const key of keys) {
+        const prev = history.authorMetaIndex.get(key)
+        const nextId = channelId || prev?.channelId || ''
+        const nextHandle = handle && (!prev?.handle || prev.handle === prev.handle.toLowerCase()) ? handle : (prev?.handle || handle || '')
+        const nextName = name || prev?.name || ''
+        if (!prev || prev.channelId !== nextId || prev.handle !== nextHandle || prev.name !== nextName) {
+          history.authorMetaIndex.set(key, { channelId: nextId, handle: nextHandle, name: nextName })
+        }
+      }
+    }
+
     const getTargetMetadata = (user, history = null) => {
       loadTargetProfiles()
       const isId = /^UC[\w-]{22}$/.test(user)
@@ -1403,22 +1437,18 @@
         for (const item of scan) {
           if (!item || seenHistories.has(item)) continue
           seenHistories.add(item)
-          for (let i = item.messages.length - 1; i >= 0; i--) {
-            const record = item.messages[i]
-            const hit = (isId && record.channelId === user) || (!isId && (record.user === user || (channelId && record.channelId === channelId)))
-            if (!hit) continue
-            if (!channelId && /^UC[\w-]{22}$/.test(record.channelId)) channelId = record.channelId
-            const recordHandle = displayHandle(record.profileHandle) || displayHandle(record.authorHandle) || displayHandle(record.authorName)
-            if (recordHandle && (!handle || handle === handle.toLowerCase())) handle = recordHandle
-            const recordName = record.profileName || (!String(record.authorName || '').startsWith('@') ? record.authorName : '')
-            if (!name && recordName) name = String(recordName).trim()
-            if (channelId && handle && name) break
-          }
+          const idx = item.authorMetaIndex
+          if (!idx) continue
+          const hit = idx.get(user) || (channelId ? idx.get(channelId) : null)
+          if (!hit) continue
+          if (!channelId && hit.channelId) channelId = hit.channelId
+          if (hit.handle && (!handle || handle === handle.toLowerCase())) handle = hit.handle
+          if (!name && hit.name) name = hit.name
           if (channelId && handle && name) break
         }
       }
       if (!handle && user.startsWith('@')) handle = user
-      const pending = targetResolveRequests.has(user) || (Boolean(channelId) && profileRequests.has(channelId))
+      const pending = targetResolveRequests.has(user) || targetResolveQueued.has(user) || (Boolean(channelId) && profileRequests.has(channelId))
       return { channelId, handle, name, pending }
     }
 
@@ -1776,6 +1806,7 @@
               applySupportAuthor(current)
             }
             current.view.firstChild.textContent = restoreTree(item.tree)?.firstChild?.textContent || current.view.firstChild.textContent
+            indexRecordMeta(history, current)
             targetChanged = noteTargetRecord(current, history.settings) || targetChanged
             saveRecord(history, current)
           } else {
@@ -1785,6 +1816,7 @@
             if (record.id) history.ids.set(record.id, record)
             history.byStorageId.set(record.storageId, record)
             history.dirty.add(record)
+            indexRecordMeta(history, record)
             targetChanged = noteTargetRecord(record, history.settings) || targetChanged
           }
           if (nowMs() >= deadline) {
@@ -1933,6 +1965,7 @@
 
     const saveSettings = (history) => {
       const { moderators, broadcaster, verified, users, excludedUsers = [] } = history.settings
+      filterStateVersion++
       const settings = { moderators, broadcaster, verified, users: [...users], excludedUsers: [...excludedUsers] }
       for (const item of histories.values()) {
         item.settings = { ...settings, users: [...settings.users], excludedUsers: [...settings.excludedUsers] }
@@ -1985,6 +2018,7 @@
           history.dirty.add(record)
           if (record.id) history.ids.set(record.id, record)
           history.byStorageId.set(record.storageId, record)
+          indexRecordMeta(history, record)
         }
         history.messages.sort((a, b) => a.createdAt - b.createdAt || a.order - b.order)
         histories.delete(unresolvedScope)
@@ -1992,7 +2026,7 @@
       if (!history) {
         history = {
           channel, settings: loadSettings(channel), messages: [], nodes: new WeakMap(), ids: new Map(),
-          byStorageId: new Map(), enabled: false, supportOnly: false, filterSearch: '', supportSearch: '',
+          byStorageId: new Map(), authorMetaIndex: new Map(), enabled: false, supportOnly: false, filterSearch: '', supportSearch: '',
           supportFilter: loadSupportFilter(),
           follow: true, dirty: new Set(), removed: new Set(),
           scope, saveQueue: new Map(), archiveReady: false, archiveError: false,
@@ -2350,6 +2384,7 @@
             record.profileHandle = displayHandle(profile.handle)
             record.profileResolved = true
             applySupportAuthor(record)
+            indexRecordMeta(history, record)
             noteTargetRecord(record, history.settings, true)
             saveRecord(history, record)
             if (mounted?.history === history && history.supportOnly && history.supportSearch) scheduleMessageRender(mounted)
@@ -2367,6 +2402,7 @@
           if (resolved.name) record.profileResolved = true
           else record.profileRetryAt = Date.now() + 30000
           applySupportAuthor(record)
+          indexRecordMeta(history, record)
           noteTargetRecord(record, history.settings, true)
           saveRecord(history, record)
           if (resolved.channelId && mounted?.history === history && mounted?.scroller?.isConnected) {
@@ -2695,8 +2731,11 @@
       retiredCards.clear()
     })
 
-    const includesAuthor = (users, message) => users.includes(message.user) ||
-      (!!message.channelId && users.includes(message.channelId))
+    const includesAuthor = (users, message) => {
+      const set = getUserSet(users)
+      if (!set || !set.size) return false
+      return set.has(message.user) || (Boolean(message.channelId) && set.has(message.channelId))
+    }
 
     const matchesFilter = (message, settings) =>
       !includesAuthor(settings.excludedUsers || [], message) && (
@@ -2729,6 +2768,9 @@
       const active = Boolean(candidate && settings && matchesFilter(candidate, settings))
       if (line.classList.contains?.(TARGET_HIGHLIGHT_CLASS) !== active) {
         line.classList.toggle(TARGET_HIGHLIGHT_CLASS, active)
+      }
+      if (active && mounted && (mounted.items?.contains?.(line) || mounted.scroller?.contains?.(line))) {
+        mounted.hasNativeTargets = true
       }
       if (!active) {
         line.classList.remove(TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
@@ -2987,6 +3029,7 @@
       record.authorInfo = authorSnapshot(message)
       applySupportAuthor(record)
       bindRecordAuthor(record)
+      indexRecordMeta(history, record)
       noteTargetRecord(record, history.settings, true)
       saveRecord(history, record)
       return true
@@ -3242,7 +3285,7 @@
       } else {
         empty.textContent = '尚無符合條件的發言。新增目標帳號後開始收集。'
       }
-      const filterKey = JSON.stringify([history.settings, history.supportOnly, history.supportOnly ? history.supportFilter : null])
+      const filterKey = `${filterStateVersion}:${history.supportOnly ? 1 : 0}`
       const full = rebuild || state.renderedHistory !== history || state.filterKey !== filterKey
       if (full) state.visibleCount = 0
       for (const record of history.removed) {
@@ -3432,11 +3475,20 @@
       const input = state.renderer && $('#input-panel', state.renderer)?.getBoundingClientRect()
       const top = header ? Math.max(rect.top, header.bottom) : rect.top
       const bottom = input?.height > 0 && input.top >= top ? input.top : rect.bottom ?? rect.top + rect.height
+      const height = Math.max(0, bottom - top)
+      const rectKey = `${rect.left}|${top}|${rect.width}|${height}`
+      if (state.lastPanelRect === rectKey) return
+      state.lastPanelRect = rectKey
       Object.assign(state.panel.style, { position: 'fixed', inset: 'auto', margin: '0',
-        left: `${rect.left}px`, top: `${top}px`, width: `${rect.width}px`, height: `${Math.max(0, bottom - top)}px` })
+        left: `${rect.left}px`, top: `${top}px`, width: `${rect.width}px`, height: `${height}px` })
     }
-    const schedulePanelPosition = () => {
+    const schedulePanelPosition = event => {
       if (!mounted?.inTopLayer || panelFramePending) return
+      const target = event?.target
+      if (target && target !== window && target !== document && target !== document.documentElement && target !== document.body &&
+        (mounted.panel?.contains?.(target) || mounted.scroller?.contains?.(target))) {
+        return
+      }
       panelFramePending = true
       requestAnimationFrame(() => {
         panelFramePending = false
@@ -3448,6 +3500,7 @@
       if (!enabled) {
         if (state.inTopLayer) { try { panel.hidePopover() } catch (_) {} }
         state.inTopLayer = false
+        state.lastPanelRect = ''
         state.layerObserver?.disconnect()
         state.layerObserver = null
         panel.removeAttribute('popover')
@@ -3593,6 +3646,14 @@
       }, 3000) : 0
     }
 
+    const scheduleRenderTargets = state => {
+      if (!state?.panel?.isConnected || state.targetRenderFrame) return
+      state.targetRenderFrame = requestAnimationFrame(() => {
+        state.targetRenderFrame = 0
+        if (mounted === state && state.panel?.isConnected) renderTargets(state)
+      })
+    }
+
     const resolveTargetIdentity = (user, state = mounted) => {
       const target = normalizeAccount(user)
       if (!target) return Promise.resolve(null)
@@ -3633,9 +3694,37 @@
       targetResolveRequests.set(target, request)
       request.finally(() => {
         targetResolveRequests.delete(target)
-        if (mounted?.panel?.isConnected) renderTargets(mounted)
+        if (mounted?.panel?.isConnected) scheduleRenderTargets(mounted)
       })
       return request
+    }
+
+    const drainTargetResolves = () => {
+      while (activeTargetResolves < MAX_CONCURRENT_TARGET_RESOLVES && targetResolveQueue.length) {
+        const { user, state, resolve } = targetResolveQueue.shift()
+        targetResolveQueued.delete(user)
+        if (mounted !== state || !state?.panel?.isConnected) {
+          resolve(null)
+          continue
+        }
+        activeTargetResolves++
+        Promise.resolve(resolveTargetIdentity(user, state))
+          .then(resolve, () => resolve(null))
+          .finally(() => {
+            activeTargetResolves--
+            drainTargetResolves()
+          })
+      }
+    }
+
+    const queueTargetResolve = (user, state) => {
+      if (targetResolveRequests.has(user)) return targetResolveRequests.get(user)
+      if (targetResolveQueued.has(user)) return Promise.resolve(null)
+      targetResolveQueued.add(user)
+      return new Promise(resolve => {
+        targetResolveQueue.push({ user, state, resolve })
+        drainTargetResolves()
+      })
     }
 
     const resolveMissingTargets = (state = mounted) => {
@@ -3647,9 +3736,9 @@
         const info = getTargetMetadata(user, state.history)
         if (info.channelId && info.handle && info.name) continue
         if ((targetResolveRetryAt.get(user) || 0) > Date.now()) continue
-        const before = targetResolveRequests.has(user)
-        tasks.push(resolveTargetIdentity(user, state))
-        if (!before && targetResolveRequests.has(user)) started = true
+        const before = targetResolveRequests.has(user) || targetResolveQueued.has(user)
+        tasks.push(queueTargetResolve(user, state))
+        if (!before && (targetResolveRequests.has(user) || targetResolveQueued.has(user))) started = true
       }
       if (started && state.panel?.isConnected) renderTargets(state)
       return tasks
@@ -3935,7 +4024,10 @@
         state.readerScrollIntent = false
         state.history.follow = true
         messageSearchClear.hidden = !state.messageSearch.value
-        if (state.history.enabled && !state.history.supportOnly) renderMessages(state, true)
+        if (state.history.enabled && !state.history.supportOnly) {
+          if (document.hidden) renderMessages(state, true)
+          else scheduleMessageRender(state)
+        }
       })
       messageSearchClear.addEventListener('click', () => {
         state.messageSearch.value = ''
@@ -3952,7 +4044,10 @@
         state.readerScrollIntent = false
         state.history.follow = true
         supportSearchClear.hidden = !state.supportSearch.value
-        if (state.history.enabled && state.history.supportOnly) renderMessages(state, true)
+        if (state.history.enabled && state.history.supportOnly) {
+          if (document.hidden) renderMessages(state, true)
+          else scheduleMessageRender(state)
+        }
       })
       supportSearchClear.addEventListener('click', () => {
         clearLocatedRecord(state)
@@ -3974,6 +4069,7 @@
       state.status = $('.ytcf-target-status', panel)
       state.targetMode = 'include'
       state.updateSettings = (settings, message = '') => {
+        filterStateVersion++
         state.history.settings = settings
         const saved = saveSettings(state.history)
         showTargetStatus(state, saved ? message : '此瀏覽器無法儲存設定；設定僅保留至本次頁面結束。')
@@ -4019,7 +4115,7 @@
       $('.ytcf-mode-include', panel).addEventListener('click', () => setTargetMode('include'))
       $('.ytcf-mode-exclude', panel).addEventListener('click', () => setTargetMode('exclude'))
       const searchUsersInput = $('[name="search-users"]', panel)
-      searchUsersInput.addEventListener('input', () => renderTargets(state))
+      searchUsersInput.addEventListener('input', () => scheduleRenderTargets(state))
       targetSearchClear.addEventListener('click', () => {
         searchUsersInput.value = ''
         renderTargets(state)
@@ -4088,6 +4184,10 @@
 
     const unmount = () => {
       if (!mounted) return
+      if (mounted.targetRenderFrame) {
+        cancelAnimationFrame(mounted.targetRenderFrame)
+        mounted.targetRenderFrame = 0
+      }
       rememberReaderPosition(mounted)
       releaseMessageViews(mounted)
       cancelNativeStickySync(mounted)
@@ -4119,6 +4219,7 @@
         !mounted.scButton.isConnected || !mounted.panel.isConnected)) unmount()
       if (mounted || !header || !menu || !sourceItems || !scroller?.parentElement) return
       const state = { history: getHistory(channel), header, scroller, items: sourceItems,
+        lastHref: location.href,
         renderer: scroller.closest('yt-live-chat-renderer'),
         host: scroller.parentElement, sourceInert: scroller.inert,
         sourceAriaHidden: scroller.getAttribute('aria-hidden') }
@@ -4186,9 +4287,20 @@
         state.stickyResizeObserver.observe(scroller)
       }
       state.observer = new MutationObserver(mutations => {
-        if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
+        const href = location.href
+        if (href !== state.lastHref || !state.history.channel.startsWith('channel:')) {
+          state.lastHref = href
+          if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
+        }
+        if (mutations.every(m => m.type === 'attributes' && m.attributeName === 'style' && m.target === sourceItems)) {
+          if (!state.history.enabled && state.hasNativeTargets) {
+            state.stickyTransformTicks = 0
+            scheduleNativeStickySync(state)
+          }
+          return
+        }
         if (captureMutations(mutations, state.history)) scheduleMessageRender(state)
-        if (!state.history.enabled && (state.hasNativeTargets || $(`.${TARGET_HIGHLIGHT_CLASS}`, sourceItems))) {
+        if (!state.history.enabled && state.hasNativeTargets) {
           state.stickyTransformTicks = 0
           scheduleNativeStickySync(state)
         }
@@ -4196,6 +4308,7 @@
       state.observer.observe(sourceItems, { childList: true, subtree: true, characterData: true,
         attributes: true, attributeFilter: ['author-type', 'type', 'is-deleted', 'author-external-channel-id', 'style', 'src', 'alt'] })
       mounted = state
+      state.hasNativeTargets = Boolean($(`.${TARGET_HIGHLIGHT_CLASS}`, sourceItems))
       setEnabled(state, state.history.enabled, state.history.supportOnly)
       if (!state.history.enabled) syncNativeStickyTarget(state)
       updateArchiveStatus(state.history)
@@ -4218,6 +4331,7 @@
 
     const syncSettings = () => {
       pageSettings = null
+      filterStateVersion++
       const settings = loadSettings()
       for (const history of histories.values()) {
         history.settings = { ...settings, users: [...settings.users], excludedUsers: [...settings.excludedUsers] }
@@ -4236,6 +4350,7 @@
 
     const syncSupportFilter = () => {
       pageSupportFilter = null
+      filterStateVersion++
       const filter = loadSupportFilter()
       for (const history of histories.values()) {
         history.supportFilter = cloneSupportFilter(filter)
