@@ -327,7 +327,7 @@
     }
   }
 
-  let extConfig = readInitialExtConfig()
+  let extConfig = Object.freeze(readInitialExtConfig())
   let syncedData = {
     musicVolume: readInitialMusicVolume(),
     chatSettings: null,
@@ -409,7 +409,7 @@
     }
 
     if (payload.type === 'SYNC_STATE') {
-      const nextConfig = normalizeExtConfig(payload.extConfig)
+      const nextConfig = Object.freeze(normalizeExtConfig(payload.extConfig))
       const configChanged = !jsonEqual(extConfig, nextConfig)
       extConfig = nextConfig
 
@@ -483,7 +483,7 @@
   }
 
   const api = {
-    getConfig: () => ({ ...extConfig }),
+    getConfig: () => extConfig,
     getMusicVolume: () => (syncedData.musicVolume ? { ...syncedData.musicVolume } : null),
     getSyncedData: () => ({
       musicVolume: syncedData.musicVolume ? { ...syncedData.musicVolume } : null,

@@ -2187,17 +2187,25 @@
       milestone: '會員里程碑',
       membershipGift: '會員贈禮',
     }
+    const MEMBERSHIP_EVENT_ENTRIES = Object.entries(MEMBERSHIP_EVENT_SELECTORS)
 
-    const readMessage = (line, shouldKeep = null) => {
-      let author = $(AUTHOR_NAME_SELECTOR, line)
+    const readMessage = (line, shouldKeep = null, prefoundAuthor = null) => {
+      let author = prefoundAuthor || $(AUTHOR_NAME_SELECTOR, line)
       const data = rendererData(line)
       const identity = data.header?.sponsorshipsLiveChatHeaderRenderer || data
-      const superChat = line.matches('yt-live-chat-paid-message-renderer')
-      const superSticker = line.matches('yt-live-chat-paid-sticker-renderer')
-      const isGift = line.matches(GIFT_MESSAGE_SELECTOR)
+      const tag = typeof line.tagName === 'string' ? line.tagName.toLowerCase() : ''
+      let superChat = false
+      let superSticker = false
+      let isGift = false
+      let supportEvent = ''
+      if (tag !== 'yt-live-chat-text-message-renderer') {
+        superChat = line.matches('yt-live-chat-paid-message-renderer')
+        superSticker = line.matches('yt-live-chat-paid-sticker-renderer')
+        isGift = line.matches(GIFT_MESSAGE_SELECTOR)
+        supportEvent = superSticker ? 'superSticker' : superChat ? 'superChat' : isGift ? 'gift'
+          : MEMBERSHIP_EVENT_ENTRIES.find(([, selector]) => line.matches(selector))?.[0] || ''
+      }
       const paid = superChat || superSticker
-      let supportEvent = superSticker ? 'superSticker' : superChat ? 'superChat' : isGift ? 'gift'
-        : Object.entries(MEMBERSHIP_EVENT_SELECTORS).find(([, selector]) => line.matches(selector))?.[0] || ''
       // Other name-restoring scripts may change the DOM. Keep identity based
       // on YouTube's original author handle and stable channel ID.
       const originalName = textValue(identity.authorName) || textValue(data.authorName)
@@ -3105,7 +3113,7 @@
           info.supportEvent || info.moderator || info.broadcaster || info.verified ||
           includesAuthor(history.settings.users, info)
         )
-      })
+      }, author)
       applyNativeTargetHighlight(line, candidate, history.settings)
       if (!message) return false
       const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)

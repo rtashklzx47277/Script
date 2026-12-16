@@ -347,20 +347,21 @@
     })
 
     const checkClockLifecycle = () => {
-      if (!isClockEnabled() || document.hidden) return
+      if (!isClockEnabled() || document.hidden) return false
       if (
         !progressBar?.isConnected ||
         !currentClock?.isConnected ||
         $('.ytp-chrome-bottom .ytp-progress-bar') !== progressBar
       ) {
         main(videoId)
+        return true
       }
+      return false
     }
 
     const onVisibilityChange = () => {
       if (document.hidden) return
-      checkClockLifecycle()
-      updateClock()
+      if (!checkClockLifecycle()) updateClock()
     }
 
     document.addEventListener?.('visibilitychange', onVisibilityChange)

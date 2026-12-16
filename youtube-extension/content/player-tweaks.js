@@ -2822,6 +2822,8 @@
     const { signal } = controller
     let musicVolumePointerActive = false
     let lastMusicVolumeGestureAt = 0
+    let lastSkippedHoverTarget = null
+    let lastMusicTimeupdateCheckAt = 0
     let forcedPlayingVideo = null
     let forcedPlayingTicks = 0
 
@@ -2986,6 +2988,7 @@
       if (signal.aborted) return
       if (Array.isArray(changedKeys) && changedKeys.includes('musicVolume')) {
         musicVolumeCacheLoaded = false
+        lastMusicTimeupdateCheckAt = 0
         if (!userAdjustedMusicVolume) {
           applySavedMusicVolume({ forcePlayer: true, activateGain: false, refresh: true })
         }
@@ -2993,11 +2996,19 @@
     })
 
     const syncLazyWizSlider = (event) => {
+      if (event.type === 'pointerover' && event.target && event.target === lastSkippedHoverTarget) return
       if (musicVolumePointerActive || isApplyingMusicVolume || !isRememberMusicVolumeEnabled()) return
-      const rawTarget = eventTarget(event)
+      const directTarget = event?.target
+      const rawTarget = directTarget && directTarget.nodeType === 1 && !directTarget.shadowRoot
+        ? directTarget
+        : eventTarget(event)
       if (!(rawTarget instanceof Node)) return
       const element = rawTarget?.closest ? rawTarget : rawTarget?.parentElement
-      if (!element?.closest?.(MUSIC_VOLUME_CONTROL_SELECTOR)) return
+      if (!element?.closest?.(MUSIC_VOLUME_CONTROL_SELECTOR)) {
+        if (event.type === 'pointerover') lastSkippedHoverTarget = directTarget || null
+        return
+      }
+      lastSkippedHoverTarget = null
       const wizSlider = $('.ytMusicMiniPlayerVolumeWrapper input[type="range"]')
       if (!wizSlider) return
       const saved = !userAdjustedMusicVolume ? loadSavedMusicVolume() : null
@@ -3132,12 +3143,16 @@
       if (forcedPlayingVideo !== target) {
         forcedPlayingVideo = target
         forcedPlayingTicks = 0
+        lastMusicTimeupdateCheckAt = 0
       }
       if (forcedPlayingTicks < 2) {
         forcedPlayingTicks++
         applySavedMusicVolume({ forcePlayer: true, activateGain: true })
         return
       }
+      const now = Date.now()
+      if (now - lastMusicTimeupdateCheckAt < 2000) return
+      lastMusicTimeupdateCheckAt = now
       const saved = loadSavedMusicVolume()
       const cur = readAuthoritativePlayerVolumeState()
       if (saved && cur && (cur.volume !== saved.volume || cur.muted !== saved.muted)) {
@@ -3180,6 +3195,7 @@
       controller.abort()
       unsubMusicStorage?.()
       applySavedMusicVolumeHook = null
+      lastSkippedHoverTarget = null
       flushPendingMusicVolumeSave()
       if (musicVolumeBadgeTimer) {
         clearTimeout(musicVolumeBadgeTimer)

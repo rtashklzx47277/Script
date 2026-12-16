@@ -37,6 +37,7 @@
   let lastViewportWidth = ''
   let layoutSyncFrame = 0
   let pendingWaitCancel = null
+  let ensureChatObserver = () => {}
   let wasEnabled = isLayoutEnabled()
 
   const getViewportWidth = () => {
@@ -373,11 +374,11 @@
   }
 
   const collectElements = () => {
-    watchFlexy = $('ytd-watch-flexy')
-    chat = $('#chat')
-    moviePlayer = $('#movie_player')
-    video = $('#movie_player video')
-    sizeButton = $('.ytp-size-button')
+    if (!watchFlexy?.isConnected) watchFlexy = $('ytd-watch-flexy')
+    if (!chat?.isConnected) chat = $('#chat')
+    if (!moviePlayer?.isConnected) moviePlayer = $('#movie_player')
+    if (!video?.isConnected) video = moviePlayer?.querySelector?.('video') || $('#movie_player video')
+    if (!sizeButton?.isConnected) sizeButton = moviePlayer?.querySelector?.('.ytp-size-button') || $('.ytp-size-button')
 
     return Boolean(watchFlexy && moviePlayer && video)
   }
@@ -521,6 +522,7 @@
   const syncLayout = () => {
     if (!isLayoutEnabled()) return
     collectElements()
+    ensureChatObserver()
     if (!watchFlexy || !moviePlayer || !video) return
 
     if (isFullscreen()) {
@@ -559,15 +561,33 @@
   }
 
   const monitorLayout = () => {
-    const observer = new MutationObserver(queueLayoutSync)
+    const flexyObserver = new MutationObserver(queueLayoutSync)
+    const chatObserver = new MutationObserver(queueLayoutSync)
     const playerObserver = new MutationObserver(queueLayoutSync)
     const monitoredVideo = video
+    let observedChat = null
 
-    observer.observe(watchFlexy, {
+    const syncChatObserver = () => {
+      const nextChat = chat && chat.isConnected ? chat : null
+      if (nextChat === observedChat) return
+      chatObserver.disconnect()
+      observedChat = nextChat
+      if (nextChat) {
+        chatObserver.observe(nextChat, {
+          attributes: true,
+          attributeFilter: ['collapsed']
+        })
+      }
+    }
+
+    ensureChatObserver = syncChatObserver
+
+    flexyObserver.observe(watchFlexy, {
       attributes: true,
-      subtree: true,
-      attributeFilter: ['theater', 'collapsed']
+      attributeFilter: ['theater']
     })
+
+    syncChatObserver()
 
     playerObserver.observe(moviePlayer, {
       attributes: true,
@@ -590,7 +610,9 @@
     monitoredVideo.addEventListener('ended', onPlaybackState)
 
     return () => {
-      observer.disconnect()
+      ensureChatObserver = () => {}
+      flexyObserver.disconnect()
+      chatObserver.disconnect()
       playerObserver.disconnect()
       clearInterval(heartbeat)
       document.removeEventListener('fullscreenchange', queueLayoutSync)
@@ -621,6 +643,11 @@
     return () => {
       stopMonitoring()
       currentLayout = ''
+      watchFlexy = null
+      chat = null
+      moviePlayer = null
+      video = null
+      sizeButton = null
 
       if (autoTheaterTimer) {
         clearTimeout(autoTheaterTimer)

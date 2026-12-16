@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.7',
+  manifestVersion = '1.0.8',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.7')
+  assert.equal(manifest.version, '1.0.8')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.7')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.8')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -4967,4 +4967,387 @@ test('v1.0.7 performance regression: refresh fast path, chat timer sleep, settle
   for (const fn of wDocListeners.get('yt-navigate-finish') || []) fn()
   await flushMicrotasks()
   assert.equal(wTerminated, 1)
+})
+
+// =========================================================================
+// 14. Performance regression tests (v1.0.8)
+// =========================================================================
+test('v1.0.8 performance regression: frozen config reuse, Music hover/timeupdate throttling, chat readMessage fast path, and targeted layout observers', async () => {
+  // 14a. main-runtime getConfig() returns the same frozen reference until SYNC_STATE changes config
+  const rtChrome = createChromeMock({
+    syncInitial: { [configApi.STORAGE_KEYS.extConfig]: { ...configApi.DEFAULT_EXT_CONFIG } },
+  })
+  const rtHarness = createDualWorldHarness({ chrome: rtChrome })
+  await flushMicrotasks()
+  const cfgA = rtHarness.mainWin.__youtubeTweaksExt.getConfig()
+  const cfgB = rtHarness.mainWin.__youtubeTweaksExt.getConfig()
+  assert.equal(Object.isFrozen(cfgA), true)
+  assert.equal(cfgA, cfgB)
+  rtChrome.storage.sync.set({
+    [configApi.STORAGE_KEYS.extConfig]: { ...configApi.DEFAULT_EXT_CONFIG, liveClockFormat: 5 },
+  })
+  await flushMicrotasks()
+  const cfgC = rtHarness.mainWin.__youtubeTweaksExt.getConfig()
+  assert.equal(cfgC.liveClockFormat, 5)
+  assert.notEqual(cfgC, cfgA)
+  assert.equal(Object.isFrozen(cfgC), true)
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this.scrollTop = 0
+      this.scrollHeight = 200
+      this.clientHeight = 100
+      this.textContent = ''
+      this._textContent = ''
+      this.className = ''
+      this.paused = false
+      this.volume = 0.5
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === docRef || cur === curHtml) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() { return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children] }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => { const s = set(); const next = force === undefined ? !s.has(n) : !!force; if (next) s.add(n); else s.delete(n); commit(s); return next },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx + 1, 0, el) }
+      else if (pos === 'beforebegin' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx, 0, el) }
+      return el
+    }
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null } }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    removeEventListener(t, fn) { if (this.listeners.has(t)) this.listeners.set(t, this.listeners.get(t).filter((f) => f !== fn)) }
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
+    click() {}
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attr = p.match(/^\[([^=\]^]+)(\^?)=(?:"([^"]*)")?\]$/)
+        if (attr) return attr[3] === undefined ? el.attrs.has(attr[1]) : (attr[2] === '^' ? String(el.getAttribute(attr[1]) || '').startsWith(attr[3]) : el.getAttribute(attr[1]) === attr[3])
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]^]+)(\^?)=(?:"([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[4] === undefined ? el.attrs.has(tagAttr[2]) : (tagAttr[3] === '^' ? String(el.getAttribute(tagAttr[2]) || '').startsWith(tagAttr[4]) : el.getAttribute(tagAttr[2]) === tagAttr[4]))
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  // 14b. YouTube Music pointerover fast-skip and timeupdate 2s throttle
+  let docRef = null
+  let curHtml = new El('html')
+  const mHead = curHtml.appendChild(new El('head'))
+  const mBody = curHtml.appendChild(new El('body'))
+  const mMp = mBody.appendChild(new El('div'))
+  mMp.id = 'movie_player'
+  let musicVol = 35
+  let musicGetVolCalls = 0
+  mMp.getVolume = () => { musicGetVolCalls++; return musicVol }
+  mMp.setVolume = (v) => { musicVol = Number(v); mVid.volume = Number(v) / 100 }
+  const mVid = mMp.appendChild(new El('video'))
+  const nonVolEl = mBody.appendChild(new El('div'))
+  let composedPathCalls = 0
+  let nonVolClosestCalls = 0
+  nonVolEl.closest = () => { nonVolClosestCalls++; return null }
+
+  let fakeNow = 10000
+  class MockDate extends Date { static now() { return fakeNow } }
+  const mDocListeners = new Map()
+  const mTimers = createFakeTimers()
+  const mWin = {
+    document: {
+      readyState: 'complete',
+      head: mHead,
+      body: mBody,
+      documentElement: curHtml,
+      createElement: (t) => new El(t),
+      querySelector: (s) => curHtml.querySelector(s),
+      querySelectorAll: (s) => curHtml.querySelectorAll(s),
+      addEventListener: (t, fn) => { if (!mDocListeners.has(t)) mDocListeners.set(t, []); mDocListeners.get(t).push(fn) },
+      removeEventListener: () => {},
+    },
+    location: { href: 'https://music.youtube.com/', hostname: 'music.youtube.com', origin: 'https://music.youtube.com', pathname: '/' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getMusicVolume: () => ({ volume: 35, muted: false }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+    },
+  }
+  docRef = mWin.document
+  mWin.window = mWin
+  mWin.globalThis = mWin
+  runScript('content/player-tweaks.js', {
+    ...mWin,
+    console,
+    Date: MockDate,
+    setTimeout: mTimers.setTimeout,
+    clearTimeout: mTimers.clearTimeout,
+    setInterval: mTimers.setInterval,
+    clearInterval: mTimers.clearInterval,
+  })
+  for (let i = 0; i < 10; i++) {
+    for (const fn of mDocListeners.get('pointerover') || []) {
+      fn({ type: 'pointerover', target: nonVolEl, composedPath: () => { composedPathCalls++; return [nonVolEl] } })
+    }
+  }
+  assert.equal(composedPathCalls, 0)
+  assert.equal(nonVolClosestCalls, 1)
+
+  const fireTimeupdate = () => {
+    for (const fn of mDocListeners.get('timeupdate') || []) fn({ type: 'timeupdate', target: mVid })
+  }
+  fireTimeupdate() // forcedTick 1
+  fireTimeupdate() // forcedTick 2
+  const getVolAfterWarmup = musicGetVolCalls
+  fireTimeupdate() // first steady check sets lastMusicTimeupdateCheckAt = 10000
+  const getVolAfterCheck1 = musicGetVolCalls
+  assert.ok(getVolAfterCheck1 > getVolAfterWarmup)
+  fakeNow = 10500
+  fireTimeupdate()
+  fakeNow = 11500
+  fireTimeupdate()
+  assert.equal(musicGetVolCalls, getVolAfterCheck1) // throttled within 2000ms
+  fakeNow = 12500
+  fireTimeupdate()
+  assert.ok(musicGetVolCalls > getVolAfterCheck1) // resumes after >= 2000ms
+
+  // 14c. chat-tweaks captureLine avoids duplicate #author-name query and skips support-renderer matches() for ordinary messages
+  curHtml = new El('html')
+  const chHead = curHtml.appendChild(new El('head'))
+  const chBody = curHtml.appendChild(new El('body'))
+  const chApp = chBody.appendChild(new El('yt-live-chat-app'))
+  const chRenderer = chApp.appendChild(new El('yt-live-chat-renderer'))
+  const chHeader = chRenderer.appendChild(new El('yt-live-chat-header-renderer'))
+  const chActions = chHeader.appendChild(new El('div'))
+  chActions.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  chActions.appendChild(new El('div')).id = 'close-button'
+  const chList = chRenderer.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const chScroller = chList.appendChild(new El('div')); chScroller.id = 'item-scroller'
+  const chItems = chScroller.appendChild(new El('div')); chItems.id = 'items'
+  chList.appendChild(new El('div')).id = 'show-more'
+
+  const plainMsg = chItems.appendChild(new El('yt-live-chat-text-message-renderer'))
+  plainMsg.id = 'plain-14c'
+  const pAuth = plainMsg.appendChild(new El('span')); pAuth.id = 'author-name'; pAuth.textContent = '@plain14c'
+  const pBody = plainMsg.appendChild(new El('span')); pBody.id = 'message'; pBody.textContent = 'hello'
+  let authorQueries = 0
+  let paidMatchesCalls = 0
+  const origQuerySel = plainMsg.querySelector.bind(plainMsg)
+  plainMsg.querySelector = (sel) => {
+    if (String(sel).includes('#author-name')) authorQueries++
+    return origQuerySel(sel)
+  }
+  const origMatches = plainMsg.matches.bind(plainMsg)
+  plainMsg.matches = (sel) => {
+    if (
+      sel === 'yt-live-chat-paid-message-renderer' ||
+      sel === 'yt-live-chat-paid-sticker-renderer' ||
+      sel === 'yt-gift-message-view-model'
+    ) {
+      paidMatchesCalls++
+    }
+    return origMatches(sel)
+  }
+
+  const chTimers = createFakeTimers()
+  const chDoc = {
+    readyState: 'complete',
+    hidden: false,
+    head: chHead,
+    body: chBody,
+    documentElement: curHtml,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => curHtml.querySelector(s),
+    querySelectorAll: (s) => curHtml.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  docRef = chDoc
+  const chWin = {
+    document: chDoc,
+    location: { href: 'https://www.youtube.com/live_chat?v=perf14c', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=perf14c' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    setTimeout: chTimers.setTimeout,
+    clearTimeout: chTimers.clearTimeout,
+    setInterval: chTimers.setInterval,
+    clearInterval: chTimers.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: () => {},
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  chWin.window = chWin
+  chWin.globalThis = chWin
+  runScript('content/chat-tweaks.js', chWin)
+  await flushMicrotasks()
+  assert.equal(authorQueries, 1)
+  assert.equal(paidMatchesCalls, 0)
+
+  // 14d. live-layout uses direct non-subtree observers and skips redundant document queries while connected
+  curHtml = new El('html')
+  curHtml.appendChild(new El('head'))
+  const lBody = curHtml.appendChild(new El('body'))
+  const flexy = lBody.appendChild(new El('ytd-watch-flexy'))
+  flexy.theater = true
+  const chatEl = flexy.appendChild(new El('div')); chatEl.id = 'chat'
+  const lMp = lBody.appendChild(new El('div')); lMp.id = 'movie_player'
+  lMp.appendChild(new El('video'))
+  lMp.appendChild(new El('button')).className = 'ytp-size-button'
+  let docQueryCount = 0
+  const obsRecords = []
+  let lRafId = 1
+  const lTimers = createFakeTimers()
+  const lDoc = {
+    hidden: false,
+    head: curHtml.children[0],
+    body: lBody,
+    documentElement: curHtml,
+    fullscreenElement: null,
+    querySelector: (s) => { docQueryCount++; return curHtml.querySelector(s) },
+    createElement: (t) => new El(t),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  docRef = lDoc
+  const lWin = {
+    document: lDoc,
+    location: { pathname: '/watch' },
+    innerWidth: 1600,
+    innerHeight: 900,
+    scrollY: 0,
+    scrollTo: () => {},
+    screen: { availWidth: 1920 },
+    getComputedStyle: () => ({ display: 'none', visibility: 'hidden' }),
+    MutationObserver: class {
+      observe(target, opts) { obsRecords.push({ target, opts }) }
+      disconnect() {}
+    },
+    Event: class { constructor(t) { this.type = t } },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => {},
+    requestAnimationFrame: (fn) => { const id = lRafId++; queueMicrotask(fn); return id },
+    cancelAnimationFrame: () => {},
+    setTimeout: lTimers.setTimeout,
+    clearTimeout: lTimers.clearTimeout,
+    setInterval: lTimers.setInterval,
+    clearInterval: lTimers.clearInterval,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      onConfigChange: () => () => {},
+    },
+  }
+  lWin.window = lWin
+  runScript('content/live-layout.js', lWin)
+  await flushMicrotasks()
+
+  assert.equal(obsRecords.every((r) => !r.opts.subtree), true)
+  assert.ok(obsRecords.some((r) => r.target === flexy && r.opts.attributeFilter?.includes('theater')))
+  assert.ok(obsRecords.some((r) => r.target === chatEl && r.opts.attributeFilter?.includes('collapsed')))
+  const queriesAfterBoot = docQueryCount
+  for (let i = 0; i < 4; i++) {
+    lTimers.runAll()
+    await flushMicrotasks()
+  }
+  assert.equal(docQueryCount, queriesAfterBoot)
 })
