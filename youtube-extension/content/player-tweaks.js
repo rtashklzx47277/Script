@@ -2348,11 +2348,8 @@
             if (node === tabBar || node.id === 'yt-shorts-panel-tabs' || node.closest?.('#yt-shorts-panel-tabs')) {
               continue
             }
-            if (node.matches?.('ytd-shorts')) return true
-            if (!hasShortsRoot && (
-              node.matches?.('ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel') ||
-              node.querySelector?.('ytd-shorts, ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel')
-            )) {
+            if (node.matches?.('ytd-shorts, ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel')) return true
+            if (!hasShortsRoot && node.querySelector?.('ytd-shorts, ytd-reel-video-renderer, ytd-reel-video-renderer-cow, #anchored-panel')) {
               return true
             }
           }

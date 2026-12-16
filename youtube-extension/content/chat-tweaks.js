@@ -1174,7 +1174,7 @@
     }
     const MAX_CONCURRENT_TARGET_RESOLVES = 4
     const targetResolveQueue = []
-    const targetResolveQueued = new Set()
+    const targetResolveQueued = new Map()
     let activeTargetResolves = 0
     let filterStateVersion = 0
     const saveSupportFilter = filter => {
@@ -1390,14 +1390,55 @@
       const handle = displayHandle(record.profileHandle) || displayHandle(record.authorHandle) || displayHandle(record.authorName) || ''
       const name = (record.profileName || (!String(record.authorName || '').startsWith('@') ? record.authorName : '') || '').trim()
       if (!channelId && !handle && !name) return
+      const createdAt = Number.isFinite(record.createdAt) ? record.createdAt : 0
+      const order = Number.isFinite(record.order) ? record.order : 0
       const keys = [record.user, channelId].filter(Boolean)
       for (const key of keys) {
         const prev = history.authorMetaIndex.get(key)
-        const nextId = channelId || prev?.channelId || ''
-        const nextHandle = handle && (!prev?.handle || prev.handle === prev.handle.toLowerCase()) ? handle : (prev?.handle || handle || '')
-        const nextName = name || prev?.name || ''
-        if (!prev || prev.channelId !== nextId || prev.handle !== nextHandle || prev.name !== nextName) {
-          history.authorMetaIndex.set(key, { channelId: nextId, handle: nextHandle, name: nextName })
+        const isNewer = !prev || createdAt > prev.createdAt || (createdAt === prev.createdAt && order >= prev.order)
+        let nextId
+        let nextHandle
+        let nextName
+        let nextCreatedAt
+        let nextOrder
+        if (isNewer) {
+          nextId = channelId || prev?.channelId || ''
+          const sameLowerHandle = Boolean(prev?.handle && handle && prev.handle.toLowerCase() === handle.toLowerCase())
+          nextHandle = handle && (!prev?.handle || prev.handle === prev.handle.toLowerCase() || !sameLowerHandle)
+            ? handle
+            : (prev?.handle || handle || '')
+          nextName = name || prev?.name || ''
+          nextCreatedAt = createdAt
+          nextOrder = order
+        } else {
+          nextId = prev.channelId || channelId
+          const upgradeCase = Boolean(
+            prev.handle &&
+            handle &&
+            prev.handle === prev.handle.toLowerCase() &&
+            handle !== handle.toLowerCase() &&
+            prev.handle.toLowerCase() === handle.toLowerCase()
+          )
+          nextHandle = (!prev.handle || upgradeCase) ? (handle || prev.handle) : prev.handle
+          nextName = prev.name || name
+          nextCreatedAt = prev.createdAt
+          nextOrder = prev.order
+        }
+        if (
+          !prev ||
+          prev.channelId !== nextId ||
+          prev.handle !== nextHandle ||
+          prev.name !== nextName ||
+          prev.createdAt !== nextCreatedAt ||
+          prev.order !== nextOrder
+        ) {
+          history.authorMetaIndex.set(key, {
+            channelId: nextId,
+            handle: nextHandle,
+            name: nextName,
+            createdAt: nextCreatedAt,
+            order: nextOrder,
+          })
         }
       }
     }
@@ -1439,11 +1480,16 @@
           seenHistories.add(item)
           const idx = item.authorMetaIndex
           if (!idx) continue
-          const hit = idx.get(user) || (channelId ? idx.get(channelId) : null)
-          if (!hit) continue
-          if (!channelId && hit.channelId) channelId = hit.channelId
-          if (hit.handle && (!handle || handle === handle.toLowerCase())) handle = hit.handle
-          if (!name && hit.name) name = hit.name
+          const mergeHit = (hit) => {
+            if (!hit) return
+            if (!channelId && hit.channelId) channelId = hit.channelId
+            if (hit.handle && (!handle || handle === handle.toLowerCase())) handle = hit.handle
+            if (!name && hit.name) name = hit.name
+          }
+          mergeHit(idx.get(user))
+          if ((!channelId || !handle || !name) && channelId && channelId !== user) {
+            mergeHit(idx.get(channelId))
+          }
           if (channelId && handle && name) break
         }
       }
@@ -3699,6 +3745,16 @@
       return request
     }
 
+    const clearTargetResolveQueue = (state = null) => {
+      for (let i = targetResolveQueue.length - 1; i >= 0; i--) {
+        const entry = targetResolveQueue[i]
+        if (state && entry.state !== state) continue
+        targetResolveQueue.splice(i, 1)
+        targetResolveQueued.delete(entry.user)
+        entry.resolve(null)
+      }
+    }
+
     const drainTargetResolves = () => {
       while (activeTargetResolves < MAX_CONCURRENT_TARGET_RESOLVES && targetResolveQueue.length) {
         const { user, state, resolve } = targetResolveQueue.shift()
@@ -3718,13 +3774,16 @@
     }
 
     const queueTargetResolve = (user, state) => {
-      if (targetResolveRequests.has(user)) return targetResolveRequests.get(user)
-      if (targetResolveQueued.has(user)) return Promise.resolve(null)
-      targetResolveQueued.add(user)
-      return new Promise(resolve => {
-        targetResolveQueue.push({ user, state, resolve })
-        drainTargetResolves()
-      })
+      const target = normalizeAccount(user)
+      if (!target) return Promise.resolve(null)
+      if (targetResolveRequests.has(target)) return targetResolveRequests.get(target)
+      if (targetResolveQueued.has(target)) return targetResolveQueued.get(target)
+      let resolveEntry
+      const promise = new Promise(resolve => { resolveEntry = resolve })
+      targetResolveQueued.set(target, promise)
+      targetResolveQueue.push({ user: target, state, resolve: resolveEntry })
+      drainTargetResolves()
+      return promise
     }
 
     const resolveMissingTargets = (state = mounted) => {
@@ -4184,6 +4243,7 @@
 
     const unmount = () => {
       if (!mounted) return
+      clearTargetResolveQueue(mounted)
       if (mounted.targetRenderFrame) {
         cancelAnimationFrame(mounted.targetRenderFrame)
         mounted.targetRenderFrame = 0

@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.5',
+  manifestVersion = '1.0.6',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.5')
+  assert.equal(manifest.version, '1.0.6')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.5')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.6')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -3966,4 +3966,520 @@ test('v1.0.5 performance regression: host-scoped hydration, cached Music volume,
 
   wTimers.runAll()
   assert.equal(workerTerminations, 1)
+})
+
+// =========================================================================
+// 12. Audit regression tests (v1.0.6)
+// =========================================================================
+test('v1.0.6 regression: unmount clears queued target resolves, authorMetaIndex merges cross-key & keeps newer names, Shorts matches direct additions', async () => {
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.dataset = {}
+      this.style = { setProperty: () => {}, removeProperty: () => {} }
+      this.listeners = new Map()
+      this.hidden = false
+      this.checked = false
+      this.indeterminate = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollTop = 0
+      this.scrollHeight = 200
+      this.clientHeight = 100
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur === docRef || cur === curHtml) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() { return (this._textContent || '') + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.replaceChildren() }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() { return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children] }
+    get attributes() {
+      const m = new Map(this.attrs)
+      if (this.className) m.set('class', this.className)
+      return [...m].map(([name, value]) => ({ name, value }))
+    }
+    get classList() {
+      const self = this
+      const set = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (s) => { self.className = [...s].join(' ') }
+      return {
+        contains: (n) => set().has(n),
+        add: (...names) => { const s = set(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = set(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (n, force) => { const s = set(); const next = force === undefined ? !s.has(n) : !!force; if (next) s.add(n); else s.delete(n); commit(s); return next },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    append(...nodes) { for (const n of nodes) this.appendChild(n) }
+    insertBefore(c, ref) {
+      c._parent = this
+      c.parentElement = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      return c
+    }
+    insertAdjacentElement(pos, el) {
+      if (!this.parentElement) return el
+      const sibs = this.parentElement.children
+      const idx = sibs.indexOf(this)
+      if (pos === 'afterend' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx + 1, 0, el) }
+      else if (pos === 'beforebegin' && idx >= 0) { el.remove?.(); el.parentElement = this.parentElement; sibs.splice(idx, 0, el) }
+      return el
+    }
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((x) => x !== this); this.parentElement = null } }
+    replaceChildren() { for (const c of [...this.children]) c.remove?.(); this.children.length = 0 }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'class') this.className = String(v); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true }
+    getAttribute(k) { return this.attrs.get(k) || null }
+    removeAttribute(k) { this.attrs.delete(k); if (k === 'hidden') this.hidden = false }
+    hasAttribute(k) { return this.attrs.has(k) }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn) }
+    removeEventListener(t, fn) { if (this.listeners.has(t)) this.listeners.set(t, this.listeners.get(t).filter((f) => f !== fn)) }
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e) }
+    cloneNode(deep = false) {
+      const c = new El(this.tagName)
+      for (const [k, v] of this.attrs) c.setAttribute(k, v)
+      c._textContent = this._textContent
+      if (deep) for (const ch of this.children) c.appendChild(ch.cloneNode(true))
+      return c
+    }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
+    click() {}
+    focus() {}
+    scrollIntoView() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 340, height: 40, bottom: 40 } }
+    getClientRects() { return [this.getBoundingClientRect()] }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        const tagAttr = p.match(/^([a-z0-9-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i)
+        if (tagAttr) return el.tagName === tagAttr[1].toLowerCase() && (tagAttr[3] === undefined ? el.attrs.has(tagAttr[2]) : el.getAttribute(tagAttr[2]) === tagAttr[3])
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('button.')) return el.tagName === 'button' && (el.className || '').split(/\s+/).includes(p.slice(7))
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  let docRef = null
+  let curHtml = new El('html')
+
+  // 12a. unmount() clears pending targetResolveQueue entries so remounted state can re-queue and resolve UCIDs 5 & 6
+  const head1 = curHtml.appendChild(new El('head'))
+  const body1 = curHtml.appendChild(new El('body'))
+  const app1 = body1.appendChild(new El('yt-live-chat-app'))
+  const renderer1 = app1.appendChild(new El('yt-live-chat-renderer'))
+  const header1 = renderer1.appendChild(new El('yt-live-chat-header-renderer'))
+  const actions1 = header1.appendChild(new El('div'))
+  actions1.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  actions1.appendChild(new El('div')).id = 'close-button'
+  const itemList1 = renderer1.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scroller1 = itemList1.appendChild(new El('div'))
+  scroller1.id = 'item-scroller'
+  const items1 = scroller1.appendChild(new El('div'))
+  items1.id = 'items'
+  const ownerLine = items1.appendChild(new El('yt-live-chat-text-message-renderer'))
+  ownerLine.setAttribute('author-type', 'owner')
+  const ownerSpan = ownerLine.appendChild(new El('span'))
+  ownerSpan.id = 'author-name'
+  ownerSpan.textContent = '@chan12a'
+  const ownerMsgBody = ownerLine.appendChild(new El('span'))
+  ownerMsgBody.id = 'message'
+  ownerMsgBody.textContent = 'hello'
+  itemList1.appendChild(new El('div')).id = 'show-more'
+
+  const pendingFetches = []
+  const fetchedIds = []
+  const timers1 = createFakeTimers()
+  const users6 = Array.from({ length: 6 }, (_, i) => `UC${String(i + 1).padStart(22, '1')}`)
+  const doc1 = {
+    readyState: 'complete',
+    hidden: false,
+    head: head1,
+    body: body1,
+    documentElement: curHtml,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => curHtml.querySelector(s),
+    querySelectorAll: (s) => curHtml.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  docRef = doc1
+  let rafSeq1 = 1
+  const win1 = {
+    document: doc1,
+    location: { href: 'https://www.youtube.com/live_chat?v=queue12a', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=queue12a' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: (_url, opts) => {
+      const bodyObj = JSON.parse(opts.body)
+      const id = bodyObj.browseId
+      fetchedIds.push(id)
+      return new Promise((resolve) => {
+        pendingFetches.push(() => resolve({
+          ok: true,
+          json: async () => ({
+            metadata: {
+              channelMetadataRenderer: {
+                externalId: id,
+                title: `Title-${id.slice(-2)}`,
+                vanityChannelUrl: `https://www.youtube.com/@handle_${id.slice(-2)}`,
+              },
+            },
+          }),
+        }))
+      })
+    },
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    setTimeout: timers1.setTimeout,
+    clearTimeout: timers1.clearTimeout,
+    setInterval: timers1.setInterval,
+    clearInterval: timers1.clearInterval,
+    requestAnimationFrame: (fn) => { const id = rafSeq1++; queueMicrotask(fn); return id },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: users6 },
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: () => {},
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  win1.window = win1
+  win1.globalThis = win1
+  runScript('content/chat-tweaks.js', win1)
+  await flushMicrotasks()
+
+  // Open funnel & target manager on state1 -> 4 fetches start, 2 stay queued
+  doc1.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  doc1.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+  assert.equal(fetchedIds.length, 4)
+
+  // Replace #item-scroller so 1s poll triggers unmount(state1) & mounts state2 BEFORE first 4 fetches settle
+  scroller1.remove()
+  const scroller2 = itemList1.insertBefore(new El('div'), itemList1.firstChild)
+  scroller2.id = 'item-scroller'
+  const items2 = scroller2.appendChild(new El('div'))
+  items2.id = 'items'
+  const ownerLine2 = items2.appendChild(new El('yt-live-chat-text-message-renderer'))
+  ownerLine2.setAttribute('author-type', 'owner')
+  const ownerSpan2 = ownerLine2.appendChild(new El('span'))
+  ownerSpan2.id = 'author-name'
+  ownerSpan2.textContent = '@chan12a'
+  const ownerMsg2 = ownerLine2.appendChild(new El('span'))
+  ownerMsg2.id = 'message'
+  ownerMsg2.textContent = 'hi2'
+  timers1.runAll() // unmount() + mount state2
+  await flushMicrotasks()
+
+  // Re-open funnel & target manager on state2
+  doc1.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  doc1.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+
+  // Drain all pending fetches; users 5 & 6 must be fetched and resolved on state2
+  while (pendingFetches.length) {
+    pendingFetches.shift()()
+    await flushMicrotasks(8)
+  }
+  await flushMicrotasks(8)
+  for (const id of users6.slice(4)) {
+    assert.ok(fetchedIds.includes(id), `Expected ${id} to be fetched after remount`)
+    const row = [...doc1.querySelectorAll('.ytcf-target-list li')].find((li) => li.dataset.targetUser === id)
+    assert.ok(row)
+    assert.equal(row.querySelector('.ytcf-target-name')?.textContent, `Title-${id.slice(-2)}`)
+  }
+
+  // 12b. authorMetaIndex merges user + channelId entries and prevents older archive from overwriting newer live name
+  curHtml = new El('html')
+  const head2 = curHtml.appendChild(new El('head'))
+  const body2 = curHtml.appendChild(new El('body'))
+  const app2 = body2.appendChild(new El('yt-live-chat-app'))
+  const renderer2 = app2.appendChild(new El('yt-live-chat-renderer'))
+  const header2 = renderer2.appendChild(new El('yt-live-chat-header-renderer'))
+  const actions2 = header2.appendChild(new El('div'))
+  actions2.appendChild(new El('div')).id = 'live-chat-header-context-menu'
+  actions2.appendChild(new El('div')).id = 'close-button'
+  const itemList2 = renderer2.appendChild(new El('yt-live-chat-item-list-renderer'))
+  const scrollerB = itemList2.appendChild(new El('div'))
+  scrollerB.id = 'item-scroller'
+  const itemsB = scrollerB.appendChild(new El('div'))
+  itemsB.id = 'items'
+  itemList2.appendChild(new El('div')).id = 'show-more'
+
+  // Live moderator message for Bob with newer display name, plus live handle-only message for @alice linked by UCID
+  const bobLive = itemsB.appendChild(new El('yt-live-chat-text-message-renderer'))
+  bobLive.id = 'bob-live-1'
+  bobLive.setAttribute('author-type', 'moderator')
+  bobLive.setAttribute('author-external-channel-id', 'UCbbbbbbbbbbbbbbbbbbbbbb')
+  const bobAuthor = bobLive.appendChild(new El('span'))
+  bobAuthor.id = 'author-name'
+  bobAuthor.textContent = 'BobNew'
+  bobLive.appendChild(new El('span')).id = 'message'
+
+  const aliceLive = itemsB.appendChild(new El('yt-live-chat-text-message-renderer'))
+  aliceLive.id = 'alice-live-1'
+  aliceLive.setAttribute('author-type', 'moderator')
+  aliceLive.setAttribute('author-external-channel-id', 'UCaaaaaaaaaaaaaaaaaaaaaa')
+  const aliceAuthor = aliceLive.appendChild(new El('span'))
+  aliceAuthor.id = 'author-name'
+  aliceAuthor.textContent = '@alice'
+  aliceLive.appendChild(new El('span')).id = 'message'
+
+  const archNow = Date.now()
+  const archivedB = [
+    {
+      scope: 'video:meta12b',
+      storageId: 'bob-arch-old',
+      id: 'bob-arch-old',
+      createdAt: archNow - 50000,
+      expiresAt: archNow + 86400_000,
+      order: 1,
+      user: '@bobold',
+      authorName: 'BobOld',
+      channelId: 'UCbbbbbbbbbbbbbbbbbbbbbb',
+      moderator: true,
+      broadcaster: false,
+      verified: false,
+      superChat: false,
+      supportEvent: '',
+      tree: { tag: 'div', attributes: [['class', 'ytcf-message']], children: [{ tag: 'time', attributes: [['class', 'ytcf-time']], children: [{ text: '09:00' }] }, { tag: 'strong', attributes: [['class', 'ytcf-author']], children: [{ text: 'Bob Old' }] }] },
+    },
+    {
+      scope: 'video:meta12b',
+      storageId: 'alice-arch-sc',
+      id: 'alice-arch-sc',
+      createdAt: archNow - 10000,
+      expiresAt: archNow + 86400_000,
+      order: 2,
+      user: '@alice_other',
+      authorName: 'Alice Display',
+      profileName: 'Alice Display',
+      channelId: 'UCaaaaaaaaaaaaaaaaaaaaaa',
+      moderator: true,
+      broadcaster: false,
+      verified: false,
+      superChat: false,
+      supportEvent: '',
+      tree: { tag: 'div', attributes: [['class', 'ytcf-message']], children: [{ tag: 'time', attributes: [['class', 'ytcf-time']], children: [{ text: '09:30' }] }, { tag: 'strong', attributes: [['class', 'ytcf-author']], children: [{ text: 'Alice Display' }] }] },
+    },
+  ]
+  const makeReq = (fn) => { const req = {}; queueMicrotask(() => fn(req)); return req }
+  let releaseGetAll
+  const indexedDBB = {
+    open: () => makeReq((req) => {
+      req.result = {
+        transaction: () => {
+          const tx = {
+            objectStore: () => ({
+              index: () => ({
+                openCursor: () => makeReq((c) => { c.result = null; c.onsuccess?.() }),
+                getAll: () => {
+                  const g = {}
+                  releaseGetAll = () => { g.result = archivedB; g.onsuccess?.() }
+                  return g
+                },
+              }),
+              get: () => makeReq((g) => { g.result = null; g.onsuccess?.() }),
+              put: () => {},
+            }),
+          }
+          queueMicrotask(() => tx.oncomplete?.())
+          return tx
+        },
+        close: () => {},
+      }
+      req.onsuccess?.()
+    }),
+  }
+  const timersB = createFakeTimers()
+  const docB = {
+    readyState: 'complete',
+    hidden: false,
+    head: head2,
+    body: body2,
+    documentElement: curHtml,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (s) => curHtml.querySelector(s),
+    querySelectorAll: (s) => curHtml.querySelectorAll(s),
+    addEventListener: () => {},
+  }
+  docRef = docB
+  let onStorageSyncB = null
+  const syncedChatB = { ...configApi.DEFAULT_CHAT_SETTINGS, users: [] }
+  const winB = {
+    document: docB,
+    location: { href: 'https://www.youtube.com/live_chat?v=meta12b', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=meta12b' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    indexedDB: indexedDBB,
+    fetch: async () => ({ ok: false, json: async () => null }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    AbortController,
+    HTMLElement: El,
+    Node: El,
+    URL,
+    getComputedStyle: () => ({ color: '#ffffff', display: 'none', visibility: 'hidden' }),
+    getSelection: () => null,
+    addEventListener: () => {},
+    performance: { now: () => 1000 },
+    setTimeout: timersB.setTimeout,
+    clearTimeout: timersB.clearTimeout,
+    setInterval: timersB.setInterval,
+    clearInterval: timersB.clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1 },
+    cancelAnimationFrame: () => {},
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: syncedChatB,
+        supportFilter: { ...configApi.DEFAULT_SUPPORT_FILTER, colors: { ...configApi.DEFAULT_SUPPORT_FILTER.colors } },
+        targetProfiles: {},
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: (cb) => { onStorageSyncB = cb; return () => {} },
+      saveChatSettings: () => {},
+      saveSupportFilter: () => {},
+      saveTargetProfiles: () => {},
+    },
+  }
+  winB.window = winB
+  winB.globalThis = winB
+  runScript('content/chat-tweaks.js', winB)
+  await flushMicrotasks()
+
+  // Complete archive restoration after live messages were already indexed
+  releaseGetAll()
+  await flushMicrotasks()
+
+  // Now add @alice and Bob's UCID as targets -> lookup uses authorMetaIndex (cross-key @alice -> UCaaa and Bob New > Bob Old)
+  syncedChatB.users = ['@alice', 'UCbbbbbbbbbbbbbbbbbbbbbb']
+  onStorageSyncB?.({ changedKeys: ['chatSettings'] })
+  docB.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  docB.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+
+  const aliceRow = [...docB.querySelectorAll('.ytcf-target-list li')].find((li) => li.dataset.targetUser === '@alice')
+  const bobRow = [...docB.querySelectorAll('.ytcf-target-list li')].find((li) => li.dataset.targetUser === 'UCbbbbbbbbbbbbbbbbbbbbbb')
+  assert.equal(aliceRow?.querySelector('.ytcf-target-name')?.textContent, 'Alice Display')
+  assert.equal(bobRow?.querySelector('.ytcf-target-name')?.textContent, 'BobNew')
+
+  // 12c. Shorts isRelevantShortsMutation matches direct #anchored-panel outside ytd-shorts while skipping subtree querySelector on noise
+  curHtml = new El('html')
+  const sHead = curHtml.appendChild(new El('head'))
+  const sBody = curHtml.appendChild(new El('body'))
+  sBody.appendChild(new El('ytd-shorts'))
+  let shortsRafCount = 0
+  let shortsObsCb = null
+  const sTimers = createFakeTimers()
+  const sDoc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    head: sHead,
+    body: sBody,
+    documentElement: curHtml,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    querySelector: (s) => curHtml.querySelector(s),
+    querySelectorAll: (s) => curHtml.querySelectorAll(s),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+  docRef = sDoc
+  const sWin = {
+    document: sDoc,
+    location: { href: 'https://www.youtube.com/shorts/short12c', hostname: 'www.youtube.com', origin: 'https://www.youtube.com', pathname: '/shorts/short12c', search: '' },
+    innerWidth: 1600,
+    MutationObserver: class {
+      constructor(cb) { this._cb = cb }
+      observe(target) { if (target === curHtml) shortsObsCb = this._cb }
+      disconnect() {}
+    },
+    AbortController,
+    Node: El,
+    HTMLElement: El,
+    JSON: { parse: JSON.parse },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestAnimationFrame: (fn) => { const id = ++shortsRafCount; queueMicrotask(fn); return id },
+    cancelAnimationFrame: () => {},
+    setTimeout: sTimers.setTimeout,
+    clearTimeout: sTimers.clearTimeout,
+    setInterval: sTimers.setInterval,
+    clearInterval: sTimers.clearInterval,
+    console,
+    Date,
+    __youtubeTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_EXT_CONFIG }),
+      onConfigChange: () => () => {},
+    },
+  }
+  sWin.window = sWin
+  sWin.globalThis = sWin
+  runScript('content/player-tweaks.js', sWin)
+  await flushMicrotasks()
+
+  assert.ok(shortsObsCb)
+  const noiseNode = new El('div')
+  let noiseQueryCalls = 0
+  noiseNode.querySelector = () => { noiseQueryCalls++; return null }
+  const rafBeforeNoise = shortsRafCount
+  shortsObsCb([{ type: 'childList', target: sBody, addedNodes: [noiseNode], removedNodes: [] }])
+  assert.equal(noiseQueryCalls, 0)
+  assert.equal(shortsRafCount, rafBeforeNoise)
+
+  const panelNode = new El('div')
+  panelNode.id = 'anchored-panel'
+  shortsObsCb([{ type: 'childList', target: sBody, addedNodes: [panelNode], removedNodes: [] }])
+  assert.equal(shortsRafCount, rafBeforeNoise + 1)
 })
