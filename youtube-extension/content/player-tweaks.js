@@ -2499,7 +2499,6 @@
   let pendingMusicVolumeState = null
   let lastKnownNonZeroMusicVolume = 0
   let userAdjustedMusicVolume = false
-  let firstTrackStabilized = false
   let isApplyingMusicVolume = false
   let applySavedMusicVolumeHook = null
 
@@ -2524,22 +2523,6 @@
     return musicVolumeStateCache ? { ...musicVolumeStateCache } : null
   }
 
-  const seedNativeYtPlayerVolume = (state) => {
-    if (!state) return
-    const now = Date.now()
-    const payload = JSON.stringify({
-      data: JSON.stringify({ volume: state.volume, muted: Boolean(state.muted) }),
-      expiration: now + 2592000000,
-      creation: now,
-    })
-    try {
-      pageWindow.localStorage?.setItem('yt-player-volume', payload)
-    } catch (_) {}
-    try {
-      pageWindow.sessionStorage?.setItem('yt-player-volume', payload)
-    } catch (_) {}
-  }
-
   const flushPendingMusicVolumeSave = () => {
     if (musicVolumeSaveTimer) {
       clearTimeout(musicVolumeSaveTimer)
@@ -2559,7 +2542,6 @@
     try {
       pageWindow.localStorage?.setItem(MUSIC_VOLUME_LOCAL_KEY, JSON.stringify(state))
     } catch (_) {}
-    seedNativeYtPlayerVolume(state)
     pendingMusicVolumeState = { ...state }
     if (immediate) {
       flushPendingMusicVolumeSave()
@@ -2572,6 +2554,21 @@
       pendingMusicVolumeState = null
       if (latest) ext?.saveMusicVolume?.(latest)
     }, 200)
+  }
+
+  const getMusicPlayerApis = () => {
+    const apis = new Set()
+    const add = (candidate) => {
+      if (candidate && typeof candidate.setVolume === 'function') apis.add(candidate)
+    }
+    add($('#movie_player'))
+    const bar = $('ytmusic-player-bar')
+    add(bar?.playerApi)
+    add(bar?.playerApi_)
+    const app = $('ytmusic-app')
+    add(app?.playerApi)
+    add(app?.playerApi_)
+    return [...apis]
   }
 
   const getMusicPlayer = () => {
@@ -2757,38 +2754,57 @@
   const startMusicVolumeControl = () => {
     const controller = new AbortController()
     const { signal } = controller
-    let stabilizeTimer = 0
     let musicVolumePointerActive = false
     let lastMusicVolumeGestureAt = 0
+    let forcedPlayingVideo = null
+    let forcedPlayingTicks = 0
 
-    const readCurrentMusicVolumeState = () => {
-      const player = getMusicPlayer()
-      const video = getMusicVideo(player)
-      const wizSlider = $('.ytMusicMiniPlayerVolumeWrapper input[type="range"]')
-      const legacySlider = $('ytmusic-player-bar #volume-slider')
-      const muted = typeof player?.isMuted === 'function'
-        ? Boolean(player.isMuted())
-        : Boolean(video?.muted)
-      let vol = typeof player?.getVolume === 'function' ? Number(player.getVolume()) : NaN
-      if (!Number.isFinite(vol) && wizSlider) vol = Number(wizSlider.value)
-      if (!Number.isFinite(vol) && legacySlider) vol = Number(legacySlider.value)
-      if (!Number.isFinite(vol) && video && Number.isFinite(video.volume)) {
-        vol = Math.round(video.volume * 100)
+    const readAuthoritativePlayerVolumeState = () => {
+      const apis = getMusicPlayerApis()
+      const primary = apis[0] || getMusicPlayer()
+      const video = getMusicVideo(primary)
+      for (const api of apis) {
+        if (typeof api.getVolume === 'function') {
+          const vol = Number(api.getVolume())
+          if (Number.isFinite(vol)) {
+            const muted = typeof api.isMuted === 'function' ? Boolean(api.isMuted()) : Boolean(video?.muted)
+            const clamped = Math.round(Math.min(100, Math.max(0, vol)))
+            if (muted && clamped === 0 && lastKnownNonZeroMusicVolume > 0) {
+              return { volume: lastKnownNonZeroMusicVolume, muted: true }
+            }
+            return { volume: clamped, muted }
+          }
+        }
       }
-      if (!Number.isFinite(vol)) return null
-      const clamped = Math.round(Math.min(100, Math.max(0, vol)))
-      if (muted && clamped === 0 && lastKnownNonZeroMusicVolume > 0) {
-        return { volume: lastKnownNonZeroMusicVolume, muted: true }
+      if (video && Number.isFinite(video.volume)) {
+        const muted = Boolean(video.muted)
+        const clamped = Math.round(Math.min(100, Math.max(0, video.volume * 100)))
+        if (muted && clamped === 0 && lastKnownNonZeroMusicVolume > 0) {
+          return { volume: lastKnownNonZeroMusicVolume, muted: true }
+        }
+        return { volume: clamped, muted }
       }
-      return { volume: clamped, muted }
+      return null
     }
 
-    const applyMusicVolumeState = (targetState, { activateGain = false } = {}) => {
+    const readCurrentMusicVolumeState = () => {
+      const auth = readAuthoritativePlayerVolumeState()
+      if (auth) return auth
+      const wizSlider = $('.ytMusicMiniPlayerVolumeWrapper input[type="range"]')
+      const legacySlider = $('ytmusic-player-bar #volume-slider')
+      let vol = wizSlider ? Number(wizSlider.value) : NaN
+      if (!Number.isFinite(vol) && legacySlider) vol = Number(legacySlider.value)
+      if (!Number.isFinite(vol)) return null
+      return { volume: Math.round(Math.min(100, Math.max(0, vol))), muted: false }
+    }
+
+    const applyMusicVolumeState = (targetState, { forcePlayer = false, activateGain = false } = {}) => {
       if (!targetState || isApplyingMusicVolume) return false
       isApplyingMusicVolume = true
       try {
-        const player = getMusicPlayer()
-        const video = getMusicVideo(player)
+        const apis = getMusicPlayerApis()
+        const primaryPlayer = apis[0] || getMusicPlayer()
+        const video = getMusicVideo(primaryPlayer)
         const wizSlider = $('.ytMusicMiniPlayerVolumeWrapper input[type="range"]')
         const legacyBar = $('ytmusic-player-bar')
         const legacySliders = legacyBar
@@ -2797,28 +2813,37 @@
               legacyBar.querySelector?.('#expand-volume-slider'),
             ].filter(Boolean)
           : []
-        seedNativeYtPlayerVolume(targetState)
         const vol = targetState.volume
         const wantMuted = Boolean(targetState.muted)
+
+        for (const api of apis) {
+          const cur = typeof api.getVolume === 'function' ? Number(api.getVolume()) : NaN
+          if (forcePlayer || !Number.isFinite(cur) || Math.round(cur) !== vol) {
+            if (Number.isFinite(cur) && Math.round(cur) === vol) {
+              api.setVolume(vol > 0 ? vol - 1 : 1, false)
+            }
+            api.setVolume(vol, true)
+          }
+          if (wantMuted) {
+            api.mute?.()
+          } else if (vol > 0) {
+            if (typeof api.isMuted !== 'function' || api.isMuted()) {
+              api.unMute?.(true)
+            }
+          }
+        }
+        if (!apis.length && video) {
+          video.volume = vol / 100
+        }
+        if (video) {
+          if (wantMuted && !video.muted) video.muted = true
+          else if (!wantMuted && vol > 0 && video.muted) video.muted = false
+        }
 
         if (wizSlider && Number(wizSlider.value) !== vol) {
           setNativeInputValue(wizSlider, vol)
           wizSlider.dispatchEvent?.(makeDomEvent('input'))
           wizSlider.dispatchEvent?.(makeDomEvent('change'))
-        }
-        if (typeof player?.setVolume === 'function') {
-          if (typeof player.getVolume !== 'function' || Math.round(Number(player.getVolume())) !== vol) {
-            player.setVolume(vol, true)
-          }
-        } else if (video && Math.abs(Number(video.volume) - vol / 100) > 0.005) {
-          video.volume = vol / 100
-        }
-        if (wantMuted) {
-          player?.mute?.()
-          if (video) video.muted = true
-        } else if (vol > 0) {
-          if (!player?.isMuted || player.isMuted()) player?.unMute?.(true)
-          if (video && video.muted) video.muted = false
         }
         for (const slider of legacySliders) {
           if (Number(slider.value) !== vol) {
@@ -2830,35 +2855,55 @@
         if (activateGain && video) {
           const cfg = getExtConfig()
           if (cfg.playerEnabled && cfg.wheelVolumeEnabled) {
-            moviePlayer = player
+            moviePlayer = primaryPlayer
             videoPlayer = video
             ensureVolumeGain()
           }
         }
-        return Boolean(player || video || wizSlider || legacySliders.length)
+        return Boolean(apis.length || video || wizSlider || legacySliders.length)
       } finally {
         isApplyingMusicVolume = false
       }
     }
 
-    const applySavedMusicVolume = ({ activateGain = false } = {}) => {
+    const applySavedMusicVolume = ({ forcePlayer = false, activateGain = false } = {}) => {
       if (!isRememberMusicVolumeEnabled()) return false
       const saved = loadSavedMusicVolume()
       if (!saved) return false
-      return applyMusicVolumeState(saved, { activateGain })
+      return applyMusicVolumeState(saved, { forcePlayer, activateGain })
     }
     applySavedMusicVolumeHook = applySavedMusicVolume
 
+    const unlockMusicAudioContext = () => {
+      const cfg = getExtConfig()
+      if (!isRememberMusicVolumeEnabled() || !cfg.wheelVolumeEnabled || !loadSavedMusicVolume()) return
+      const AudioContextClass = pageWindow.AudioContext || pageWindow.webkitAudioContext
+      if (AudioContextClass) {
+        try {
+          if (!volumeAudioContext) {
+            volumeAudioContext = new AudioContextClass()
+            volumeGain = volumeAudioContext.createGain()
+            volumeGain.connect(volumeAudioContext.destination)
+          }
+          if (volumeAudioContext.state === 'suspended') {
+            volumeAudioContext.resume?.().catch(() => {})
+          }
+        } catch (_) {}
+      }
+      if (!userAdjustedMusicVolume && getMusicVideo(getMusicPlayer())) {
+        applySavedMusicVolume({ forcePlayer: false, activateGain: true })
+      }
+    }
+
     const initialSaved = isRememberMusicVolumeEnabled() ? loadSavedMusicVolume() : null
     if (initialSaved) {
-      seedNativeYtPlayerVolume(initialSaved)
-      applyMusicVolumeState(initialSaved, { activateGain: false })
+      applyMusicVolumeState(initialSaved, { forcePlayer: true, activateGain: false })
     }
 
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
-        if (!userAdjustedMusicVolume && !firstTrackStabilized) {
-          applySavedMusicVolume({ activateGain: false })
+        if (!userAdjustedMusicVolume) {
+          applySavedMusicVolume({ forcePlayer: true, activateGain: false })
         }
       }, { once: true, signal })
     }
@@ -2870,7 +2915,7 @@
         changedKeys.includes('musicVolume') &&
         !userAdjustedMusicVolume
       ) {
-        applySavedMusicVolume({ activateGain: false })
+        applySavedMusicVolume({ forcePlayer: true, activateGain: false })
       }
     })
 
@@ -2904,6 +2949,7 @@
     document.addEventListener('pointerdown', (event) => {
       const cfg = getExtConfig()
       if (!cfg.playerEnabled) return
+      unlockMusicAudioContext()
       const rawTarget = eventTarget(event)
       if (!(rawTarget instanceof Node)) return
       const element = rawTarget?.closest ? rawTarget : rawTarget?.parentElement
@@ -2936,12 +2982,24 @@
     }, { capture: true, passive: true, signal })
 
     document.addEventListener('keydown', (event) => {
-      if (!isEditableTarget(eventTarget(event)) && ['m', 'M', '-', '_', '=', '+', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+      unlockMusicAudioContext()
+      if (event.ctrlKey || event.altKey || event.metaKey) return
+      const rawTarget = eventTarget(event)
+      if (isEditableTarget(rawTarget)) return
+      if (['m', 'M', '-', '_', '=', '+'].includes(event.key)) {
         lastMusicVolumeGestureAt = Date.now()
+        return
+      }
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) {
+        const element = rawTarget?.closest ? rawTarget : rawTarget?.parentElement
+        if (element?.closest?.(MUSIC_VOLUME_CONTROL_SELECTOR)) {
+          lastMusicVolumeGestureAt = Date.now()
+        }
       }
     }, { capture: true, passive: true, signal })
 
     const handleSliderInputEvent = (event) => {
+      if (event.isTrusted === false) return
       if (isApplyingMusicVolume || !isRememberMusicVolumeEnabled()) return
       const rawTarget = eventTarget(event)
       if (!(rawTarget instanceof Node)) return
@@ -2961,27 +3019,26 @@
     document.addEventListener('value-change', handleSliderInputEvent, { capture: true, signal })
 
     const handleMediaStart = (event) => {
-      const target = event.target
+      const target = eventTarget(event)
       if (!target || target.tagName?.toLowerCase?.() !== 'video') return
-      if (!userAdjustedMusicVolume && !firstTrackStabilized && isRememberMusicVolumeEnabled()) {
-        applySavedMusicVolume({ activateGain: volumeGainEnabled })
+      if (!userAdjustedMusicVolume && isRememberMusicVolumeEnabled()) {
+        applySavedMusicVolume({ forcePlayer: true, activateGain: true })
       }
     }
     document.addEventListener('loadstart', handleMediaStart, { capture: true, signal })
     document.addEventListener('loadedmetadata', handleMediaStart, { capture: true, signal })
+    document.addEventListener('canplay', handleMediaStart, { capture: true, signal })
     document.addEventListener('play', handleMediaStart, { capture: true, signal })
 
     document.addEventListener('playing', (event) => {
-      const target = event.target
+      const target = eventTarget(event)
       if (!target || target.tagName?.toLowerCase?.() !== 'video') return
-      if (!userAdjustedMusicVolume && !firstTrackStabilized && isRememberMusicVolumeEnabled()) {
-        applySavedMusicVolume({ activateGain: volumeGainEnabled })
-        if (!stabilizeTimer) {
-          stabilizeTimer = setTimeout(() => {
-            stabilizeTimer = 0
-            firstTrackStabilized = true
-          }, 1500)
-        }
+      if (forcedPlayingVideo !== target) {
+        forcedPlayingVideo = target
+        forcedPlayingTicks = 0
+      }
+      if (!userAdjustedMusicVolume && isRememberMusicVolumeEnabled()) {
+        applySavedMusicVolume({ forcePlayer: true, activateGain: true })
       }
       const cfg = getExtConfig()
       if (!cfg.playerEnabled || !cfg.wheelVolumeEnabled || !volumeGainEnabled) return
@@ -2989,8 +3046,29 @@
       videoPlayer = target
       ensureVolumeGain()
     }, { capture: true, signal })
+
+    document.addEventListener('timeupdate', (event) => {
+      if (userAdjustedMusicVolume || !isRememberMusicVolumeEnabled()) return
+      const target = eventTarget(event)
+      if (!target || target.tagName?.toLowerCase?.() !== 'video' || target.paused) return
+      if (forcedPlayingVideo !== target) {
+        forcedPlayingVideo = target
+        forcedPlayingTicks = 0
+      }
+      if (forcedPlayingTicks < 2) {
+        forcedPlayingTicks++
+        applySavedMusicVolume({ forcePlayer: true, activateGain: true })
+        return
+      }
+      const saved = loadSavedMusicVolume()
+      const cur = readAuthoritativePlayerVolumeState()
+      if (saved && cur && (cur.volume !== saved.volume || cur.muted !== saved.muted)) {
+        applyMusicVolumeState(saved, { forcePlayer: true, activateGain: true })
+      }
+    }, { capture: true, signal })
+
     document.addEventListener('volumechange', (event) => {
-      const target = event.target
+      const target = eventTarget(event)
       if (!target || target.tagName?.toLowerCase?.() !== 'video') return
       const cfg = getExtConfig()
       if (target === videoPlayer) {
@@ -3009,11 +3087,11 @@
           const cur = readCurrentMusicVolumeState()
           if (cur) persistUserMusicVolume(cur, { immediate: !musicVolumePointerActive })
         }
-      } else if (!userAdjustedMusicVolume && !firstTrackStabilized && isRememberMusicVolumeEnabled()) {
+      } else if (!userAdjustedMusicVolume && isRememberMusicVolumeEnabled()) {
         const saved = loadSavedMusicVolume()
-        const cur = readCurrentMusicVolumeState()
-        if (saved && cur && (cur.volume !== saved.volume || cur.muted !== saved.muted)) {
-          applyMusicVolumeState(saved, { activateGain: volumeGainEnabled })
+        const cur = readAuthoritativePlayerVolumeState()
+        if (saved && (!cur || cur.volume !== saved.volume || cur.muted !== saved.muted)) {
+          applyMusicVolumeState(saved, { forcePlayer: true, activateGain: true })
         }
       }
     }, { capture: true, signal })
@@ -3024,10 +3102,6 @@
       controller.abort()
       unsubMusicStorage?.()
       applySavedMusicVolumeHook = null
-      if (stabilizeTimer) {
-        clearTimeout(stabilizeTimer)
-        stabilizeTimer = 0
-      }
       flushPendingMusicVolumeSave()
       if (musicVolumeBadgeTimer) {
         clearTimeout(musicVolumeBadgeTimer)
@@ -3276,7 +3350,7 @@
         if (musicVolumeBadge) musicVolumeBadge.style.display = 'none'
       }
       if (isRememberMusicVolumeEnabled() && !userAdjustedMusicVolume) {
-        applySavedMusicVolumeHook?.({ activateGain: false })
+        applySavedMusicVolumeHook?.({ forcePlayer: true, activateGain: false })
       }
       return
     }

@@ -1105,13 +1105,13 @@
     const DEFAULT_SETTINGS = { moderators: true, broadcaster: true, verified: true, users: [], excludedUsers: [] }
     const SUPPORT_EVENTS = ['superChat', 'superSticker', 'gift', 'membership', 'milestone', 'membershipGift']
     const SC_COLOR_TIERS = [
-      { key: 'blue', label: '藍色', color: '#2962ff' },
-      { key: 'cyan', label: '淺藍', color: '#00e5ff' },
-      { key: 'green', label: '綠色', color: '#00e676' },
-      { key: 'yellow', label: '黃色', color: '#ffe600' },
-      { key: 'orange', label: '橙色', color: '#ff8000' },
-      { key: 'magenta', label: '洋紅', color: '#f500d6' },
-      { key: 'red', label: '紅色', color: '#e62117' },
+      { key: 'blue', label: '藍色', color: '#1e88e5', ink: '#ffffff' },
+      { key: 'cyan', label: '淺藍', color: '#00e5ff', ink: '#000000' },
+      { key: 'green', label: '綠色', color: '#1de9b6', ink: '#000000' },
+      { key: 'yellow', label: '黃色', color: '#ffca28', ink: '#000000' },
+      { key: 'orange', label: '橙色', color: '#f57c00', ink: '#ffffff' },
+      { key: 'magenta', label: '洋紅', color: '#e91e63', ink: '#ffffff' },
+      { key: 'red', label: '紅色', color: '#e62117', ink: '#ffffff' },
     ]
     const SC_COLOR_KEYS = new Set(SC_COLOR_TIERS.map(tier => tier.key))
     const EXACT_SC_TIER_COLORS = new Map([
@@ -1217,6 +1217,23 @@
         ? document.createTextNode(child) : child)
       return node
     }
+    const svgElement = (tag, attributes = {}, children = []) => {
+      const node = document.createElementNS(SVG_NS, tag)
+      for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value)
+      for (const child of children) node.appendChild(child)
+      return node
+    }
+    const makeSearchIcon = () => svgElement('svg', {
+      class: 'ytcf-search-icon', width: '14', height: '14', viewBox: '0 0 20 20', 'aria-hidden': 'true',
+    }, [
+      svgElement('path', {
+        fill: 'currentColor',
+        'fill-rule': 'evenodd',
+        'clip-rule': 'evenodd',
+        d: 'M8.5 3a5.5 5.5 0 1 0 3.473 9.765l3.631 3.631a.75.75 0 1 0 1.06-1.06l-3.63-3.632A5.5 5.5 0 0 0 8.5 3ZM4.5 8.5a4 4 0 1 1 8 0 4 4 0 0 1-8 0Z',
+      }),
+    ])
+    const isValidChannelId = (input) => /^UC[\w-]{22}$/.test(String(input || '').trim())
     const normalizeAccount = (input) => {
       const raw = String(input || '').trim().normalize('NFC')
       if (/^UC[\w-]{22}$/.test(raw)) return raw
@@ -1964,7 +1981,7 @@
       if (!history) {
         history = {
           channel, settings: loadSettings(channel), messages: [], nodes: new WeakMap(), ids: new Map(),
-          byStorageId: new Map(), enabled: false, supportOnly: false, supportSearch: '',
+          byStorageId: new Map(), enabled: false, supportOnly: false, filterSearch: '', supportSearch: '',
           supportFilter: loadSupportFilter(),
           follow: true, dirty: new Set(), removed: new Set(),
           scope, saveQueue: new Map(), archiveReady: false, archiveError: false,
@@ -3010,16 +3027,38 @@
     }
 
     const normalizeSearch = value => String(value || '').normalize('NFKC').toLowerCase().trim()
-    const supportSearchText = record => {
+    const recordSearchText = record => {
       if (record._searchText) return record._searchText
       const useTree = !record._hasView && record._savedTree
-      const text = normalizeSearch([EVENT_LABELS[record.supportEvent], record.authorName, record.authorHandle, record.profileName,
-        record.profileHandle, record.user, record.channelId,
+      const text = normalizeSearch([
+        record.supportEvent ? (EVENT_LABELS[record.supportEvent] || '') : '',
+        record.authorName,
+        record.authorHandle,
+        record.profileName,
+        record.profileHandle,
+        record.user,
+        record.channelId,
         useTree ? treeSearchText(record._savedTree) : [...record.view.childNodes]
           .filter(node => !node.matches?.('.ytcf-locate')).map(node => node.textContent).join(''),
-        ...(!useTree ? $$('img', record.view).map(image => image.getAttribute('alt') || '') : [])].join(' '))
+        ...(!useTree ? $$('img', record.view).map(image => image.getAttribute('alt') || '') : []),
+      ].join(' '))
       record._searchText = text
       return text
+    }
+    const syncPanelCount = (state, messageCountText = null) => {
+      if (!state?.count) return
+      if (typeof messageCountText === 'string') {
+        state.lastMessageCountText = messageCountText
+      }
+      if (state.panel?.classList?.contains('ytcf-managing')) {
+        const exclude = state.targetMode === 'exclude'
+        const targets = exclude ? state.history?.settings?.excludedUsers || [] : state.history?.settings?.users || []
+        const targetText = `${targets.length} 位`
+        if (state.count.textContent !== targetText) state.count.textContent = targetText
+        return
+      }
+      const nextText = state.lastMessageCountText || '0 則'
+      if (state.count.textContent !== nextText) state.count.textContent = nextText
     }
     const unmountRecordView = (state, record) => {
       const oldView = record.renderedView
@@ -3057,12 +3096,63 @@
         item.input.checked = active
       }
       if (ui.superchat) {
-        ui.superchat.input.checked = checkedColors === SC_COLOR_TIERS.length
-        ui.superchat.input.indeterminate = checkedColors > 0 && checkedColors < SC_COLOR_TIERS.length
+        const checkedAll = checkedColors === SC_COLOR_TIERS.length
+        const partial = checkedColors > 0 && checkedColors < SC_COLOR_TIERS.length
+        ui.superchat.input.checked = checkedAll
+        ui.superchat.input.indeterminate = partial
+        ui.superchat.option.dataset.state = checkedAll ? 'all' : (partial ? 'partial' : 'none')
+        if (ui.superchat.icon) {
+          ui.superchat.icon.textContent = checkedAll ? '✓' : (partial ? '◐' : '○')
+        }
       }
     }
+    const renderFilteredSearch = (state, query) => {
+      const { history, list, empty, latest } = state
+      if (!state.inSearchMode) {
+        releaseMessageViews(state)
+        state.inSearchMode = true
+      }
+      const words = query.split(/\s+/u)
+      const hits = history.messages
+        .filter(record => record.retained && matchesFilter(record, history.settings) &&
+          words.every(word => recordSearchText(record).includes(word)))
+        .sort((a, b) => a.createdAt - b.createdAt || (a.order || 0) - (b.order || 0))
+      const shown = new Set(hits)
+      for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
+      let index = 0
+      const scrollTop = list.scrollTop
+      for (const record of shown) {
+        const view = record.view
+        if (record.renderedView && record.renderedView !== view) {
+          state.authorObserver?.unobserve(record.renderedView)
+          state.messageResizeObserver?.unobserve(record.renderedView)
+          record.renderedView.remove()
+        }
+        view.hidden = false
+        const existing = list.children[index++]
+        if (existing !== view) {
+          if (existing) existing.insertAdjacentElement('beforebegin', view)
+          else list.appendChild(view)
+        }
+        record.renderedView = view
+        record.visible = true
+        state.messageResizeObserver?.observe(view)
+      }
+      state.searchShown = shown
+      state.visibleCount = shown.size
+      history.dirty.clear()
+      history.removed.clear()
+      state.renderedHistory = null
+      empty.hidden = shown.size > 0
+      empty.textContent = '找不到符合搜尋條件的發言。'
+      syncPanelCount(state, `${hits.length} 則符合`)
+      if (history.follow) list.scrollTop = list.scrollHeight
+      else list.scrollTop = scrollTop
+      latest.hidden = history.follow
+      rememberReaderPosition(state)
+    }
     const renderSupportSearch = (state, query) => {
-      const { history, list, empty, count, latest } = state
+      const { history, list, empty, latest } = state
       const filter = history.supportFilter || (history.supportFilter = loadSupportFilter())
       updateSupportFilterUI(state)
       if (!state.inSearchMode) {
@@ -3072,7 +3162,7 @@
       const words = query.split(/\s+/u)
       const hits = history.messages
         .filter(record => record.retained && matchesSupportFilter(record, filter) &&
-          words.every(word => supportSearchText(record).includes(word)))
+          words.every(word => recordSearchText(record).includes(word)))
         .sort((a, b) => a.createdAt - b.createdAt || (a.order || 0) - (b.order || 0))
       const shown = new Set(hits)
       for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
@@ -3088,7 +3178,7 @@
         view.hidden = false
         if (!$('.ytcf-locate', view)) {
           const locate = element('button', { type: 'button', class: 'ytcf-locate',
-            'aria-label': '在完整 SC／會員紀錄中定位這則訊息' }, ['定位'])
+            'aria-label': '在完整 SC／會員紀錄中定位這則訊息' }, ['↗ 定位'])
           locate.addEventListener('click', () => locateSupportRecord(state, record.storageId))
           view.appendChild(locate)
         }
@@ -3111,7 +3201,7 @@
       state.renderedHistory = null
       empty.hidden = shown.size > 0
       empty.textContent = '找不到符合搜尋的 SC 或會員紀錄。'
-      count.textContent = `${hits.length} 則符合`
+      syncPanelCount(state, `${hits.length} 則符合`)
       if (history.follow) list.scrollTop = list.scrollHeight
       else list.scrollTop = scrollTop
       latest.hidden = history.follow
@@ -3121,9 +3211,15 @@
     const renderMessages = (state, rebuild = false) => {
       cancelMessageRender(state)
       cancelListFollow(state)
-      const { history, list, empty, count, latest } = state
-      const query = history.supportOnly ? normalizeSearch(history.supportSearch) : ''
-      if (query) { renderSupportSearch(state, query); return }
+      const { history, list, empty, latest } = state
+      const query = history.supportOnly
+        ? normalizeSearch(history.supportSearch)
+        : normalizeSearch(history.filterSearch)
+      if (query) {
+        if (history.supportOnly) renderSupportSearch(state, query)
+        else renderFilteredSearch(state, query)
+        return
+      }
       if (state.inSearchMode) releaseMessageViews(state)
       if (history.supportOnly) {
         history.supportFilter ||= loadSupportFilter()
@@ -3194,8 +3290,7 @@
       state.renderedHistory = history
       state.filterKey = filterKey
       empty.hidden = state.visibleCount > 0
-      const countText = `${state.visibleCount} 則`
-      if (count.textContent !== countText) count.textContent = countText
+      syncPanelCount(state, `${state.visibleCount} 則`)
       // All row writes finish before the one layout read needed for following.
       if (history.follow) list.scrollTop = list.scrollHeight
       latest.hidden = history.follow
@@ -3271,6 +3366,7 @@
       }
       history.supportSearch = ''
       if (state.supportSearch) state.supportSearch.value = ''
+      if (state.supportSearchClear) state.supportSearchClear.hidden = true
       history.follow = false
       renderMessages(state, true)
       clearLocatedRecord(state)
@@ -3297,7 +3393,7 @@
       if (!mounted) return
       if (document.hidden) { cancelMessageRender(mounted); cancelListFollow(mounted); cancelNativeStickySync(mounted) }
       else {
-        if (mounted.history.dirty.size || mounted.history.removed.size || mounted.history.supportSearch) scheduleMessageRender(mounted)
+        if (mounted.history.dirty.size || mounted.history.removed.size || mounted.history.supportSearch || mounted.history.filterSearch) scheduleMessageRender(mounted)
         scheduleListFollow(mounted)
         if (!mounted.history.enabled) scheduleNativeStickySync(mounted)
       }
@@ -3439,20 +3535,24 @@
       state.button.setAttribute('aria-pressed', String(enabled && !supportOnly))
       state.scButton?.setAttribute('aria-pressed', String(enabled && supportOnly))
       state.panel.setAttribute('aria-label', supportOnly ? 'SC／會員紀錄' : '指定用戶聊天室')
-      const summary = $('.ytcf-target-summary', state.panel)
+      const viewSwitch = $('.ytcf-view-switch', state.panel)
       const title = $('.ytcf-sc-title', state.panel)
-      if (summary) summary.hidden = supportOnly
+      if (viewSwitch) viewSwitch.hidden = supportOnly
       if (title) title.hidden = !supportOnly
+      if (state.supportSearchSection) state.supportSearchSection.hidden = !supportOnly
       if (state.supportSearch) {
-        state.supportSearch.parentElement.hidden = !supportOnly
         state.supportSearch.value = state.history.supportSearch || ''
+        if (state.supportSearchClear) state.supportSearchClear.hidden = !state.supportSearch.value
+      }
+      if (state.messageSearch) {
+        state.messageSearch.value = state.history.filterSearch || ''
+        if (state.messageSearchClear) state.messageSearchClear.hidden = !state.messageSearch.value
       }
       if (supportOnly) updateSupportFilterUI(state)
       if (supportOnly) {
-        const targets = $('.ytcf-targets', state.panel)
-        if (targets) targets.hidden = true
-        summary?.setAttribute('aria-expanded', 'false')
-        state.panel.classList.remove('ytcf-managing')
+        state.setTargetsOpen?.(false, true)
+      } else if (state.messageSearchSection) {
+        state.messageSearchSection.hidden = state.panel.classList.contains('ytcf-managing')
       }
       if (state.empty) state.empty.textContent = supportOnly ? '本次頁面尚未收到 SC 或會員事件。'
         : '尚無符合條件的發言。新增目標帳號後開始收集。'
@@ -3537,11 +3637,15 @@
       const targets = exclude ? settings.excludedUsers || [] : settings.users
       const includeButton = $('.ytcf-mode-include', panel)
       const excludeButton = $('.ytcf-mode-exclude', panel)
-      includeButton.textContent = `＋ 包含（${settings.users.length}）`
-      excludeButton.textContent = `－ 排除（${(settings.excludedUsers || []).length}）`
+      includeButton.textContent = `包含 ${settings.users.length}`
+      excludeButton.textContent = `排除 ${(settings.excludedUsers || []).length}`
       includeButton.setAttribute('aria-pressed', String(!exclude))
       excludeButton.setAttribute('aria-pressed', String(exclude))
-      const rawQuery = $('[name="search-users"]', panel).value.trim().toLowerCase()
+      if (panel.classList.contains('ytcf-managing')) syncPanelCount(state)
+      const targetSearchInput = $('[name="search-users"]', panel)
+      const targetSearchClear = $('.ytcf-target-search-clear', panel)
+      if (targetSearchClear) targetSearchClear.hidden = !targetSearchInput.value
+      const rawQuery = targetSearchInput.value.trim().toLowerCase()
       const rows = targets.map(user => {
         const info = getTargetMetadata(user, history)
         const nameText = info.name || (info.pending ? '載入頻道名稱…' : '名稱未取得')
@@ -3560,14 +3664,18 @@
         const row = document.createElement('li')
         row.dataset.targetUser = user
         const details = element('div', { class: 'ytcf-target-info' }, [
-          element('span', { class: 'ytcf-target-name' }, [nameText]),
-          element('span', { class: 'ytcf-target-handle' }, [handleText]),
-          element('span', { class: 'ytcf-target-id' }, [idText]),
+          element('div', { class: 'ytcf-target-primary' }, [
+            element('span', { class: 'ytcf-target-name' }, [nameText]),
+            element('span', { class: 'ytcf-target-handle' }, [handleText]),
+          ]),
+          element('div', { class: 'ytcf-target-id' }, [idText]),
         ])
-        const remove = document.createElement('button')
-        remove.type = 'button'
-        remove.textContent = '移除'
-        remove.setAttribute('aria-label', `移除 ${info.name || info.handle || user}`)
+        const remove = element('button', {
+          type: 'button',
+          class: 'ytcf-target-remove',
+          'aria-label': `移除 ${info.name || info.handle || user}`,
+          title: `移除 ${info.name || info.handle || user}`,
+        }, ['×'])
         remove.addEventListener('click', () => {
           state.updateSettings(changeTargetUsers(history.settings, user, true, exclude),
             exclude ? `已取消排除 ${user}。` : `已移除 ${user}。`)
@@ -3586,30 +3694,52 @@
       const panel = document.createElement('section')
       panel.className = 'ytcf-panel'
       panel.setAttribute('aria-label', '指定用戶聊天室')
-      const makeScCheckbox = ({ id, attrName, attrValue, text = '', swatch = null }) => {
-        const input = element('input', { type: 'checkbox', id, [attrName]: attrValue })
-        const label = element('label', { for: id, ...(swatch ? { title: `超級留言 ${swatch.label}` } : {}) }, swatch
-          ? [
-              element('span', { class: `ytcf-sc-swatch ytcf-sc-swatch--${swatch.key}`, 'aria-hidden': 'true' }),
-              element('span', { class: 'ytcf-visually-hidden' }, [swatch.label]),
-            ]
-          : [text])
-        const option = element('span', { class: 'ytcf-sc-option' }, [input, label])
+      const makeScTypeChip = ({ id, attrValue, shortText, fullText, dotColor }) => {
+        const input = element('input', { type: 'checkbox', class: 'ytcf-sc-input', id, 'data-sc-type': attrValue })
+        const label = element('label', { for: id, title: fullText }, [
+          element('span', { class: 'ytcf-sc-type-dot', style: `--ytcf-chip-dot:${dotColor}`, 'aria-hidden': 'true' }),
+          element('span', {}, [shortText]),
+        ])
+        const option = element('span', { class: 'ytcf-sc-option ytcf-sc-option--type' }, [input, label])
         return { option, input }
       }
       const supportTypes = {
-        membership: makeScCheckbox({ id: 'ytcf-sc-filter-membership', attrName: 'data-sc-type', attrValue: 'membership', text: '會員加入' }),
-        milestone: makeScCheckbox({ id: 'ytcf-sc-filter-milestone', attrName: 'data-sc-type', attrValue: 'milestone', text: '會員里程碑' }),
-        membershipGift: makeScCheckbox({ id: 'ytcf-sc-filter-membership-gift', attrName: 'data-sc-type', attrValue: 'membershipGift', text: '會員贈禮' }),
-        gift: makeScCheckbox({ id: 'ytcf-sc-filter-gift', attrName: 'data-sc-type', attrValue: 'gift', text: '禮物' }),
+        membership: makeScTypeChip({ id: 'ytcf-sc-filter-membership', attrValue: 'membership', shortText: '會員', fullText: '會員加入', dotColor: '#2ba640' }),
+        milestone: makeScTypeChip({ id: 'ytcf-sc-filter-milestone', attrValue: 'milestone', shortText: '里程碑', fullText: '會員里程碑', dotColor: '#10b981' }),
+        membershipGift: makeScTypeChip({ id: 'ytcf-sc-filter-membership-gift', attrValue: 'membershipGift', shortText: '贈禮', fullText: '會員贈禮', dotColor: '#16a34a' }),
+        gift: makeScTypeChip({ id: 'ytcf-sc-filter-gift', attrValue: 'gift', shortText: '禮物', fullText: '禮物', dotColor: '#a855f7' }),
       }
-      const superchatToggle = makeScCheckbox({ id: 'ytcf-sc-filter-superchat', attrName: 'data-sc-type', attrValue: 'superchat', text: '超級留言' })
-      const supportColors = Object.fromEntries(SC_COLOR_TIERS.map(tier => [tier.key, makeScCheckbox({
-        id: `ytcf-sc-color-${tier.key}`, attrName: 'data-sc-color', attrValue: tier.key, swatch: tier,
-      })]))
+      const superchatMasterInput = element('input', {
+        type: 'checkbox', class: 'ytcf-sc-input', id: 'ytcf-sc-filter-superchat', 'data-sc-type': 'superchat',
+      })
+      const superchatMasterIcon = element('span', { class: 'ytcf-sc-master-icon', 'aria-hidden': 'true' }, ['✓'])
+      const superchatMasterOption = element('span', {
+        class: 'ytcf-sc-option ytcf-sc-option--master', 'data-state': 'all',
+      }, [
+        superchatMasterInput,
+        element('label', { for: 'ytcf-sc-filter-superchat', title: '一鍵全選／全取消七色超級留言' }, [
+          superchatMasterIcon,
+          element('span', {}, ['SC']),
+        ]),
+      ])
+      const superchatToggle = { option: superchatMasterOption, input: superchatMasterInput, icon: superchatMasterIcon }
+      const supportColors = Object.fromEntries(SC_COLOR_TIERS.map(tier => {
+        const input = element('input', {
+          type: 'checkbox', class: 'ytcf-sc-input', id: `ytcf-sc-color-${tier.key}`, 'data-sc-color': tier.key,
+        })
+        const label = element('label', {
+          for: `ytcf-sc-color-${tier.key}`,
+          class: `ytcf-sc-swatch ytcf-sc-swatch--${tier.key}`,
+          title: `超級留言 ${tier.label}`,
+        }, [
+          element('span', { class: 'ytcf-visually-hidden' }, [`超級留言 ${tier.label}`]),
+        ])
+        const option = element('span', { class: 'ytcf-sc-option ytcf-sc-option--swatch' }, [input, label])
+        return [tier.key, { option, input }]
+      }))
       const supportFilterFieldset = element('fieldset', { class: 'ytcf-sc-filters' }, [
         element('legend', { class: 'ytcf-visually-hidden' }, ['篩選事件類型與金額顏色']),
-        element('div', { class: 'ytcf-sc-filter-row' }, [
+        element('div', { class: 'ytcf-sc-filter-row ytcf-sc-filter-row--types' }, [
           supportTypes.membership.option, supportTypes.milestone.option, supportTypes.membershipGift.option, supportTypes.gift.option,
         ]),
         element('div', { class: 'ytcf-sc-filter-row ytcf-sc-filter-row--colors' }, [
@@ -3617,51 +3747,98 @@
           ...SC_COLOR_TIERS.map(tier => supportColors[tier.key].option),
         ]),
       ])
+      const messageSearchClear = element('button', {
+        type: 'button', class: 'ytcf-search-clear ytcf-message-search-clear', 'aria-label': '清除搜尋', title: '清除搜尋', hidden: '',
+      }, ['×'])
+      const supportSearchClear = element('button', {
+        type: 'button', class: 'ytcf-search-clear ytcf-sc-search-clear', 'aria-label': '清除搜尋', title: '清除搜尋', hidden: '',
+      }, ['×'])
+      const targetSearchClear = element('button', {
+        type: 'button', class: 'ytcf-search-clear ytcf-target-search-clear', 'aria-label': '清除搜尋', title: '清除搜尋', hidden: '',
+      }, ['×'])
       panel.appendChild(element('div', { class: 'ytcf-toolbar' }, [
         element('div', { class: 'ytcf-options' }, [
-          element('button', { type: 'button', class: 'ytcf-target-summary',
-            'aria-controls': 'ytcf-target-settings', 'aria-expanded': 'false' }, ['目標用戶']),
-          element('span', { class: 'ytcf-sc-title', hidden: '' }, ['SC／會員紀錄']),
-          element('span', { class: 'ytcf-count' }),
+          element('div', { class: 'ytcf-view-switch', role: 'group', 'aria-label': '面板檢視切換' }, [
+            element('button', { type: 'button', class: 'ytcf-view-messages', 'aria-pressed': 'true' }, ['篩選訊息']),
+            element('button', {
+              type: 'button',
+              class: 'ytcf-target-summary',
+              'aria-controls': 'ytcf-target-settings',
+              'aria-expanded': 'false',
+              'aria-pressed': 'false',
+            }, ['目標設定']),
+          ]),
+          element('span', { class: 'ytcf-sc-title', hidden: '' }, [
+            element('span', { class: 'ytcf-sc-title-dot', 'aria-hidden': 'true' }),
+            element('span', {}, ['SC／會員紀錄']),
+          ]),
+          element('span', { class: 'ytcf-count' }, ['0 則']),
+        ]),
+        element('search', { class: 'ytcf-message-search' }, [
+          element('label', { class: 'ytcf-visually-hidden', for: 'ytcf-input-search-messages' }, ['搜尋篩選訊息']),
+          element('div', { class: 'ytcf-search-field' }, [
+            makeSearchIcon(),
+            element('input', { id: 'ytcf-input-search-messages', type: 'search', name: 'search-messages',
+              placeholder: '搜尋頻道名稱、@帳號或留言', autocomplete: 'off', autocorrect: 'off',
+              autocapitalize: 'none', spellcheck: 'false' }),
+            messageSearchClear,
+          ]),
         ]),
         element('search', { class: 'ytcf-sc-search', hidden: '' }, [
           element('label', { class: 'ytcf-visually-hidden', for: 'ytcf-input-search-support' }, ['搜尋 SC／會員紀錄']),
-          element('input', { id: 'ytcf-input-search-support', type: 'search', name: 'search-support',
-            placeholder: '搜尋頻道名稱、@帳號或留言', autocomplete: 'off', autocorrect: 'off',
-            autocapitalize: 'none', spellcheck: 'false' }),
+          element('div', { class: 'ytcf-search-field' }, [
+            makeSearchIcon(),
+            element('input', { id: 'ytcf-input-search-support', type: 'search', name: 'search-support',
+              placeholder: '搜尋頻道名稱、@帳號、金額或留言', autocomplete: 'off', autocorrect: 'off',
+              autocapitalize: 'none', spellcheck: 'false' }),
+            supportSearchClear,
+          ]),
           supportFilterFieldset,
         ]),
         element('div', { class: 'ytcf-targets', id: 'ytcf-target-settings', hidden: '' }, [
           element('div', { class: 'ytcf-roles' }, [
-            element('span', { class: 'ytcf-role' }, [
-              element('input', { type: 'checkbox', id: 'ytcf-role-broadcaster', name: 'broadcaster' }),
-              element('label', { for: 'ytcf-role-broadcaster' }, ['Broadcaster']),
+            element('span', { class: 'ytcf-role', 'data-role': 'broadcaster' }, [
+              element('input', { type: 'checkbox', class: 'ytcf-role-input', id: 'ytcf-role-broadcaster', name: 'broadcaster' }),
+              element('label', { for: 'ytcf-role-broadcaster' }, [
+                element('span', { class: 'ytcf-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Broadcaster']),
+              ]),
             ]),
-            element('span', { class: 'ytcf-role' }, [
-              element('input', { type: 'checkbox', id: 'ytcf-role-moderators', name: 'moderators' }),
-              element('label', { for: 'ytcf-role-moderators' }, ['Moderator']),
+            element('span', { class: 'ytcf-role', 'data-role': 'moderators' }, [
+              element('input', { type: 'checkbox', class: 'ytcf-role-input', id: 'ytcf-role-moderators', name: 'moderators' }),
+              element('label', { for: 'ytcf-role-moderators' }, [
+                element('span', { class: 'ytcf-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Moderator']),
+              ]),
             ]),
-            element('span', { class: 'ytcf-role' }, [
-              element('input', { type: 'checkbox', id: 'ytcf-role-verified', name: 'verified' }),
-              element('label', { for: 'ytcf-role-verified' }, ['Verified']),
+            element('span', { class: 'ytcf-role', 'data-role': 'verified' }, [
+              element('input', { type: 'checkbox', class: 'ytcf-role-input', id: 'ytcf-role-verified', name: 'verified' }),
+              element('label', { for: 'ytcf-role-verified' }, [
+                element('span', { class: 'ytcf-role-dot', 'aria-hidden': 'true' }),
+                element('span', {}, ['Verified']),
+              ]),
             ]),
           ]),
           element('div', { class: 'ytcf-target-modes', role: 'group', 'aria-label': '帳號篩選方式' }, [
-            element('button', { type: 'button', class: 'ytcf-mode-include' }, ['＋ 包含']),
-            element('button', { type: 'button', class: 'ytcf-mode-exclude' }, ['－ 排除']),
+            element('button', { type: 'button', class: 'ytcf-mode-include' }, ['包含 0']),
+            element('button', { type: 'button', class: 'ytcf-mode-exclude' }, ['排除 0']),
           ]),
           element('form', { class: 'ytcf-users' }, [
-            element('label', { for: 'ytcf-input-users' }, ['新增帳號']),
+            element('label', { class: 'ytcf-visually-hidden', for: 'ytcf-input-users' }, ['新增 UC 頻道 ID']),
             element('input', { id: 'ytcf-input-users', type: 'text', name: 'users',
-              placeholder: '頻道 ID、網址或 @帳號', autocomplete: 'off', autocorrect: 'off',
+              placeholder: '＋ 輸入 UC 頻道 ID（UC…）', autocomplete: 'off', autocorrect: 'off',
               autocapitalize: 'none', spellcheck: 'false' }),
             element('button', { type: 'submit' }, ['新增']),
           ]),
           element('search', { class: 'ytcf-target-search' }, [
-            element('label', { for: 'ytcf-input-search-users' }, ['搜尋帳號']),
-            element('input', { id: 'ytcf-input-search-users', type: 'search', name: 'search-users',
-              placeholder: '搜尋名稱、@帳號或 UCID', autocomplete: 'off', autocorrect: 'off',
-              autocapitalize: 'none', spellcheck: 'false' }),
+            element('label', { class: 'ytcf-visually-hidden', for: 'ytcf-input-search-users' }, ['搜尋帳號']),
+            element('div', { class: 'ytcf-search-field' }, [
+              makeSearchIcon(),
+              element('input', { id: 'ytcf-input-search-users', type: 'search', name: 'search-users',
+                placeholder: '搜尋名稱、@帳號或 UCID', autocomplete: 'off', autocorrect: 'off',
+                autocapitalize: 'none', spellcheck: 'false' }),
+              targetSearchClear,
+            ]),
           ]),
           element('ul', { class: 'ytcf-target-list', 'aria-label': '目標用戶清單' }),
           element('p', { class: 'ytcf-target-empty' }),
@@ -3693,7 +3870,12 @@
       state.empty = $('.ytcf-empty', panel)
       state.count = $('.ytcf-count', panel)
       state.latest = $('.ytcf-latest', panel)
+      state.messageSearchSection = $('.ytcf-message-search', panel)
+      state.messageSearch = $('[name="search-messages"]', panel)
+      state.messageSearchClear = messageSearchClear
+      state.supportSearchSection = $('.ytcf-sc-search', panel)
       state.supportSearch = $('[name="search-support"]', panel)
+      state.supportSearchClear = supportSearchClear
       state.supportFilterUI = { types: supportTypes, superchat: superchatToggle, colors: supportColors }
       const applySupportFilterChange = () => {
         clearLocatedRecord(state)
@@ -3723,12 +3905,39 @@
         })
       }
       updateSupportFilterUI(state)
+      state.messageSearch.addEventListener('input', () => {
+        state.history.filterSearch = state.messageSearch.value
+        state.readerScrollIntent = false
+        state.history.follow = true
+        messageSearchClear.hidden = !state.messageSearch.value
+        if (state.history.enabled && !state.history.supportOnly) renderMessages(state, true)
+      })
+      messageSearchClear.addEventListener('click', () => {
+        state.messageSearch.value = ''
+        state.history.filterSearch = ''
+        state.readerScrollIntent = false
+        state.history.follow = true
+        messageSearchClear.hidden = true
+        if (state.history.enabled && !state.history.supportOnly) renderMessages(state, true)
+        state.messageSearch.focus?.()
+      })
       state.supportSearch.addEventListener('input', () => {
         clearLocatedRecord(state)
         state.history.supportSearch = state.supportSearch.value
         state.readerScrollIntent = false
         state.history.follow = true
+        supportSearchClear.hidden = !state.supportSearch.value
         if (state.history.enabled && state.history.supportOnly) renderMessages(state, true)
+      })
+      supportSearchClear.addEventListener('click', () => {
+        clearLocatedRecord(state)
+        state.supportSearch.value = ''
+        state.history.supportSearch = ''
+        state.readerScrollIntent = false
+        state.history.follow = true
+        supportSearchClear.hidden = true
+        if (state.history.enabled && state.history.supportOnly) renderMessages(state, true)
+        state.supportSearch.focus?.()
       })
       const moderators = $('[name="moderators"]', panel)
       const broadcaster = $('[name="broadcaster"]', panel)
@@ -3756,20 +3965,21 @@
         const rawInput = users.value.trim()
         const exclude = state.targetMode === 'exclude'
         const key = exclude ? 'excludedUsers' : 'users'
-        const account = normalizeAccount(rawInput)
-        const nextSettings = changeTargetUsers(state.history.settings, rawInput, false, exclude)
-        if (!nextSettings) {
-          showTargetStatus(state, '請輸入一個頻道 ID、頻道網址或 @帳號。')
+        if (!isValidChannelId(rawInput)) {
+          showTargetStatus(state, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
           return
         }
-        const rawHandle = displayHandle(rawInput) || extractHandleFromUrl(rawInput)
-        if (account.startsWith('@') && rawHandle) recordTargetProfile({ handle: rawHandle, alias: account }, true)
+        const nextSettings = changeTargetUsers(state.history.settings, rawInput, false, exclude)
+        if (!nextSettings) {
+          showTargetStatus(state, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
+          return
+        }
         const added = nextSettings[key].length - (state.history.settings[key] || []).length
         state.updateSettings(nextSettings, added
           ? exclude ? '已排除帳號。' : '已新增帳號。'
           : '此帳號已在名單中。')
         users.value = ''
-        if (account) resolveTargetIdentity(account, state)
+        resolveTargetIdentity(rawInput, state)
       })
       const setTargetMode = mode => {
         state.targetMode = mode
@@ -3778,17 +3988,40 @@
       }
       $('.ytcf-mode-include', panel).addEventListener('click', () => setTargetMode('include'))
       $('.ytcf-mode-exclude', panel).addEventListener('click', () => setTargetMode('exclude'))
-      $('[name="search-users"]', panel).addEventListener('input', () => renderTargets(state))
+      const searchUsersInput = $('[name="search-users"]', panel)
+      searchUsersInput.addEventListener('input', () => renderTargets(state))
+      targetSearchClear.addEventListener('click', () => {
+        searchUsersInput.value = ''
+        renderTargets(state)
+        searchUsersInput.focus?.()
+      })
       const targetSettings = $('.ytcf-targets', panel)
       const targetButton = $('.ytcf-target-summary', panel)
-      const setTargetsOpen = open => {
-        targetSettings.hidden = !open
-        targetButton.setAttribute('aria-expanded', String(open))
-        panel.classList.toggle('ytcf-managing', open)
-        if (open) resolveMissingTargets(state)
+      const messagesButton = $('.ytcf-view-messages', panel)
+      const setTargetsOpen = (open, silent = false) => {
+        const nextOpen = Boolean(open)
+        targetSettings.hidden = !nextOpen
+        targetButton.setAttribute('aria-expanded', String(nextOpen))
+        targetButton.setAttribute('aria-pressed', String(nextOpen))
+        messagesButton.setAttribute('aria-pressed', String(!nextOpen))
+        panel.classList.toggle('ytcf-managing', nextOpen)
+        if (state.messageSearchSection) {
+          state.messageSearchSection.hidden = nextOpen || state.history.supportOnly
+        }
+        if (silent) return
+        if (nextOpen) {
+          renderTargets(state)
+          resolveMissingTargets(state)
+        } else if (state.history.enabled && !state.history.supportOnly) {
+          renderMessages(state)
+        } else {
+          syncPanelCount(state)
+        }
       }
-      targetButton.addEventListener('click', () => setTargetsOpen(targetSettings.hidden))
-      setTargetsOpen(false)
+      state.setTargetsOpen = setTargetsOpen
+      messagesButton.addEventListener('click', () => setTargetsOpen(false))
+      targetButton.addEventListener('click', () => setTargetsOpen(true))
+      setTargetsOpen(false, true)
       renderTargets(state)
       state.list.addEventListener('scroll', () => {
         if (!state.history.enabled || state.panel.hidden || state.readerRestoring || state.locationPinned) return
@@ -4000,34 +4233,63 @@
       .ytcf-active > .ytcf-source { pointer-events: none; isolation: isolate; }
       .ytcf-panel { position: absolute; inset: 0; z-index: 2147483647; display: flex; flex-direction: column; box-sizing: border-box; min-height: 0; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-background-color, #fff); font-size: 13px; }
       .ytcf-panel [hidden], .ytcf-panel[hidden] { display: none !important; }
-      .ytcf-toolbar { flex: 0 0 auto; padding: 10px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8884); }
+      .ytcf-toolbar { flex: 0 0 auto; padding: 10px 10px 8px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8884); }
       .ytcf-options { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; font-size: 12px; }
-      .ytcf-roles { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; flex-shrink: 0; margin-bottom: 12px; }
-      .ytcf-role { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-      .ytcf-roles input { width: 13px; height: 13px; margin: 0; accent-color: var(--yt-live-chat-button-default-text-color, #065fd4); }
-      .ytcf-count { margin-left: auto; flex-shrink: 0; white-space: nowrap; color: var(--yt-live-chat-secondary-text-color, #606060); }
-      .ytcf-sc-search { display: block; margin-top: 8px; }
-      .ytcf-sc-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 30px; padding: 5px 8px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 4px; color: inherit; background: var(--yt-live-chat-background-color, #fff); font: inherit; }
-      .ytcf-sc-filters { display: flex; flex-direction: column; gap: 2px; border: 0; margin: 6px 0 0; padding: 0; min-width: 0; font-size: 12px; }
-      .ytcf-sc-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
-      .ytcf-sc-filter-row--colors { gap: 2px 6px; }
-      .ytcf-sc-option { display: inline-flex; align-items: center; gap: 3px; min-block-size: 24px; white-space: nowrap; }
-      .ytcf-sc-option input[type="checkbox"] { width: 13px; height: 13px; margin: 0; flex: none; accent-color: var(--yt-live-chat-link-text-color, var(--yt-live-chat-button-default-text-color, #065fd4)); cursor: pointer; }
-      .ytcf-sc-option input[type="checkbox"]:focus-visible { outline: 2px solid var(--yt-live-chat-button-default-text-color, #065fd4); outline-offset: 1px; }
-      .ytcf-sc-option label { display: inline-flex; align-items: center; gap: 2px; min-block-size: 24px; cursor: pointer; }
-      .ytcf-sc-swatch { display: inline-block; width: 13px; height: 13px; flex: none; box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--yt-live-chat-primary-text-color, #0f0f0f) 32%, transparent); border-radius: 2px; forced-color-adjust: none; }
-      ${SC_COLOR_TIERS.map(tier => `.ytcf-sc-swatch--${tier.key} { background-color: ${tier.color}; }`).join(' ')}
+      .ytcf-view-switch { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; padding: 2px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8884); border-radius: 6px; background: var(--yt-live-chat-action-panel-background-color, #8882); }
+      .ytcf-panel .ytcf-view-switch button { display: inline-flex; align-items: center; justify-content: center; padding: 3px 8px; border: 0; border-radius: 4px; color: var(--yt-live-chat-secondary-text-color, #606060); background: transparent; font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ytcf-panel .ytcf-view-switch button:hover { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); }
+      .ytcf-panel .ytcf-view-switch button[aria-pressed="true"] { color: var(--yt-live-chat-background-color, #fff); background: var(--yt-live-chat-button-default-text-color, #065fd4); }
+      .ytcf-sc-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
+      .ytcf-sc-title-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--yt-live-chat-button-default-text-color, #065fd4); flex-shrink: 0; }
+      .ytcf-count { margin-left: auto; flex-shrink: 0; padding: 2px 7px; border-radius: 4px; background: var(--yt-live-chat-action-panel-background-color, #8882); font-size: 11px; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--yt-live-chat-secondary-text-color, #606060); }
+      .ytcf-message-search, .ytcf-sc-search { display: block; margin-top: 8px; }
+      .ytcf-target-search { display: block; margin-top: 6px; }
+      .ytcf-search-field { position: relative; display: flex; align-items: center; }
+      .ytcf-search-icon { position: absolute; inset-inline-start: 8px; width: 14px; height: 14px; color: var(--yt-live-chat-secondary-text-color, #606060); pointer-events: none; }
+      .ytcf-search-field input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 28px; padding: 4px 26px 4px 28px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 6px; color: inherit; background: transparent; font: inherit; font-size: 12px; }
+      .ytcf-search-field input[type="search"]::-webkit-search-cancel-button { display: none; }
+      .ytcf-search-field input[type="search"]:focus { border-color: var(--yt-live-chat-button-default-text-color, #065fd4); }
+      .ytcf-panel .ytcf-search-clear { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--yt-live-chat-secondary-text-color, #606060); background: transparent; font-size: 14px; line-height: 1; cursor: pointer; }
+      .ytcf-panel .ytcf-search-clear:hover { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); }
+      .ytcf-roles { display: flex; align-items: center; justify-content: space-between; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; flex-shrink: 0; padding: 6px 0; margin-bottom: 0; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8884); }
+      .ytcf-roles::-webkit-scrollbar { display: none; }
+      .ytcf-role { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; white-space: nowrap; }
+      .ytcf-role-input, .ytcf-sc-input { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
+      .ytcf-roles label { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 4px; color: var(--yt-live-chat-secondary-text-color, #606060); background: transparent; font-size: 11px; font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; user-select: none; }
+      .ytcf-roles label:hover { background: var(--yt-live-chat-action-panel-background-color, #8882); color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
+      .ytcf-roles .ytcf-role-input:checked + label { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); }
+      .ytcf-roles .ytcf-role-input:focus-visible + label { outline: 2px solid var(--yt-live-chat-button-default-text-color, #065fd4); outline-offset: 1px; }
+      .ytcf-role-dot { display: inline-flex; align-items: center; justify-content: center; width: 7px; height: 7px; flex-shrink: 0; border-radius: 999px; background: var(--yt-live-chat-message-input-border-color, #8886); }
+      .ytcf-role[data-role="broadcaster"] .ytcf-role-input:checked + label .ytcf-role-dot { background: #f59e0b; }
+      .ytcf-role[data-role="moderators"] .ytcf-role-input:checked + label .ytcf-role-dot { background: #3ea6ff; }
+      .ytcf-role[data-role="verified"] .ytcf-role-dot { width: 11px; height: 11px; }
+      .ytcf-role[data-role="verified"] .ytcf-role-dot::after { content: '✓'; content: '✓' / ''; font-size: 7.5px; font-weight: 700; line-height: 1; color: var(--yt-live-chat-background-color, #fff); opacity: 0.7; }
+      .ytcf-role[data-role="verified"] .ytcf-role-input:checked + label .ytcf-role-dot { background: var(--yt-live-chat-button-default-text-color, #065fd4); }
+      .ytcf-role[data-role="verified"] .ytcf-role-input:checked + label .ytcf-role-dot::after { opacity: 1; }
+      .ytcf-sc-filters { display: flex; flex-direction: column; gap: 6px; border: 0; margin: 8px 0 0; padding: 0; min-width: 0; font-size: 11px; }
+      .ytcf-sc-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+      .ytcf-sc-filter-row--colors { gap: 5px; }
+      .ytcf-sc-option { position: relative; display: inline-flex; align-items: center; white-space: nowrap; }
+      .ytcf-sc-option--type label, .ytcf-sc-option--master label { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8885); border-radius: 999px; color: var(--yt-live-chat-secondary-text-color, #606060); background: transparent; font-size: 11px; font-weight: 500; line-height: 1.3; cursor: pointer; user-select: none; }
+      .ytcf-sc-option--type .ytcf-sc-type-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--yt-live-chat-message-input-border-color, #8886); flex-shrink: 0; }
+      .ytcf-sc-option--type .ytcf-sc-input:checked + label { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); border-color: color-mix(in srgb, var(--ytcf-chip-dot, #888) 70%, transparent); }
+      .ytcf-sc-option--type .ytcf-sc-input:checked + label .ytcf-sc-type-dot { background: var(--ytcf-chip-dot, #065fd4); }
+      .ytcf-sc-option--master[data-state="all"] label { color: var(--yt-live-chat-link-text-color, var(--yt-live-chat-button-default-text-color, #065fd4)); border-color: var(--yt-live-chat-link-text-color, var(--yt-live-chat-button-default-text-color, #065fd4)); background: color-mix(in srgb, var(--yt-live-chat-link-text-color, #065fd4) 14%, transparent); font-weight: 600; }
+      .ytcf-sc-option--master[data-state="partial"] label { color: #eab308; border-color: #eab308; background: rgba(234, 179, 8, 0.14); font-weight: 600; }
+      .ytcf-sc-option--swatch .ytcf-sc-swatch { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex: none; box-sizing: border-box; border: 1.5px solid transparent; border-radius: 999px; opacity: 0.26; font-size: 10px; font-weight: 700; line-height: 1; cursor: pointer; forced-color-adjust: none; user-select: none; }
+      .ytcf-sc-option--swatch .ytcf-sc-input:checked + .ytcf-sc-swatch { opacity: 1; border-color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
+      .ytcf-sc-option--swatch .ytcf-sc-input:checked + .ytcf-sc-swatch::after { content: '✓'; content: '✓' / ''; }
+      .ytcf-sc-option .ytcf-sc-input:focus-visible + label { outline: 2px solid var(--yt-live-chat-button-default-text-color, #065fd4); outline-offset: 1px; }
+      ${SC_COLOR_TIERS.map(tier => `.ytcf-sc-swatch--${tier.key} { background-color: ${tier.color}; color: ${tier.ink}; }`).join(' ')}
       .ytcf-panel:not(.ytcf-managing) > .ytcf-toolbar { max-height: 52%; overflow-y: auto; }
       .ytcf-users { display: flex; align-items: center; gap: 6px; }
-      .ytcf-users label { white-space: nowrap; }
-      .ytcf-users input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 4px; color: inherit; background: var(--yt-live-chat-background-color, #fff); font-size: 12px; }
+      .ytcf-users input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; height: 30px; padding: 5px 8px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 4px; color: inherit; background: var(--yt-live-chat-background-color, #fff); font: inherit; font-size: 12px; }
       .ytcf-panel button { padding: 6px 10px; border: 0; border-radius: 4px; color: var(--yt-live-chat-button-default-text-color, #065fd4); background: var(--yt-live-chat-action-panel-background-color, #8882); cursor: pointer; }
-      .ytcf-users input, .ytcf-users button[type="submit"] { box-sizing: border-box; height: 30px; font: inherit; }
-      .ytcf-users button[type="submit"] { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 10px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 4px; color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-button-default-background-color, #8882); font-weight: 600; line-height: 1; }
-      .ytcf-users button[type="submit"]:hover { filter: brightness(1.2); }
-      .ytcf-empty { padding: 16px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); }
+      .ytcf-panel .ytcf-users button[type="submit"] { box-sizing: border-box; height: 30px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; color: var(--yt-live-chat-background-color, #fff); background: var(--yt-live-chat-button-default-text-color, #065fd4); font: inherit; font-size: 12px; font-weight: 600; line-height: 1; }
+      .ytcf-panel .ytcf-users button[type="submit"]:hover { filter: brightness(1.12); }
+      .ytcf-empty { padding: 24px 16px; text-align: center; font-size: 12px; line-height: 1.5; color: var(--yt-live-chat-secondary-text-color, #606060); }
       .ytcf-history-status { margin: 0; padding: 8px 12px; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 12px; }
-      .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: color-mix(in srgb, var(--yt-live-chat-primary-text-color, #0f0f0f) 42%, transparent); --ytcf-scrollbar-track: transparent; scrollbar-color: var(--ytcf-scrollbar-thumb) var(--ytcf-scrollbar-track); scrollbar-width: auto; overscroll-behavior: contain; }
+      .ytcf-list, .ytcf-target-list, .ytcf-panel > .ytcf-toolbar { --ytcf-scrollbar-thumb: color-mix(in srgb, var(--yt-live-chat-primary-text-color, #0f0f0f) 42%, transparent); --ytcf-scrollbar-track: transparent; scrollbar-color: var(--ytcf-scrollbar-thumb) var(--ytcf-scrollbar-track); scrollbar-width: thin; overscroll-behavior: contain; }
       #item-scroller {
         isolation: isolate;
       }
@@ -4094,18 +4356,28 @@
           outline-offset: -1px;
         }
       }
-      .ytcf-list { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 6px 0; }
-      .ytcf-message { padding: 5px 10px; overflow-wrap: anywhere; line-height: 1.6; content-visibility: auto; contain-intrinsic-size: auto none auto 36px; }
-      .ytcf-message:has(> .ytcf-locate) { position: relative; padding-right: 58px; }
-      .ytcf-panel .ytcf-locate { position: absolute; top: 5px; right: 6px; padding: 2px 6px; border: 1px solid currentColor; color: inherit; background: transparent; font: inherit; font-size: 11px; }
-      .ytcf-message[data-ytcf-located] { outline: 2px solid #ffb300; outline-offset: -2px; box-shadow: inset 0 0 0 4px #0008; }
+      .ytcf-list { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 2px 0; }
+      .ytcf-message { padding: 6px 10px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, rgba(136, 136, 136, 0.14)); overflow-wrap: anywhere; line-height: 1.55; content-visibility: auto; contain-intrinsic-size: auto none auto 36px; }
+      .ytcf-message:not(.ytcf-support-event):has(> .ytcf-locate) { position: relative; padding-right: 68px; }
+      .ytcf-panel .ytcf-locate { position: absolute; top: 5px; right: 6px; padding: 2px 6px; border: 1px solid currentColor; border-radius: 4px; color: inherit; background: rgba(0, 0, 0, 0.22); font: inherit; font-size: 10.5px; font-weight: 700; }
+      .ytcf-message[data-ytcf-located] { outline: 2px solid #ffb300; outline-offset: -2px; box-shadow: 0 0 0 3px rgba(255, 179, 0, 0.28); }
       /* Lift the handle's @ optically without changing text flow or line height. */
       .ytcf-author .ytcf-handle-at { position: relative; top: -0.08em; }
       .ytcf-author { cursor: pointer; }
       .ytcf-author:hover { text-decoration: underline; }
       .ytcf-author:focus-visible { outline: 2px solid var(--yt-live-chat-link-text-color, #3ea6ff); outline-offset: 2px; }
       .ytcf-message:hover { background: var(--yt-live-chat-action-panel-background-color, #8882); }
-      .ytcf-support-event { margin: 3px 6px; border-radius: 4px; }
+      .ytcf-support-event { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 6px 8px; padding: 8px 10px; border: 0; border-radius: 8px; line-height: 1.45; }
+      .ytcf-support-event:hover { filter: brightness(1.04); }
+      .ytcf-support-event > .ytcf-avatar { order: 1; width: 18px; height: 18px; margin: 0; flex-shrink: 0; }
+      .ytcf-support-event > .ytcf-author { order: 2; font-weight: 700; font-size: 12px; min-width: 0; }
+      .ytcf-support-event > .ytcf-badge { order: 3; margin: 0; flex-shrink: 0; }
+      .ytcf-support-event > .ytcf-time { order: 4; margin: 0; font-size: 10px; opacity: 0.82; }
+      .ytcf-support-event > .ytcf-amount { order: 5; margin: 0 0 0 auto; padding: 2px 7px; border-radius: 4px; background: rgba(0, 0, 0, 0.22); font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+      .ytcf-support-event > .ytcf-locate { order: 6; position: static; flex-shrink: 0; }
+      .ytcf-support-event > .ytcf-event-header { order: 10; flex: 0 0 100%; min-width: 0; font-size: 12px; font-weight: 600; line-height: 1.4; }
+      .ytcf-support-event > .ytcf-body { order: 11; display: block !important; flex: 0 0 100%; min-width: 0; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+      .ytcf-support-event > .ytcf-body:empty { display: none !important; }
       .ytcf-support-event .ytcf-body a, .ytcf-event-details a { color: inherit; text-decoration: underline; }
       .ytcf-event-header { display: block; }
       .ytcf-event-details { display: inline !important; }
@@ -4167,7 +4439,7 @@
          service item and text-wrapper. Both native labels reserve 24px. */
       .ytuc-menu ytd-menu-navigation-item-renderer tp-yt-paper-item > yt-formatted-string { flex: 0 1 auto !important; width: auto !important; min-width: 0 !important; margin: 0 !important; }
       .ytuc-menu .item { flex: 0 1 auto !important; width: max-content !important; min-width: 0 !important; max-width: 100%; }
-      .ytcf-time { margin-right: 6px; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 10px; }
+      .ytcf-time { margin-right: 6px; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 10.5px; font-variant-numeric: tabular-nums; }
       .ytcf-avatar { display: inline-block; width: 1.4em; height: 1.4em; margin-right: 4px; border-radius: 50%; vertical-align: middle; }
       .ytcf-body { display: inline !important; }
       .ytcf-message .ytcf-sticker { display: block !important; margin-top: 4px; }
@@ -4178,30 +4450,46 @@
       .ytcf-badge img, .ytcf-badge svg { width: 18px; height: 18px; }
       yt-live-chat-header-renderer #view-selector { display: none !important; }
       yt-live-chat-header-renderer > #viewer-leaderboard-entry-point { order: -1 !important; margin-inline-start: 0 !important; margin-inline-end: auto !important; }
-      .ytcf-latest { position: absolute; bottom: 8px; align-self: center; }
-      .ytcf-managing > .ytcf-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+      .ytcf-panel .ytcf-latest { position: absolute; bottom: 10px; align-self: center; padding: 5px 12px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 999px; color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: color-mix(in srgb, var(--yt-live-chat-background-color, #fff) 92%, transparent); backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28); font-size: 12px; font-weight: 600; cursor: pointer; }
+      .ytcf-panel .ytcf-latest::before { content: '↓ '; content: '↓ ' / ''; }
+      .ytcf-panel .ytcf-latest:hover { border-color: var(--yt-live-chat-button-default-text-color, #065fd4); color: var(--yt-live-chat-button-default-text-color, #065fd4); }
+      .ytcf-managing > .ytcf-toolbar { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; border-bottom: 0; }
       .ytcf-managing > .ytcf-empty, .ytcf-managing > .ytcf-list, .ytcf-managing > .ytcf-latest { display: none !important; }
       .ytcf-options { flex-shrink: 0; }
-      .ytcf-panel .ytcf-target-summary { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; padding: 0; color: var(--yt-live-chat-button-default-text-color, #065fd4); background: transparent; white-space: nowrap; font: inherit; cursor: pointer; }
-      .ytcf-target-summary::before { content: '▸'; content: '▸' / ''; }
-      .ytcf-target-summary[aria-expanded="true"]::before { content: '▾'; content: '▾' / ''; }
-      .ytcf-targets { margin-top: 12px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+      .ytcf-managing .ytcf-options { padding-bottom: 8px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8884); }
+      .ytcf-targets { margin-top: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .ytcf-targets > :not(.ytcf-target-list) { flex-shrink: 0; }
-      .ytcf-target-modes { display: flex; gap: 6px; margin-bottom: 8px; }
-      .ytcf-target-modes button { flex: 1; padding: 4px 8px; color: inherit; background: var(--yt-live-chat-action-panel-background-color, #8882); font-size: 12px; }
-      .ytcf-target-modes button[aria-pressed="true"] { color: var(--yt-live-chat-background-color, #fff); background: var(--yt-live-chat-button-default-text-color, #065fd4); }
-      .ytcf-target-search { display: flex; align-items: center; gap: 6px; margin-top: 8px; white-space: nowrap; }
-      .ytcf-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--yt-live-chat-message-input-border-color, #8886); border-radius: 4px; color: inherit; background: var(--yt-live-chat-background-color, #fff); font-size: 12px; }
-      .ytcf-target-list { list-style: none; padding: 0; margin: 6px 0 0; flex: 1; min-height: 40px; overflow-y: auto; }
-      .ytcf-target-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8882); }
+      .ytcf-target-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; margin: 0 0 10px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8884); }
+      .ytcf-panel .ytcf-target-modes button { min-inline-size: 0; padding: 8px 4px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--yt-live-chat-secondary-text-color, #606060); background: transparent; font-size: 12px; font-weight: 600; white-space: nowrap; text-align: center; cursor: pointer; }
+      .ytcf-panel .ytcf-target-modes button:hover { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); }
+      .ytcf-panel .ytcf-target-modes button[aria-pressed="true"] { color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: transparent; }
+      .ytcf-panel .ytcf-target-modes .ytcf-mode-include[aria-pressed="true"] { border-bottom-color: var(--yt-live-chat-button-default-text-color, #065fd4); }
+      .ytcf-panel .ytcf-target-modes .ytcf-mode-exclude[aria-pressed="true"] { border-bottom-color: #ef4444; }
+      .ytcf-target-list { list-style: none; padding: 0; margin: 8px 0 0; flex: 1; min-height: 40px; overflow-y: auto; }
+      .ytcf-target-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 6px; border-bottom: 1px solid var(--yt-live-chat-message-input-border-color, #8882); border-radius: 4px; }
+      .ytcf-target-list li:hover { background: var(--yt-live-chat-action-panel-background-color, #8882); }
       .ytcf-target-info { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-      .ytcf-target-info span { overflow-wrap: anywhere; }
-      .ytcf-target-name { font-weight: 600; color: var(--yt-live-chat-primary-text-color, #0f0f0f); }
-      .ytcf-target-handle, .ytcf-target-id { font-size: 11px; color: var(--yt-live-chat-secondary-text-color, #606060); }
-      .ytcf-target-id { font-family: ui-monospace, Consolas, monospace; user-select: text; }
-      .ytcf-target-list button { flex-shrink: 0; padding: 3px 8px; background: var(--yt-live-chat-action-panel-background-color, #8882); color: inherit; font-size: 11px; }
+      .ytcf-target-primary { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+      .ytcf-target-name { font-weight: 600; font-size: 12px; color: var(--yt-live-chat-primary-text-color, #0f0f0f); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ytcf-target-handle { font-size: 11px; color: var(--yt-live-chat-secondary-text-color, #606060); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ytcf-target-id { font-size: 10.5px; color: var(--yt-live-chat-secondary-text-color, #606060); font-family: ui-monospace, Consolas, monospace; user-select: all; overflow-wrap: anywhere; }
+      .ytcf-panel .ytcf-target-list .ytcf-target-remove { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--yt-live-chat-secondary-text-color, #606060); font-size: 15px; line-height: 1; opacity: 0.65; cursor: pointer; }
+      .ytcf-panel .ytcf-target-list li:hover .ytcf-target-remove, .ytcf-panel .ytcf-target-list .ytcf-target-remove:hover, .ytcf-panel .ytcf-target-list .ytcf-target-remove:focus-visible { opacity: 1; color: var(--yt-live-chat-primary-text-color, #0f0f0f); background: var(--yt-live-chat-action-panel-background-color, #8882); }
       .ytcf-target-empty, .ytcf-target-status { margin: 6px 0 0; font-size: 11px; color: var(--yt-live-chat-secondary-text-color, #606060); }
       .ytcf-target-status:empty { display: none; }
+      @media (prefers-contrast: more) {
+        .ytcf-view-switch, .ytcf-panel .ytcf-latest, .ytcf-sc-option--type label, .ytcf-sc-option--master label { border: 1px solid currentColor; }
+        .ytcf-panel .ytcf-view-switch button[aria-pressed="true"], .ytcf-roles .ytcf-role-input:checked + label { outline: 1px solid currentColor; }
+        .ytcf-roles .ytcf-role-input:focus-visible + label, .ytcf-sc-option .ytcf-sc-input:focus-visible + label { outline: 2px solid currentColor; }
+        .ytcf-panel .ytcf-target-modes button[aria-pressed="true"] { border-bottom-width: 3px; }
+        .ytcf-panel .ytcf-target-list .ytcf-target-remove { opacity: 1; }
+      }
+      @media (forced-colors: active) {
+        .ytcf-panel .ytcf-latest, .ytcf-view-switch, .ytcf-sc-option--type label, .ytcf-sc-option--master label { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ytcf-panel .ytcf-view-switch button[aria-pressed="true"] { color: HighlightText; background: Highlight; forced-color-adjust: none; }
+        .ytcf-roles .ytcf-role-input:checked + label { outline: 2px solid Highlight; }
+        .ytcf-panel .ytcf-target-modes button[aria-pressed="true"] { border-bottom-color: Highlight; color: Highlight; }
+      }
     `
     ;(document.head || document.documentElement).appendChild(style)
     if (typeof document.addEventListener === 'function' && document.readyState === 'loading') {

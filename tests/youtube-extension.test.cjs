@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.1',
+  manifestVersion = '1.0.2',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.1')
+  assert.equal(manifest.version, '1.0.2')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -257,6 +257,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
     'content/bridge.js',
     'content/main-runtime.js',
     'content/player-tweaks.js',
+    'content/chat-tweaks.js',
     'content/live-clock.js',
     'content/live-layout.js',
     'content/auto-disable-subtitles.js',
@@ -1397,15 +1398,37 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
 
     let playerVol = 50
     let playerMuted = false
+    const setVolumeHistory = []
     const player = body.appendChild(new El('div'))
     player.id = 'movie_player'
     player.getVolume = () => playerVol
-    player.setVolume = (v) => { playerVol = Number(v); video.volume = Number(v) / 100 }
+    player.setVolume = (v) => {
+      setVolumeHistory.push(Number(v))
+      playerVol = Number(v)
+      video.volume = Number(v) / 100
+    }
     player.isMuted = () => playerMuted
     player.mute = () => { playerMuted = true; video.muted = true }
     player.unMute = () => { playerMuted = false; video.muted = false }
     const video = player.appendChild(new El('video'))
     video.volume = 0.5
+    video.paused = false
+
+    let gainNode = null
+    let mediaSourcesCreated = 0
+    const audioCtx = {
+      state: 'running',
+      destination: {},
+      createGain: () => {
+        gainNode = { gain: { value: 1 }, connect: () => {} }
+        return gainNode
+      },
+      createMediaElementSource: () => {
+        mediaSourcesCreated++
+        return { connect: () => {}, disconnect: () => {} }
+      },
+      resume: async () => {},
+    }
 
     const docListeners = new Map()
     const winListeners = new Map()
@@ -1455,6 +1478,7 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
       AbortController,
       Node: El,
       HTMLElement: El,
+      AudioContext: function () { return audioCtx },
       addEventListener: (t, fn) => {
         if (!winListeners.has(t)) winListeners.set(t, [])
         winListeners.get(t).push(fn)
@@ -1492,7 +1516,11 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
 
     return {
       getPlayerVol: () => playerVol,
-      setPlayerVolRaw: (v) => { playerVol = v; video.volume = v / 100 },
+      getVideoVol: () => video.volume,
+      getGainValue: () => gainNode?.gain?.value,
+      getMediaSourcesCreated: () => mediaSourcesCreated,
+      getSetVolumeHistory: () => setVolumeHistory,
+      setPlayerVolRaw: (v, vidV = v / 100) => { playerVol = v; video.volume = vidV },
       getWizVol: () => wizSlider.value,
       getSliderEvents: () => sliderEvents,
       getLsMap: () => lsMap,
@@ -1508,27 +1536,47 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
     }
   }
 
-  // 1. Cold start restores 24% immediately and overrides YouTube's reset to 50 without corrupting saved 24%
+  // 1. Cold start sets 24% directly when player starts at 50%
   const h1 = runMusicHarness({ savedVolume: { volume: 24, muted: false } })
   assert.equal(h1.getPlayerVol(), 24)
+  assert.equal(h1.getVideoVol(), 0.24)
   assert.equal(h1.getWizVol(), '24')
   assert.ok(h1.getSliderEvents() >= 1)
-  assert.deepEqual(JSON.parse(JSON.parse(h1.getLsMap().get('yt-player-volume')).data), { volume: 24, muted: false })
+  assert.deepEqual(h1.getSetVolumeHistory(), [24])
+  assert.equal(h1.getLsMap().get('yt-player-volume'), undefined)
 
-  // Simulate YouTube Music cold-start resetting volume back to 50 before first playing stabilizes
-  h1.setPlayerVolRaw(50)
+  // Untrusted synthetic slider change event & global ArrowDown scroll do NOT count as user adjustment
   h1.wizSlider.value = '50'
-  h1.emitDoc('loadedmetadata', { target: h1.video })
-  assert.equal(h1.getPlayerVol(), 24)
-  assert.equal(h1.getWizVol(), '24')
+  h1.emitDoc('change', { type: 'change', isTrusted: false, target: h1.wizSlider })
+  h1.emitDoc('keydown', { key: 'ArrowDown', ctrlKey: false, altKey: false, metaKey: false, target: h1.video })
+  assert.equal(h1.getSavedCalls().length, 0)
 
-  h1.setPlayerVolRaw(50)
+  // Simulate player.getVolume() returning 24 while actual video.volume stays stuck at 0.5 until playing force-nudges 23 -> 24
+  h1.setPlayerVolRaw(24, 0.5)
+  h1.emitDoc('playing', { target: h1.video })
+  assert.deepEqual(h1.getSetVolumeHistory().slice(-2), [23, 24])
+  assert.equal(h1.getVideoVol(), 0.24)
+  assert.equal(h1.getMediaSourcesCreated(), 1)
+  assert.ok(Math.abs(h1.getGainValue() - 0.72) < 1e-9)
+
+  // Simulate late reset back to 50 on timeupdate (>2s after playback start); still restored to 24
+  h1.setPlayerVolRaw(50, 0.5)
+  h1.emitDoc('timeupdate', { target: h1.video })
+  h1.emitDoc('timeupdate', { target: h1.video })
+  h1.setPlayerVolRaw(50, 0.5)
+  h1.emitDoc('timeupdate', { target: h1.video })
+  assert.equal(h1.getPlayerVol(), 24)
+  assert.equal(h1.getVideoVol(), 0.24)
+
+  h1.setPlayerVolRaw(50, 0.5)
+  h1.wizSlider.value = '50'
   h1.emitDoc('volumechange', { target: h1.video })
   assert.equal(h1.getPlayerVol(), 24)
+  assert.equal(h1.getVideoVol(), 0.24)
   h1.fakeTimers.runAll()
   assert.equal(h1.getSavedCalls().length, 0)
 
-  // 2. Real user wheel & slider drag persist the new volume cleanly
+  // 2. Real user wheel & trusted slider drag persist the new volume cleanly
   h1.emitDoc('wheel', {
     target: h1.volWrap,
     deltaY: -100,
@@ -1541,10 +1589,10 @@ test('player-tweaks remembers and restores YouTube Music volume across cold star
   h1.fakeTimers.runAll()
   assert.deepEqual(h1.getSavedCalls().at(-1), { volume: 29, muted: false })
 
-  // User drags range slider to 65 and releases (change triggers immediate sync)
+  // User drags range slider to 65 and releases (trusted change triggers immediate sync)
   h1.emitDoc('pointerdown', { target: h1.wizSlider })
   h1.wizSlider.value = '65'
-  h1.emitDoc('change', { type: 'change', target: h1.wizSlider })
+  h1.emitDoc('change', { type: 'change', isTrusted: true, target: h1.wizSlider })
   assert.deepEqual(h1.getSavedCalls().at(-1), { volume: 65, muted: false })
 
   // 3. Disabled rememberMusicVolume leaves 50 untouched and does not save
@@ -2095,14 +2143,62 @@ test('chat-tweaks gates styles, UI mounts, and storage sync cleanly with determi
     ]
   )
   assert.equal(authorName.getAttribute('role'), 'button')
-  assert.equal(doc.querySelector('.ytcf-mode-include').textContent, '＋ 包含（1）')
+  assert.ok(doc.querySelector('.ytcf-view-messages'))
+  assert.ok(doc.querySelector('.ytcf-target-summary'))
+  assert.equal(doc.querySelector('.ytcf-mode-include').textContent, '包含 1')
+  assert.equal(doc.querySelector('.ytcf-mode-exclude').textContent, '排除 0')
+
+  // Switching to 目標設定 updates count pill to N 位, and enforces UC-only Channel ID addition
+  doc.querySelector('.ytcf-target-summary').dispatchEvent({ type: 'click' })
+  assert.equal(doc.querySelector('.ytcf-count').textContent, '1 位')
+  const userInput = doc.querySelector('[name="users"]')
+  const targetForm = doc.querySelector('.ytcf-users')
+  const targetStatus = doc.querySelector('.ytcf-target-status')
+
+  userInput.value = '@bob'
+  targetForm.dispatchEvent({ type: 'submit', preventDefault: () => {} })
+  assert.equal(savedCalls.chatSettings.length, 0)
+  assert.equal(targetStatus.textContent, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
+
+  userInput.value = 'https://www.youtube.com/channel/UCbbbbbbbbbbbbbbbbbbbbbb'
+  targetForm.dispatchEvent({ type: 'submit', preventDefault: () => {} })
+  assert.equal(savedCalls.chatSettings.length, 0)
+  assert.equal(targetStatus.textContent, '請輸入有效的 UC 頻道 ID（UC 開頭共 24 碼）。')
+
+  userInput.value = 'UCbbbbbbbbbbbbbbbbbbbbbb'
+  targetForm.dispatchEvent({ type: 'submit', preventDefault: () => {} })
+  assert.equal(savedCalls.chatSettings.length, 1)
+  assert.deepEqual(plain(savedCalls.chatSettings[0].users), ['@synced_user', 'UCbbbbbbbbbbbbbbbbbbbbbb'])
+  assert.equal(doc.querySelector('.ytcf-mode-include').textContent, '包含 2')
+  assert.equal(doc.querySelector('.ytcf-count').textContent, '2 位')
+
+  // Style A SC master chip updates to partial (◐) when one color tier is unchecked
+  const blueColorToggle = doc.querySelector('[data-sc-color="blue"]')
+  blueColorToggle.checked = false
+  blueColorToggle.dispatchEvent({ type: 'change' })
+  assert.equal(doc.querySelector('.ytcf-sc-option--master').dataset.state, 'partial')
+  assert.equal(doc.querySelector('.ytcf-sc-master-icon').textContent, '◐')
+
+  // Switch back to 篩選訊息 and verify filtered message search + clear button
+  doc.querySelector('.ytcf-view-messages').dispatchEvent({ type: 'click' })
+  doc.querySelector('#yt-chat-tweaks-filter-button').dispatchEvent({ type: 'click' })
+  const msgSearch = doc.querySelector('[name="search-messages"]')
+  const msgClear = doc.querySelector('.ytcf-message-search-clear')
+  assert.equal(msgClear.hidden, true)
+  msgSearch.value = 'no_match_query'
+  msgSearch.dispatchEvent({ type: 'input' })
+  assert.equal(msgClear.hidden, false)
+  assert.equal(doc.querySelector('.ytcf-count').textContent, '0 則符合')
+  msgClear.dispatchEvent({ type: 'click' })
+  assert.equal(msgSearch.value, '')
+  assert.equal(msgClear.hidden, true)
 
   // Toggling verified role persists via __youtubeTweaksExt.saveChatSettings
   const verifiedToggle = doc.querySelector('[name="verified"]')
   verifiedToggle.checked = false
   verifiedToggle.dispatchEvent({ type: 'change' })
-  assert.equal(savedCalls.chatSettings.length, 1)
-  assert.equal(savedCalls.chatSettings[0].verified, false)
+  assert.equal(savedCalls.chatSettings.length, 2)
+  assert.equal(savedCalls.chatSettings[1].verified, false)
 
   // Unrelated config change does not unmount or disrupt header buttons
   extCfg = { ...extCfg, maxVolumeGain: 4 }
@@ -2265,7 +2361,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.1')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.2')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
