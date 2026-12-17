@@ -4426,10 +4426,8 @@
   }
 
   const findFollowedChannelSections = () => {
-    const navs = [...new Set([
-      ...$$('.side-nav, nav'),
-      ...$$('[data-a-target="side-nav-bar"]'),
-    ])]
+    const sideNavs = $$('.side-nav, [data-a-target="side-nav-bar"]')
+    const navs = sideNavs.length ? sideNavs : $$('nav')
     const roots = navs.length ? navs : [document]
     const candidates = []
     for (const root of roots) {
@@ -4507,13 +4505,18 @@
     return null
   }
 
-  const clearPersonalSectionSortNudge = () => {
+  const clearPersonalSectionSortNudge = ({ restore = false, inst = hookedPersonalSection } = {}) => {
     if (personalSectionSortNudgeTimer) {
       clearTimeout(personalSectionSortNudgeTimer)
       personalSectionSortNudgeTimer = 0
     }
+    const restoreValue = personalSectionSortRestoreValue
+    const shouldRestore = restore && personalSectionSortNudgePending && restoreValue
     personalSectionSortNudgePending = false
     personalSectionSortRestoreValue = null
+    if (shouldRestore) {
+      try { inst?.props?.sort?.setSortType?.(restoreValue) } catch (_) {}
+    }
   }
 
   const nudgePersonalSectionSort = inst => {
@@ -4537,6 +4540,17 @@
     }, 10)
   }
 
+  const readPersonalSectionDisplayAmount = inst => {
+    let cur = inst?._reactInternals?.child || inst?._reactInternalFiber?.child
+    for (let i = 0; cur && i < 12; i++, cur = cur.child) {
+      if (cur.memoizedProps && 'initialDisplayAmount' in cur.memoizedProps && cur.memoizedProps.section) {
+        const val = cur.memoizedState?.memoizedState
+        return typeof val === 'number' && val > 0 ? val : 0
+      }
+    }
+    return 0
+  }
+
   const applyPinnedOrderToPersonalSection = inst => {
     const props = inst?.props
     const section = props?.section
@@ -4547,11 +4561,27 @@
       inst._ttcLastPropsObj = props
     }
     const baseInitial = inst._ttcBaseInitialDisplay || 5
-    const pinned = isChatEnabled() ? loadPinnedStreamers() : []
+    const enabled = isChatEnabled()
+    if (
+      section.streams === inst._ttcLastStreamsRef &&
+      section.offlineChannels === inst._ttcLastOfflineRef &&
+      pinnedStreamersRevision === inst._ttcLastPinRev &&
+      enabled === inst._ttcLastEnabled &&
+      props === inst._ttcLastAppliedPropsObj
+    ) {
+      return
+    }
+    const pinned = enabled ? loadPinnedStreamers() : []
     if (!pinned.length) {
+      inst._ttcAppliedInitialDisplay = 0
       if (props.initialDisplayAmount !== baseInitial) {
         try { props.initialDisplayAmount = baseInitial } catch (_) {}
       }
+      inst._ttcLastStreamsRef = section.streams
+      inst._ttcLastOfflineRef = section.offlineChannels
+      inst._ttcLastPinRev = pinnedStreamersRevision
+      inst._ttcLastEnabled = enabled
+      inst._ttcLastAppliedPropsObj = props
       return
     }
     const pinIndex = new Map(pinned.map((login, index) => [login, index]))
@@ -4567,21 +4597,41 @@
       if (pinnedItems.length > 1) {
         pinnedItems.sort((a, b) => (pinIndex.get(getItemLogin(a)) ?? 0) - (pinIndex.get(getItemLogin(b)) ?? 0))
       }
-      return [pinnedItems, otherItems]
+      const next = [...pinnedItems, ...otherItems]
+      let changed = next.length !== items.length
+      if (!changed) {
+        for (let i = 0; i < items.length; i++) {
+          if (next[i] !== items[i]) {
+            changed = true
+            break
+          }
+        }
+      }
+      return { items: changed ? next : items, pinnedCount: pinnedItems.length }
     }
-    const [pinnedStreams, otherStreams] = partitionByPinned(section.streams)
-    section.streams = [...pinnedStreams, ...otherStreams]
-    const [pinnedOffline, otherOffline] = partitionByPinned(section.offlineChannels)
-    section.offlineChannels = [...pinnedOffline, ...otherOffline]
+    const { items: nextStreams, pinnedCount: pinnedStreamsCount } = partitionByPinned(section.streams)
+    if (nextStreams !== section.streams) section.streams = nextStreams
+    const { items: nextOffline, pinnedCount: pinnedOfflineCount } = partitionByPinned(section.offlineChannels)
+    if (nextOffline !== section.offlineChannels) section.offlineChannels = nextOffline
 
-    const needed = pinnedOffline.length > 0
-      ? section.streams.length + pinnedOffline.length
-      : pinnedStreams.length
+    const needed = pinnedOfflineCount > 0
+      ? section.streams.length + pinnedOfflineCount
+      : pinnedStreamsCount
     const maxCap = Number(props.maxDisplayCount) > 0 ? Number(props.maxDisplayCount) : Infinity
     const desiredInitial = Math.min(maxCap, Math.max(baseInitial, needed))
-    if (props.initialDisplayAmount !== desiredInitial) {
-      try { props.initialDisplayAmount = desiredInitial } catch (_) {}
+    const currentDisplay = readPersonalSectionDisplayAmount(inst)
+    const nextInitial = (currentDisplay > baseInitial && currentDisplay >= desiredInitial && inst._ttcAppliedInitialDisplay > 0)
+      ? inst._ttcAppliedInitialDisplay
+      : desiredInitial
+    inst._ttcAppliedInitialDisplay = nextInitial
+    if (props.initialDisplayAmount !== nextInitial) {
+      try { props.initialDisplayAmount = nextInitial } catch (_) {}
     }
+    inst._ttcLastStreamsRef = section.streams
+    inst._ttcLastOfflineRef = section.offlineChannels
+    inst._ttcLastPinRev = pinnedStreamersRevision
+    inst._ttcLastEnabled = enabled
+    inst._ttcLastAppliedPropsObj = props
   }
 
   const hookPersonalSectionRender = inst => {
@@ -5515,7 +5565,6 @@
       pinnedSidebarSyncFrame = 0
     }
     unmount()
-    clearPersonalSectionSortNudge()
     if (hookedPersonalSection) {
       const inst = hookedPersonalSection
       hookedPersonalSection = null
@@ -5526,7 +5575,14 @@
         delete inst._ttcOrigRender
         delete inst._ttcWrappedRender
       }
-      refreshPersonalSection(inst, { nudgeSort: true })
+      if (inst.props?.sort?.setSortType) {
+        refreshPersonalSection(inst, { nudgeSort: true })
+      } else {
+        clearPersonalSectionSortNudge({ restore: true, inst })
+        refreshPersonalSection(inst, { nudgeSort: false })
+      }
+    } else {
+      clearPersonalSectionSortNudge({ restore: true })
     }
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
@@ -5835,16 +5891,29 @@
         if (refreshNeededByState && !needRefresh) needRefresh = true
         if (!needEmote && (el?.closest?.(EMOTE_PICKER_SELECTOR) ||
           [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 &&
-            (node.matches?.(EMOTE_PICKER_SELECTOR) || $(EMOTE_PICKER_SELECTOR, node) ||
+            (node.matches?.(EMOTE_PICKER_SELECTOR) ||
               node.matches?.('.emote-grid-section, [data-a-target="emote-picker-emote-grid"], [data-test-selector="emote-picker-section"], [data-a-target="emote-picker-emote"]') ||
-              $('[data-a-target="emote-picker-emote"]', node))))) {
+              (node.children?.length > 0 && ($(EMOTE_PICKER_SELECTOR, node) || $('[data-a-target="emote-picker-emote"]', node))))))) {
           needEmote = true
         }
-        if (!needPin && (el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], [data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]') ||
-          [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 && !isTtcSidebarMutationNode(node) &&
+        if (!needPin && !el?.closest?.('.video-player, .channel-root__info, .stream-chat, .video-chat')) {
+          const addedPinTarget = [...(mutation.addedNodes || [])].some(node => node.nodeType === 1 && !isTtcSidebarMutationNode(node) &&
             (node.matches?.('.side-nav, [data-a-target="side-nav-bar"], .side-nav-card, [data-test-selector="followed-section"], [data-test-selector="followed-channel"]') ||
-              $('.side-nav-card, [data-test-selector="followed-channel"]', node))))) {
-          needPin = true
+              (node.children?.length > 0 && $('.side-nav-card, [data-test-selector="followed-channel"]', node))))
+          if (addedPinTarget) {
+            needPin = true
+          } else if (el?.closest?.('.side-nav, [data-a-target="side-nav-bar"], [data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]')) {
+            const cardEl = hookedPersonalSection ? el.closest?.('.side-nav-card') : null
+            const secEl = hookedPersonalSection ? el.closest?.('.side-nav-section') : null
+            const isExistingPinnedCardUpdate = Boolean(cardEl && $('.ttc-pin-streamer-btn', cardEl))
+            const isNonFollowedSection = Boolean(
+              secEl &&
+              !secEl.matches?.('[data-test-selector="followed-section"], [data-a-target="side-nav-followed-channels"]') &&
+              !$(('[data-test-selector="followed-channel"]'), secEl) &&
+              !/followed|追隨|关注|フォロー|팔로우/i.test(String(secEl.getAttribute?.('aria-label') || $('h2, h3, h4, p', secEl)?.textContent || '').trim())
+            )
+            if (!isExistingPinnedCardUpdate && !isNonFollowedSection) needPin = true
+          }
         }
         if (needEmote && needPin && (!refreshNeededByState || needRefresh)) break
       }
@@ -5915,7 +5984,7 @@
     }
     refresh()
     syncEmotePickers(true)
-    syncPinnedStreamers()
+    syncPinnedStreamers({ forceReactRefresh: true })
   })
 
   ext?.onStorageSync?.(({ changedKeys }) => {

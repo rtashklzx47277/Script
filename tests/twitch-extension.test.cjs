@@ -236,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.14')
+  assert.equal(manifest.version, '1.0.15')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1922,6 +1922,36 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(liveOtherRow.style.order, '')
   assert.equal(recentOfflineRow.style.order, '')
 
+  // Repeated render with unchanged inputs keeps exact array references without allocating
+  const streamsRefBeforeRender = personalSectionInst.props.section.streams
+  const offlineRefBeforeRender = personalSectionInst.props.section.offlineChannels
+  personalSectionInst.render()
+  assert.equal(personalSectionInst.props.section.streams, streamsRefBeforeRender)
+  assert.equal(personalSectionInst.props.section.offlineChannels, offlineRefBeforeRender)
+
+  // Expanded "Show more" state (displayAmount 17 > desired 7) is preserved when new live streams arrive
+  personalSectionInst._reactInternals = {
+    child: {
+      memoizedProps: { initialDisplayAmount: 6, section: personalSectionInst.props.section },
+      memoizedState: { memoizedState: 17 },
+    },
+  }
+  personalSectionInst.props.section.streams = [...personalSectionInst.props.section.streams, { user: { login: 'live_new' } }]
+  personalSectionInst.render()
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 6, 'does not change initialDisplayAmount and collapse expanded list')
+  personalSectionInst.props.section.streams = personalSectionInst.props.section.streams.slice(0, 2)
+  delete personalSectionInst._reactInternals
+
+  // Viewer count mutation inside an already-pinned card does not rescan the sidebar
+  const liveStatusSpan = liveOtherRow.querySelector('[data-a-target="side-nav-live-status"] span')
+  liveStatusSpan.textContent = '501'
+  const origSectionQsa = followedSection.querySelectorAll.bind(followedSection)
+  let sidebarScanCount = 0
+  followedSection.querySelectorAll = (sel) => { sidebarScanCount++; return origSectionQsa(sel) }
+  chatBodyObserver([{ target: liveStatusSpan, addedNodes: [], removedNodes: [] }])
+  assert.equal(sidebarScanCount, 0)
+  followedSection.querySelectorAll = origSectionQsa
+
   // Clicking star on native card unpins immediately, triggers React forceUpdate + sort nudge, and shrinks initialDisplayAmount
   const snowBtn = vodHrefOfflineRow.querySelector('.ttc-pin-streamer-btn')
   assert.ok(snowBtn)
@@ -1946,12 +1976,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   chatBodyObserver([{ target: scrollerMsg, addedNodes: [scrollerMsg], removedNodes: [] }])
   assert.equal(fakeTimers.count(), timersBeforeChatMutation)
 
-  // Re-pin 5 offline streamers so initialDisplayAmount grows again before testing chatEnabled=false cleanup
+  // Re-pin 5 offline streamers (leave sort-nudge timer mid-flight) and verify disabling preserves original sort
   dynamicPins = ['snowwolf0627', 'old_live_pin', 'old_offline_pin', 'extra_off_1', 'extra_off_2', 'extra_off_3']
   personalSectionInst.props.section.offlineChannels.push({ user: { login: 'extra_off_3' } })
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
-  fakeTimers.runTimeouts((entry) => entry.delay === 10)
   assert.equal(personalSectionInst.props.initialDisplayAmount, 7)
+  assert.equal(personalSectionInst.props.sort.type, 'recommended', 'sort nudge temporarily toggled before 10ms restore')
 
   // Mount favorite emotes picker, verify native picker favorite marking skips non-matching buttons
   const picker = body.appendChild(doc.createElement('div'))
@@ -2003,6 +2033,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(doc.querySelector('.ttc-pin-streamer-btn'), null)
   assert.equal(personalSectionInst.props.initialDisplayAmount, 5)
   assert.equal(personalSectionInst.render, origPersonalRender)
+  assert.equal(personalSectionInst.props.sort.type, 'viewers_desc')
   assert.deepEqual(sortCalls, ['recommended', 'viewers_desc'])
   pickerSearchInput.value = 'Kappa'
   pickerSearchInput.dispatchEvent({ type: 'input' })
@@ -2019,11 +2050,16 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const rawPayload = await unpatchedResp.clone().text().then((t) => JSON.parse(t))
   assert.equal(rawPayload.data.video.comments.edges[0].node.message.fragments[1].emote.from, 99)
 
-  // Re-enable
+  // Re-enable forces React refresh and re-expands initialDisplayAmount
   currentPath = '/shroud'
+  const rendersBeforeReenable = reactRenderCalls
   extCfg = { ...extCfg, chatEnabled: true }
   for (const fn of cfgListeners) fn(extCfg)
+  fakeTimers.runTimeouts((entry) => entry.delay === 10)
   assert.equal(styleEl.disabled, false)
+  assert.ok(reactRenderCalls > rendersBeforeReenable)
+  assert.equal(personalSectionInst._ttcRenderHooked, true)
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 7)
 })
 
 test('chat-tweaks pinned fallback uses DOM order without GQL fetch and limits React display expansion', async () => {

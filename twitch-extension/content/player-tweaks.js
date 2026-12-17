@@ -2071,7 +2071,7 @@
   }
 
   const OBSERVER_IGNORED_SELECTOR =
-    '.stream-chat, .video-chat, .side-nav, [data-a-target="side-nav-bar"], .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-virtual-pin-item, .ttc-virtual-pin-tooltip, .ttc-fav-emotes'
+    '.stream-chat, .video-chat, .side-nav, [data-a-target="side-nav-bar"], .twitch-player-tweaks-volume-bar, .twitch-player-tweaks-tooltip, .twitch-player-tweaks-vod-clock, .ttc-watch-toast-region, .ttc-tooltip, .ttc-pin-streamer-btn, .ttc-fav-emotes'
 
   const observer = new MutationObserver((mutations) => {
     if (!getExtConfig().playerEnabled) return
