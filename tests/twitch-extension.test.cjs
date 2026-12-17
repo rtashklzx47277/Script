@@ -236,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.13')
+  assert.equal(manifest.version, '1.0.14')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1582,13 +1582,8 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.ok(doc.querySelector('.ttc-watch-refresh'))
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-link:hover\s*\{[^}]*background:\s*transparent;/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-name\s*\{[^}]*--ttc-vpin-name-font/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-game\s*\{[^}]*--ttc-vpin-game-font/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-status\s*\{[^}]*justify-content:\s*flex-start;[^}]*min-width:[^}]*--ttc-vpin-status-font/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip\s*\{[^}]*pointer-events:\s*auto;/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip-card\s*\{[^}]*--color-background-float/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip-link\s*\{[^}]*line-height:\s*19\.6px;/)
+  assert.match(styleEl.textContent, /\.ttc-pin-streamer-btn\s*\{/)
+  assert.equal(styleEl.textContent.includes('.ttc-virtual-pin-'), false)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
 
@@ -1865,7 +1860,41 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const recentOfflineRow = makeSideNavRow('recent_offline', false)
   const vodHrefOfflineRow = makeSideNavRow('snowwolf0627', false, '/snowwolf0627/videos?filter=all')
 
-  let dynamicPins = ['snowwolf0627', 'old_live_pin', 'old_offline_pin']
+  const sortCalls = []
+  let reactRenderCalls = 0
+  const personalSectionInst = {
+    props: {
+      initialDisplayAmount: 5,
+      sort: {
+        type: 'viewers_desc',
+        setSortType(next) {
+          sortCalls.push(next)
+          this.type = next
+        },
+      },
+      section: {
+        streams: [{ user: { login: 'live_other' } }, { user: { login: 'old_live_pin' } }],
+        offlineChannels: [
+          { user: { login: 'recent_offline' } },
+          { user: { login: 'old_offline_pin' } },
+          { user: { login: 'extra_off_1' } },
+          { user: { login: 'extra_off_2' } },
+          { user: { login: 'snowwolf0627' } },
+        ],
+      },
+    },
+    render() {
+      reactRenderCalls++
+      return this.props.section
+    },
+    forceUpdate() {
+      return this.render()
+    },
+  }
+  const origPersonalRender = personalSectionInst.render
+  followedSection.__reactFiber$test = { return: { stateNode: personalSectionInst } }
+
+  let dynamicPins = ['snowwolf0627', 'old_live_pin', 'old_offline_pin', 'extra_off_1', 'extra_off_2']
   win.__twitchTweaksExt.getSyncedData = () => ({
     chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['synced_cloud_user'], watchUsers: ['mod_friend'] },
     pinnedStreamers: [...dynamicPins],
@@ -1875,94 +1904,41 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
   await flushMicrotasks()
 
-  // Native typography is mirrored from inner <p>/<span> elements (not purple wrapper links)
-  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-name-weight'), '600')
-  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-name-color'), 'rgb(239, 239, 241)')
-  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-status-color'), 'rgb(239, 239, 241)')
-  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-game-color'), 'rgb(211, 211, 217)')
+  // React PersonalSections render() is hooked to reorder arrays natively and expand initialDisplayAmount
+  assert.equal(personalSectionInst._ttcRenderHooked, true)
+  assert.ok(reactRenderCalls >= 1)
+  assert.deepEqual(
+    [...personalSectionInst.props.section.streams.map((item) => item.user.login)],
+    ['old_live_pin', 'live_other'],
+  )
+  assert.deepEqual(
+    [...personalSectionInst.props.section.offlineChannels.map((item) => item.user.login)],
+    ['snowwolf0627', 'old_offline_pin', 'extra_off_1', 'extra_off_2', 'recent_offline'],
+  )
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 6, 'expands 5 -> 2 streams + 4 pinned offline')
+  assert.equal(followedList.classList.contains('ttc-followed-list'), false, 'React hook mode avoids CSS flex/order override')
+  assert.equal(doc.querySelector('.ttc-virtual-pin-item'), null)
+  assert.equal(doc.querySelector('.ttc-virtual-pin-tooltip'), null)
+  assert.equal(liveOtherRow.style.order, '')
+  assert.equal(recentOfflineRow.style.order, '')
 
-  // Native offline channel with /videos?filter=all href is pinned cleanly with zero virtual duplicate
-  assert.ok(vodHrefOfflineRow.querySelector('.ttc-pin-streamer-btn'))
-  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="snowwolf0627"]'), null)
-  assert.ok(Number(vodHrefOfflineRow.style.order) < Number(recentOfflineRow.style.order))
-
-  const vLive = doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]')
-  const vOff = doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]')
-  assert.ok(vLive && vOff)
-  vOff._rect = { left: 4, top: 423, right: 222, bottom: 463, width: 218, height: 40 }
-  assert.equal(vLive.classList.contains('ttc-virtual-pin-item'), true)
-  assert.equal(vOff.classList.contains('ttc-virtual-pin-item'), true)
-  assert.equal(vLive.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_live_pin')
-  assert.equal(vOff.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_offline_pin')
-
-  // Offline virtual card shows hoverable/clickable '檢視所有近期影片' popover with zero-gap bridge
-  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
-  const vPinTip = doc.querySelector('.ttc-virtual-pin-tooltip')
-  const vPinTipLink = doc.querySelector('.ttc-virtual-pin-tooltip-link')
-  assert.ok(vPinTip && vPinTipLink)
-  assert.equal(vPinTipLink.tagName.toUpperCase(), 'A')
-  assert.equal(vPinTipLink.getAttribute('href'), '/old_offline_pin/videos?filter=all')
-  assert.equal(vPinTipLink.textContent, '檢視所有近期影片')
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  const bridgeLeftPx = parseInt(vPinTip.style.left, 10)
-  const bridgePadPx = parseInt(vPinTip.style.paddingLeft, 10)
-  assert.ok(bridgeLeftPx <= 220, 'bridge starts overlapping itemRect.right to prevent dead zone')
-  assert.equal(bridgeLeftPx + bridgePadPx, 244, 'visual card starts 4px outside side-nav.right')
-
-  // Unrelated chat scroller scroll events must not dismiss the sidebar tooltip
-  win.dispatchEvent({ type: 'scroll', target: scroller })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-
-  // Moving pointer from offline row to popover cancels 300ms hide timer and keeps popover open
-  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseleave' })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  vPinTip.dispatchEvent({ type: 'mouseenter' })
-  fakeTimers.runTimeouts((entry) => entry.delay === 300)
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-
-  // Leaving popover hides it after the grace delay
-  vPinTip.dispatchEvent({ type: 'mouseleave' })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  fakeTimers.runTimeouts((entry) => entry.delay === 300)
-  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
-
-  // Clicking popover hides it immediately
-  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  vPinTipLink.dispatchEvent({ type: 'click' })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
-
-  vLive.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
-  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
-  assert.ok(Number(vLive.style.order) < Number(liveOtherRow.style.order), 'virtual live pinned stays ahead of unpinned live')
-  assert.ok(Number(liveOtherRow.style.order) < Number(vOff.style.order), 'virtual offline pinned stays below live')
-  assert.ok(Number(vOff.style.order) < Number(recentOfflineRow.style.order), 'virtual offline pinned stays ahead of unpinned offline')
-  assert.ok(vLive.textContent.includes('老實況主 (old_live_pin)'))
-  assert.ok(vLive.textContent.includes('1.2萬'))
-  const vLiveImg = vLive.querySelector('img')
-  assert.ok(vLiveImg)
-  assert.equal(vLiveImg.getAttribute('alt'), '')
-  assert.equal(vLiveImg.getAttribute('loading'), 'lazy')
-  assert.equal(vLiveImg.getAttribute('referrerpolicy'), 'no-referrer')
-  vLiveImg.dispatchEvent({ type: 'error' })
-  assert.equal(vLive.querySelector('img'), null)
-  assert.ok(vLive.querySelector('svg'))
-  assert.ok(vOff.textContent.includes('老離線台 (old_offline_pin)'))
-  assert.ok(vOff.textContent.includes('離線'))
-
-  // Simulate clicking 'Show more' loading native card for old_offline_pin -> virtual card is deduplicated
-  const loadedOffRow = makeSideNavRow('old_offline_pin', false)
-  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
-  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]'), null)
-  assert.ok(Number(loadedOffRow.style.order) < Number(recentOfflineRow.style.order))
-
-  // Clicking star on virtual card unpins it immediately and prunes pinned meta cache
-  vLive.querySelector('.ttc-pin-streamer-btn').dispatchEvent({ type: 'click' })
-  assert.equal(savedCalls.pinnedStreamers.at(-1).includes('old_live_pin'), false)
-  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'), null)
-  const prunedMeta = JSON.parse(localMap.get('twitch-live-chat-tweaks-pinned-meta-v1') || '{}')
-  assert.equal('old_live_pin' in prunedMeta, false)
-  assert.ok('old_offline_pin' in prunedMeta)
+  // Clicking star on native card unpins immediately, triggers React forceUpdate + sort nudge, and shrinks initialDisplayAmount
+  const snowBtn = vodHrefOfflineRow.querySelector('.ttc-pin-streamer-btn')
+  assert.ok(snowBtn)
+  assert.equal(snowBtn.getAttribute('aria-pressed'), 'true')
+  const rendersBeforeUnpin = reactRenderCalls
+  sortCalls.length = 0
+  snowBtn.dispatchEvent({ type: 'click' })
+  fakeTimers.runTimeouts((entry) => entry.delay === 10)
+  assert.equal(savedCalls.pinnedStreamers.at(-1).includes('snowwolf0627'), false)
+  assert.equal(snowBtn.getAttribute('aria-pressed'), 'false')
+  assert.ok(reactRenderCalls > rendersBeforeUnpin)
+  assert.deepEqual(sortCalls, ['recommended', 'viewers_desc'])
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 5)
+  assert.deepEqual(
+    [...personalSectionInst.props.section.offlineChannels.map((item) => item.user.login)],
+    ['old_offline_pin', 'extra_off_1', 'extra_off_2', 'snowwolf0627', 'recent_offline'],
+  )
 
   // Body observer ignores mutations inside live chat scroller without scheduling refresh
   const scrollerMsg = scroller.appendChild(doc.createElement('div'))
@@ -1970,10 +1946,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   chatBodyObserver([{ target: scrollerMsg, addedNodes: [scrollerMsg], removedNodes: [] }])
   assert.equal(fakeTimers.count(), timersBeforeChatMutation)
 
-  // Re-pin an unloaded streamer and verify chatEnabled=false cleans up virtual cards
-  dynamicPins = ['old_live_pin', 'old_offline_pin']
+  // Re-pin 5 offline streamers so initialDisplayAmount grows again before testing chatEnabled=false cleanup
+  dynamicPins = ['snowwolf0627', 'old_live_pin', 'old_offline_pin', 'extra_off_1', 'extra_off_2', 'extra_off_3']
+  personalSectionInst.props.section.offlineChannels.push({ user: { login: 'extra_off_3' } })
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
-  assert.ok(doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]'))
+  fakeTimers.runTimeouts((entry) => entry.delay === 10)
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 7)
 
   // Mount favorite emotes picker, verify native picker favorite marking skips non-matching buttons
   const picker = body.appendChild(doc.createElement('div'))
@@ -2016,12 +1994,16 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(fiberNoReplyLine.classList.contains('ttc-vod-mention-line'), false)
   assert.equal(domReplyLine.classList.contains('ttc-vod-mention-line'), true)
 
+  sortCalls.length = 0
   extCfg = { ...extCfg, chatEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
+  fakeTimers.runTimeouts((entry) => entry.delay === 10)
   assert.equal(styleEl.disabled, true)
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
-  assert.equal(doc.querySelector('.ttc-virtual-pin-item'), null)
-  assert.equal(doc.querySelector('.ttc-virtual-pin-tooltip'), null)
+  assert.equal(doc.querySelector('.ttc-pin-streamer-btn'), null)
+  assert.equal(personalSectionInst.props.initialDisplayAmount, 5)
+  assert.equal(personalSectionInst.render, origPersonalRender)
+  assert.deepEqual(sortCalls, ['recommended', 'viewers_desc'])
   pickerSearchInput.value = 'Kappa'
   pickerSearchInput.dispatchEvent({ type: 'input' })
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
@@ -2044,12 +2026,11 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(styleEl.disabled, false)
 })
 
-test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game aria-label, and single-card wrapper', async () => {
+test('chat-tweaks pinned fallback uses DOM order without GQL fetch and limits React display expansion', async () => {
   const extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
   const syncListeners = new Set()
   let nowPerf = 1000
-  const gqlBatches = []
-  let failIntegrityOnce = true
+  const gqlRequests = []
 
   class El {
     constructor(tag = 'div') {
@@ -2058,12 +2039,7 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
       this.children = []
       this.attrs = new Map()
       this.listeners = new Map()
-      this.style = {
-        _props: new Map(),
-        setProperty(k, v) { this._props.set(k, String(v)); this[k] = String(v) },
-        getPropertyValue(k) { return this._props.get(k) || '' },
-        removeProperty(k) { this._props.delete(k); delete this[k] },
-      }
+      this.style = {}
       this.disabled = false
       this.hidden = false
       this._textContent = ''
@@ -2147,12 +2123,22 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
   followedSection.setAttribute('data-test-selector', 'followed-section')
   const outerGroup = followedSection.appendChild(new El('div'))
   outerGroup.className = 'tw-transition-group'
-  const singleTransition = outerGroup.appendChild(new El('div'))
-  singleTransition.className = 'tw-transition'
-  const singleCard = singleTransition.appendChild(new El('div'))
-  singleCard.className = 'side-nav-card'
-  const singleLink = singleCard.appendChild(new El('a'))
-  singleLink.setAttribute('href', '/only_native')
+  const addRow = (login, live) => {
+    const wrap = outerGroup.appendChild(new El('div'))
+    wrap.className = 'tw-transition'
+    const card = wrap.appendChild(new El('div'))
+    card.className = 'side-nav-card'
+    const link = card.appendChild(new El('a'))
+    link.setAttribute('href', `/${login}`)
+    const status = card.appendChild(new El('span'))
+    status.setAttribute('data-a-target', 'side-nav-live-status')
+    status.textContent = live ? '100' : '離線'
+    return wrap
+  }
+  const singleTransition = addRow('only_native', false)
+  const unpinnedLiveWrap = addRow('unpinned_live', true)
+  const pinnedLiveWrap = addRow('pinned_live', true)
+  const pinnedOfflineWrap = addRow('pinned_offline', false)
 
   const doc = {
     readyState: 'complete',
@@ -2169,14 +2155,8 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
     querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
     addEventListener: () => {},
   }
-  const allPins = Array.from({ length: 55 }, (_, i) => `pin_user_${i}`)
+  let currentPins = ['pinned_live', 'pinned_offline', 'unloaded_pin']
   const localMap = new Map()
-  let nowTime = 1_700_000_000_000
-  class FakeDate extends Date {
-    constructor(...args) { super(...(args.length ? args : [nowTime])) }
-    static now() { return nowTime }
-  }
-
   const win = {
     document: doc,
     location: { href: 'https://www.twitch.tv/', pathname: '/' },
@@ -2185,38 +2165,12 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
     MutationObserver: class { observe() {} disconnect() {} },
     addEventListener: () => {},
     fetch: async (_url, init = {}) => {
-      const parsed = JSON.parse(String(init?.body || '{}'))
-      const logins = parsed?.variables?.logins || []
-      gqlBatches.push(logins)
-      if (failIntegrityOnce) {
-        failIntegrityOnce = false
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            errors: [{ message: 'failed integrity check', extensions: { code: 'IntegrityCheckFailed' } }],
-            data: { users: [null] },
-          }),
-        }
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          data: {
-            users: logins.map((login, idx) => ({
-              login,
-              displayName: login,
-              profileImageURL: '',
-              stream: idx === 0 && gqlBatches.length === 2 ? { id: 'live0', viewersCount: 10, game: null } : null,
-            })),
-          },
-        }),
-      }
+      gqlRequests.push(String(init?.body || ''))
+      return { ok: true, status: 200, json: async () => ({ data: {} }) }
     },
     __twitchTweaksExt: {
       getConfig: () => ({ ...extCfg }),
-      getSyncedData: () => ({ chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS }, pinnedStreamers: allPins, favoriteEmotes: [], hydrated: true }),
+      getSyncedData: () => ({ chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS }, pinnedStreamers: currentPins, favoriteEmotes: [], hydrated: true }),
       onConfigChange: () => () => {},
       onStorageSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
       savePinnedStreamers: () => {},
@@ -2233,29 +2187,41 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
     setInterval: fakeTimers.setInterval,
     clearInterval: fakeTimers.clearInterval,
     console,
-    Date: FakeDate,
+    Date,
     URL,
   })
   await flushMicrotasks()
 
-  // Single native card inside single-child wrapper resolves outer listContainer (.tw-transition-group)
+  // Fallback without React Fiber applies DOM flex/order and makes zero GQL user queries
   assert.equal(outerGroup.classList.contains('ttc-followed-list'), true)
   assert.equal(singleTransition.classList.contains('ttc-followed-list'), false)
+  assert.equal(gqlRequests.length, 0)
+  assert.equal(doc.querySelector('.ttc-virtual-pin-item'), null)
+  assert.ok(Number(pinnedLiveWrap.style.order) < Number(unpinnedLiveWrap.style.order))
+  assert.ok(Number(unpinnedLiveWrap.style.order) < Number(pinnedOfflineWrap.style.order))
+  assert.ok(Number(pinnedOfflineWrap.style.order) < Number(singleTransition.style.order))
 
-  // First attempt hit IntegrityCheckFailed -> was NOT cached offline for 60s; advancing past 30s cooldown retries all 55 in 2 batches (50 + 5)
-  assert.equal(gqlBatches.length, 1)
-  assert.equal(gqlBatches[0].length, 50)
-  nowTime += 31_000
+  // initialDisplayAmount non-bloat rule when React PersonalSections hook attaches later:
+  // 2 pinned live + 0 pinned offline keeps base initialDisplayAmount = 5
+  const live10 = Array.from({ length: 10 }, (_, i) => ({ user: { login: `live_${i}` } }))
+  const inst = {
+    props: {
+      initialDisplayAmount: 5,
+      maxDisplayCount: 12,
+      section: { streams: live10, offlineChannels: [{ user: { login: 'only_native' } }] },
+    },
+    render() { return this.props.section },
+    forceUpdate() { return this.render() },
+  }
+  followedSection.__reactFiber$test = { return: { stateNode: inst } }
+  currentPins = ['live_8', 'live_9']
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
-  await flushMicrotasks()
-  await flushMicrotasks()
-  assert.equal(gqlBatches.length, 3)
-  assert.equal(gqlBatches[1].length, 50)
-  assert.equal(gqlBatches[2].length, 5)
+  assert.equal(inst.props.initialDisplayAmount, 5)
 
-  // Live channel with empty game has clean aria-label without double spaces
-  const liveNoGameLink = doc.querySelector('[data-ttc-pinned-virtual="pin_user_0"]')?.querySelector('.ttc-virtual-pin-link')
-  assert.equal(liveNoGameLink?.getAttribute('aria-label'), 'pin_user_0，正在實況，觀眾 10 人')
+  // 7 pinned live streams grows initialDisplayAmount to 7 without exceeding maxDisplayCount
+  currentPins = ['live_0', 'live_1', 'live_2', 'live_3', 'live_4', 'live_5', 'live_6']
+  for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
+  assert.equal(inst.props.initialDisplayAmount, 7)
 })
 
 // =========================================================================

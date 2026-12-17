@@ -3420,15 +3420,6 @@
   }
 
   notifyCommunityIntegrityReady = () => {
-    if (pinnedNeedsIntegrity && !pinnedGqlInflight && isChatEnabled() && !document.hidden) {
-      const now = Date.now()
-      if (now - pinnedLastIntegrityRetryAt >= COMMUNITY_RETRY_COOLDOWN_MS) {
-        pinnedLastIntegrityRetryAt = now
-        pinnedGqlLastErrorAt = 0
-        pinnedNeedsIntegrity = false
-        schedulePinnedStreamersSync()
-      }
-    }
     if (!mounted || document.hidden) return
     const channel = mounted.history?.channel
     if (!channel || channel.startsWith('vod:') || !(mounted.history.settings?.watchUsers?.length > 0)) return
@@ -4377,58 +4368,10 @@
   let pinnedStreamersCache = null
   let pinnedStreamersRevision = 0
   let pinnedSidebarSyncFrame = 0
-  const PINNED_META_KEY = 'twitch-live-chat-tweaks-pinned-meta-v1'
-  const PINNED_GQL_QUERY = 'query($logins: [String!]!) { users(logins: $logins) { login displayName profileImageURL(width: 70) stream { id viewersCount game { displayName } } } }'
-  const PINNED_GQL_TTL_MS = 60 * 1000
-  const PINNED_GQL_ERROR_COOLDOWN_MS = 30 * 1000
-  let pinnedMetaCache = null
-  const pinnedLiveCache = new Map()
-  let pinnedGqlInflight = null
-  let pinnedGqlLastErrorAt = 0
-  let pinnedNeedsIntegrity = false
-  let pinnedLastIntegrityRetryAt = 0
-
-  const loadPinnedMeta = () => {
-    if (pinnedMetaCache) return pinnedMetaCache
-    const clean = Object.create(null)
-    try {
-      const raw = localStorage.getItem(PINNED_META_KEY)
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          for (const [rawLogin, entry] of Object.entries(parsed)) {
-            const login = normalizeLogin(rawLogin)
-            if (!login || !entry || typeof entry !== 'object') continue
-            const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim().slice(0, 64) : ''
-            const avatar = safeArchiveUrl(entry.avatar || '')
-            if (displayName || avatar) {
-              clean[login] = { displayName: displayName || login, avatar }
-            }
-          }
-        }
-      }
-    } catch (_) {}
-    pinnedMetaCache = clean
-    return pinnedMetaCache
-  }
-
-  const savePinnedMeta = pinnedLogins => {
-    const meta = loadPinnedMeta()
-    const allowed = new Set(Array.isArray(pinnedLogins) ? pinnedLogins : [])
-    const pruned = Object.create(null)
-    for (const [login, entry] of Object.entries(meta)) {
-      if (allowed.has(login) && entry && (entry.displayName || entry.avatar)) {
-        pruned[login] = entry
-      }
-    }
-    pinnedMetaCache = pruned
-    try {
-      const serialized = JSON.stringify(pruned)
-      if (localStorage.getItem(PINNED_META_KEY) !== serialized) {
-        localStorage.setItem(PINNED_META_KEY, serialized)
-      }
-    } catch (_) {}
-  }
+  let hookedPersonalSection = null
+  let personalSectionSortNudgePending = false
+  let personalSectionSortNudgeTimer = 0
+  let personalSectionSortRestoreValue = null
 
   const loadPinnedStreamers = () => {
     if (pinnedStreamersCache) return [...pinnedStreamersCache]
@@ -4457,11 +4400,6 @@
     const clean = normalizeUsers((Array.isArray(list) ? list : []).join(' ')).slice(0, MAX_PINNED_STREAMERS)
     pinnedStreamersCache = clean
     pinnedStreamersRevision++
-    const allowed = new Set(clean)
-    for (const key of [...pinnedLiveCache.keys()]) {
-      if (!allowed.has(key)) pinnedLiveCache.delete(key)
-    }
-    savePinnedMeta(clean)
     try {
       localStorage.setItem(PINNED_STREAMERS_KEY, JSON.stringify(clean))
       ext?.savePinnedStreamers?.(clean)
@@ -4555,377 +4493,158 @@
     return boundary
   }
 
-  const captureNativeCardMeta = (card, login, metaMap) => {
-    if (!card || !login || !metaMap) return false
-    const titleNode = $('[data-a-target="side-nav-title"], .side-nav-card__title, p[title]', card) ||
-      $$('p', card).find(p => {
-        const t = String(p.textContent || '').trim()
-        return Boolean(t && !/^(?:offline|離線|离线|オフライン|오프라인)$/i.test(t))
-      })
-    const rawName = String(titleNode?.getAttribute?.('title') || titleNode?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 64)
-    const displayName = rawName && !/^(?:offline|離線|离线|オフライン|오프라인)$/i.test(rawName) ? rawName : ''
-    const avatarSrc = safeArchiveUrl($('.side-nav-card__avatar img, .tw-avatar img, img', card)?.getAttribute?.('src') || '')
-    const prev = metaMap[login]
-    const nextName = displayName || prev?.displayName || login
-    const nextAvatar = avatarSrc || prev?.avatar || ''
-    if (!prev || prev.displayName !== nextName || prev.avatar !== nextAvatar) {
-      metaMap[login] = { displayName: nextName, avatar: nextAvatar }
-      return true
+  const findReactPersonalSection = (sectionEl, fallbackCardEl) => {
+    for (const startEl of [sectionEl, fallbackCardEl]) {
+      let cur = getReactFiber(startEl)
+      for (let i = 0; cur && i < 45; i++, cur = cur.return) {
+        const sn = cur.stateNode
+        if (sn && typeof sn.render === 'function' && typeof sn.forceUpdate === 'function' &&
+          Array.isArray(sn.props?.section?.streams) && Array.isArray(sn.props?.section?.offlineChannels)) {
+          return sn
+        }
+      }
     }
-    return false
+    return null
   }
 
-  const formatViewerCount = count => {
-    const num = Math.max(0, Math.floor(Number(count) || 0))
-    return num >= 10000 ? `${(num / 10000).toFixed(1).replace(/\.0$/, '')}萬` : String(num)
+  const clearPersonalSectionSortNudge = () => {
+    if (personalSectionSortNudgeTimer) {
+      clearTimeout(personalSectionSortNudgeTimer)
+      personalSectionSortNudgeTimer = 0
+    }
+    personalSectionSortNudgePending = false
+    personalSectionSortRestoreValue = null
   }
 
-  let syncPinnedStreamersRef = () => false
-
-  const createDefaultAvatarSvg = () =>
-    svgElement('svg', { width: '18', height: '18', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
-      svgElement('path', {
-        fill: 'currentColor',
-        d: 'M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12Zm0 2c-4.42 0-8 2.24-8 5v1h16v-1c0-2.76-3.58-5-8-5Z',
-      }),
-    ])
-
-  let virtualPinTooltip = null
-  let virtualPinTooltipLink = null
-  let virtualPinTooltipOwner = null
-  let virtualPinTooltipHideTimer = 0
-  const VIRTUAL_PIN_TOOLTIP_HIDE_DELAY_MS = 300
-
-  const clearVirtualPinTooltipTimer = () => {
-    if (!virtualPinTooltipHideTimer) return
-    clearTimeout(virtualPinTooltipHideTimer)
-    virtualPinTooltipHideTimer = 0
+  const nudgePersonalSectionSort = inst => {
+    const sort = inst?.props?.sort
+    if (!sort || typeof sort.setSortType !== 'function') return
+    const prevType = personalSectionSortNudgePending ? personalSectionSortRestoreValue : sort.type
+    if (!prevType) return
+    const nextSort = prevType === 'recommended' ? 'viewers_desc' : 'recommended'
+    clearPersonalSectionSortNudge()
+    personalSectionSortNudgePending = true
+    personalSectionSortRestoreValue = prevType
+    try { sort.setSortType(nextSort) } catch (_) {}
+    personalSectionSortNudgeTimer = setTimeout(() => {
+      const restore = personalSectionSortRestoreValue
+      personalSectionSortNudgeTimer = 0
+      personalSectionSortNudgePending = false
+      personalSectionSortRestoreValue = null
+      if (restore) {
+        try { sort.setSortType(restore) } catch (_) {}
+      }
+    }, 10)
   }
 
-  const hideVirtualPinTooltip = () => {
-    clearVirtualPinTooltipTimer()
-    virtualPinTooltipOwner = null
-    if (virtualPinTooltip) virtualPinTooltip.setAttribute('data-visible', 'false')
-  }
-
-  const scheduleHideVirtualPinTooltip = () => {
-    clearVirtualPinTooltipTimer()
-    virtualPinTooltipHideTimer = setTimeout(() => {
-      virtualPinTooltipHideTimer = 0
-      hideVirtualPinTooltip()
-    }, VIRTUAL_PIN_TOOLTIP_HIDE_DELAY_MS)
-  }
-
-  const ensureVirtualPinTooltip = () => {
-    if (virtualPinTooltip && virtualPinTooltip.isConnected && virtualPinTooltipLink) return virtualPinTooltip
-    virtualPinTooltipLink = element('a', {
-      class: 'ttc-virtual-pin-tooltip-link',
-      href: '#',
-    }, ['檢視所有近期影片'])
-    const card = element('div', { class: 'ttc-virtual-pin-tooltip-card' }, [virtualPinTooltipLink])
-    virtualPinTooltip = element('div', {
-      class: 'ttc-virtual-pin-tooltip',
-      role: 'dialog',
-      'aria-label': '檢視所有近期影片',
-      'data-visible': 'false',
-    }, [card])
-    virtualPinTooltip.addEventListener('mouseenter', clearVirtualPinTooltipTimer)
-    virtualPinTooltip.addEventListener('mouseleave', scheduleHideVirtualPinTooltip)
-    virtualPinTooltip.addEventListener('focusin', clearVirtualPinTooltipTimer)
-    virtualPinTooltip.addEventListener('focusout', scheduleHideVirtualPinTooltip)
-    virtualPinTooltipLink.addEventListener('click', () => hideVirtualPinTooltip())
-    document.body?.appendChild?.(virtualPinTooltip)
-    return virtualPinTooltip
-  }
-
-  const showVirtualPinTooltip = item => {
-    clearVirtualPinTooltipTimer()
-    if (!isChatEnabled() || !item || item.getAttribute?.('data-ttc-virtual-live') === 'true') {
-      hideVirtualPinTooltip()
+  const applyPinnedOrderToPersonalSection = inst => {
+    const props = inst?.props
+    const section = props?.section
+    if (!props || !section || !Array.isArray(section.streams) || !Array.isArray(section.offlineChannels)) return
+    if (props !== inst._ttcLastPropsObj) {
+      const base = Number(props.initialDisplayAmount)
+      inst._ttcBaseInitialDisplay = base > 0 ? base : 5
+      inst._ttcLastPropsObj = props
+    }
+    const baseInitial = inst._ttcBaseInitialDisplay || 5
+    const pinned = isChatEnabled() ? loadPinnedStreamers() : []
+    if (!pinned.length) {
+      if (props.initialDisplayAmount !== baseInitial) {
+        try { props.initialDisplayAmount = baseInitial } catch (_) {}
+      }
       return
     }
-    const login = item.getAttribute?.('data-ttc-pinned-virtual') || ''
-    if (!login) {
-      hideVirtualPinTooltip()
-      return
+    const pinIndex = new Map(pinned.map((login, index) => [login, index]))
+    const getItemLogin = item => normalizeLogin(item?.user?.login || '')
+    const partitionByPinned = items => {
+      const pinnedItems = []
+      const otherItems = []
+      for (const item of items) {
+        const login = getItemLogin(item)
+        if (login && pinIndex.has(login)) pinnedItems.push(item)
+        else otherItems.push(item)
+      }
+      if (pinnedItems.length > 1) {
+        pinnedItems.sort((a, b) => (pinIndex.get(getItemLogin(a)) ?? 0) - (pinIndex.get(getItemLogin(b)) ?? 0))
+      }
+      return [pinnedItems, otherItems]
     }
-    const tip = ensureVirtualPinTooltip()
-    if (!tip || !virtualPinTooltipLink) return
-    virtualPinTooltipOwner = item
-    virtualPinTooltipLink.setAttribute('href', `/${login}/videos?filter=all`)
-    const listContainer = typeof item.closest === 'function' ? item.closest('.ttc-followed-list') : item.parentNode
-    if (listContainer?._ttcVpinFont) tip.style.fontFamily = listContainer._ttcVpinFont
-    const itemRect = typeof item.getBoundingClientRect === 'function' ? item.getBoundingClientRect() : null
-    const navRect = typeof item.closest === 'function'
-      ? item.closest('.side-nav, [data-a-target="side-nav-bar"]')?.getBoundingClientRect?.()
-      : null
-    if (itemRect && (itemRect.width > 0 || itemRect.height > 0)) {
-      const anchorRight = navRect && navRect.right > 0 ? navRect.right : itemRect.right
-      const cardLeft = Math.round(anchorRight + 4)
-      const bridgeLeft = Math.max(0, Math.min(cardLeft - 8, Math.floor(itemRect.right) - 2))
-      tip.style.left = `${bridgeLeft}px`
-      tip.style.paddingLeft = `${Math.max(4, cardLeft - bridgeLeft)}px`
-      tip.style.top = `${Math.round(itemRect.top)}px`
-    }
-    tip.setAttribute('data-visible', 'true')
-  }
+    const [pinnedStreams, otherStreams] = partitionByPinned(section.streams)
+    section.streams = [...pinnedStreams, ...otherStreams]
+    const [pinnedOffline, otherOffline] = partitionByPinned(section.offlineChannels)
+    section.offlineChannels = [...pinnedOffline, ...otherOffline]
 
-  const VPIN_METRIC_PROPS = [
-    '--ttc-vpin-row-height',
-    '--ttc-vpin-pad-left',
-    '--ttc-vpin-pad-right',
-    '--ttc-vpin-avatar',
-    '--ttc-vpin-gap',
-    '--ttc-vpin-status-min',
-    '--ttc-vpin-name-font',
-    '--ttc-vpin-name-size',
-    '--ttc-vpin-name-weight',
-    '--ttc-vpin-name-line',
-    '--ttc-vpin-name-color',
-    '--ttc-vpin-status-font',
-    '--ttc-vpin-status-size',
-    '--ttc-vpin-status-weight',
-    '--ttc-vpin-status-line',
-    '--ttc-vpin-status-color',
-    '--ttc-vpin-game-font',
-    '--ttc-vpin-game-size',
-    '--ttc-vpin-game-weight',
-    '--ttc-vpin-game-line',
-    '--ttc-vpin-game-color',
-  ]
-
-  const syncVirtualPinLayoutMetrics = (listContainer, entries) => {
-    if (!listContainer?.style?.setProperty || !entries?.length) return
-    const sample = entries.find(entry => !isSideNavCardLive(entry.card)) || entries[0]
-    if (!sample || typeof sample.link?.getBoundingClientRect !== 'function') return
-    const linkRect = sample.link.getBoundingClientRect()
-    if (!(linkRect.width > 0 && linkRect.height > 0)) return
-    const avatarEl = $('.side-nav-card__avatar', sample.card) || $('.tw-avatar', sample.card) || $('img', sample.card)
-    const titleEl = $('[data-a-target="side-nav-title"]', sample.card)
-      || $('.side-nav-card__title p', sample.card)
-      || $('.side-nav-card__title', sample.card)
-      || $('p', sample.card)
-    const statusBox = $('[data-a-target="side-nav-live-status"]', sample.card)
-      || $('.side-nav-card__live-status', sample.card)
-    const statusTextEl = (statusBox && ($('span', statusBox) || statusBox)) || null
-    const liveSample = entries.find(entry => isSideNavCardLive(entry.card)) || null
-    const gameEl = liveSample
-      ? ($('.side-nav-card__metadata p', liveSample.card) || $('[data-a-target="side-nav-game-title"]', liveSample.card))
-      : null
-    const avatarRect = avatarEl?.getBoundingClientRect?.()
-    const titleRect = titleEl?.getBoundingClientRect?.()
-    const statusRect = statusBox?.getBoundingClientRect?.()
-
-    const rowHeight = Math.max(30, Math.round(linkRect.height))
-    const avatarSize = avatarRect && avatarRect.width > 0
-      ? Math.min(40, Math.max(20, Math.round(avatarRect.width)))
-      : 30
-    const padLeft = avatarRect && avatarRect.width > 0
-      ? Math.min(24, Math.max(0, Math.round(avatarRect.left - linkRect.left)))
-      : 10
-    const gap = avatarRect && avatarRect.width > 0 && titleRect && titleRect.width > 0
-      ? Math.min(24, Math.max(4, Math.round(titleRect.left - avatarRect.right)))
-      : 10
-    const padRight = statusRect && statusRect.width > 0
-      ? Math.min(24, Math.max(4, Math.round(linkRect.right - statusRect.right)))
-      : 10
-    const statusMin = statusRect && statusRect.width > 0
-      ? Math.min(90, Math.max(28, Math.round(statusRect.width)))
-      : 44
-
-    const readCssStyle = el => (el && typeof getComputedStyle === 'function' ? getComputedStyle(el) : null)
-    const titleCs = readCssStyle(titleEl)
-    const statusCs = readCssStyle(statusTextEl)
-    const gameCs = readCssStyle(gameEl)
-    const nameFont = titleCs?.fontFamily || ''
-    const nameSize = titleCs?.fontSize || ''
-    const nameWeight = titleCs?.fontWeight || ''
-    const nameLine = titleCs?.lineHeight && titleCs.lineHeight !== 'normal' ? titleCs.lineHeight : ''
-    const nameColor = titleCs?.color || ''
-    const statusFont = statusCs?.fontFamily || ''
-    const statusSize = statusCs?.fontSize || ''
-    const statusWeight = statusCs?.fontWeight || ''
-    const statusLine = statusCs?.lineHeight && statusCs.lineHeight !== 'normal' ? statusCs.lineHeight : ''
-    const statusColor = statusCs?.color || ''
-    const gameFont = gameCs?.fontFamily || ''
-    const gameSize = gameCs?.fontSize || ''
-    const gameWeight = gameCs?.fontWeight || ''
-    const gameLine = gameCs?.lineHeight && gameCs.lineHeight !== 'normal' ? gameCs.lineHeight : ''
-    const gameColor = gameCs?.color || ''
-
-    const typoKey = [
-      nameFont, nameSize, nameWeight, nameLine, nameColor,
-      statusFont, statusSize, statusWeight, statusLine, statusColor,
-      gameFont, gameSize, gameWeight, gameLine, gameColor,
-    ].join('|')
-    const key = `${rowHeight}|${padLeft}|${padRight}|${avatarSize}|${gap}|${statusMin}|${typoKey}`
-    if (listContainer._ttcVpinMetricsKey === key) return
-    listContainer._ttcVpinMetricsKey = key
-    if (nameFont || statusFont) listContainer._ttcVpinFont = nameFont || statusFont
-    else delete listContainer._ttcVpinFont
-    const propValues = [
-      ['--ttc-vpin-row-height', `${rowHeight}px`],
-      ['--ttc-vpin-pad-left', `${padLeft}px`],
-      ['--ttc-vpin-pad-right', `${padRight}px`],
-      ['--ttc-vpin-avatar', `${avatarSize}px`],
-      ['--ttc-vpin-gap', `${gap}px`],
-      ['--ttc-vpin-status-min', `${statusMin}px`],
-      ['--ttc-vpin-name-font', nameFont],
-      ['--ttc-vpin-name-size', nameSize],
-      ['--ttc-vpin-name-weight', nameWeight],
-      ['--ttc-vpin-name-line', nameLine],
-      ['--ttc-vpin-name-color', nameColor],
-      ['--ttc-vpin-status-font', statusFont],
-      ['--ttc-vpin-status-size', statusSize],
-      ['--ttc-vpin-status-weight', statusWeight],
-      ['--ttc-vpin-status-line', statusLine],
-      ['--ttc-vpin-status-color', statusColor],
-      ['--ttc-vpin-game-font', gameFont],
-      ['--ttc-vpin-game-size', gameSize],
-      ['--ttc-vpin-game-weight', gameWeight],
-      ['--ttc-vpin-game-line', gameLine],
-      ['--ttc-vpin-game-color', gameColor],
-    ]
-    for (const [prop, val] of propValues) {
-      if (val) listContainer.style.setProperty(prop, val)
-      else listContainer.style.removeProperty?.(prop)
+    const needed = pinnedOffline.length > 0
+      ? section.streams.length + pinnedOffline.length
+      : pinnedStreams.length
+    const maxCap = Number(props.maxDisplayCount) > 0 ? Number(props.maxDisplayCount) : Infinity
+    const desiredInitial = Math.min(maxCap, Math.max(baseInitial, needed))
+    if (props.initialDisplayAmount !== desiredInitial) {
+      try { props.initialDisplayAmount = desiredInitial } catch (_) {}
     }
   }
 
-  const updateVirtualPinnedItem = (item, login, meta, liveInfo) => {
-    if (!item || !login) return
-    const isLive = Boolean(liveInfo?.live)
-    const displayName = meta?.displayName || login
-    const avatar = safeArchiveUrl(meta?.avatar || '')
-    const game = isLive ? String(liveInfo?.game || '').trim() : ''
-    const viewers = isLive ? formatViewerCount(liveInfo?.viewersCount || 0) : ''
-    const renderKey = `${isLive}|${displayName}|${avatar}|${game}|${viewers}`
-    if (item._ttcRenderKey === renderKey) return
-    item._ttcRenderKey = renderKey
-    item.setAttribute('data-ttc-virtual-live', isLive ? 'true' : 'false')
-    if (isLive && virtualPinTooltipOwner === item) hideVirtualPinTooltip()
-
-    const link = $('.ttc-virtual-pin-link', item)
-    if (!link) return
-    link.setAttribute('href', `/${login}`)
-    link.setAttribute(
-      'aria-label',
-      isLive
-        ? (game ? `${displayName}，正在實況 ${game}，觀眾 ${viewers} 人` : `${displayName}，正在實況，觀眾 ${viewers} 人`)
-        : `${displayName}（離線）`
-    )
-
-    let avatarNode
-    if (avatar) {
-      avatarNode = element('img', { src: avatar, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })
-      avatarNode.addEventListener('error', () => {
-        const fallback = createDefaultAvatarSvg()
-        if (typeof avatarNode.replaceWith === 'function') avatarNode.replaceWith(fallback)
-        else avatarNode.parentElement?.replaceChild?.(fallback, avatarNode)
-      }, { once: true })
-    } else {
-      avatarNode = createDefaultAvatarSvg()
+  const hookPersonalSectionRender = inst => {
+    if (!inst || typeof inst.render !== 'function') return false
+    hookedPersonalSection = inst
+    if (inst._ttcRenderHooked) return false
+    const origRender = inst.render
+    const wrapped = function (...args) {
+      applyPinnedOrderToPersonalSection(inst)
+      return origRender.apply(this, args)
     }
-    const avatarWrap = element('div', {
-      class: `ttc-virtual-pin-avatar ttc-side-nav-avatar${isLive ? '' : ' ttc-virtual-pin-avatar--offline'}`,
-    }, [avatarNode])
-
-    const textChildren = [element('span', { class: 'ttc-virtual-pin-name', title: displayName }, [displayName])]
-    if (game) textChildren.push(element('span', { class: 'ttc-virtual-pin-game', title: game }, [game]))
-
-    const statusChildren = isLive
-      ? [element('span', { class: 'ttc-virtual-pin-live-dot', 'aria-hidden': 'true' }), element('span', {}, [viewers])]
-      : ['離線']
-
-    const infoWrap = element('div', { class: 'ttc-virtual-pin-info' }, [
-      element('div', { class: 'ttc-virtual-pin-text' }, textChildren),
-      element('div', { class: 'ttc-virtual-pin-status' }, statusChildren),
-    ])
-
-    link.replaceChildren(avatarWrap, infoWrap)
+    inst._ttcRenderHooked = true
+    inst._ttcOrigRender = origRender
+    inst._ttcWrappedRender = wrapped
+    inst.render = wrapped
+    return true
   }
 
-  const createVirtualPinnedItem = login => {
-    const link = element('a', { class: 'ttc-virtual-pin-link', href: `/${login}` })
-    const btn = element('button', {
-      type: 'button',
-      class: 'ttc-pin-streamer-btn',
-      'data-pin-login': login,
-      'aria-pressed': 'true',
-      'aria-label': `已釘選 ${login}（點擊取消釘選）`,
-      title: `取消釘選 ${login}`,
-    }, ['★'])
-    const card = element('div', { class: 'side-nav-card ttc-side-nav-card ttc-virtual-pin-card' }, [link, btn])
-    const item = element('div', {
-      class: 'ttc-virtual-pin-item ttc-pinned-item',
-      'data-ttc-pinned-virtual': login,
-      'data-ttc-virtual-live': 'false',
-    }, [card])
-    link.addEventListener('mouseenter', () => showVirtualPinTooltip(item))
-    link.addEventListener('mouseleave', scheduleHideVirtualPinTooltip)
-    link.addEventListener('focusin', () => showVirtualPinTooltip(item))
-    link.addEventListener('focusout', scheduleHideVirtualPinTooltip)
-    link.addEventListener('click', () => hideVirtualPinTooltip())
-    btn.addEventListener('mouseenter', () => hideVirtualPinTooltip())
-    btn.addEventListener('click', event => {
-      event.preventDefault?.()
-      event.stopPropagation?.()
-      hideVirtualPinTooltip()
-      const targetLogin = btn.getAttribute?.('data-pin-login') || login
-      togglePinnedStreamer(targetLogin)
-      syncPinnedStreamersRef()
-    })
-    return item
+  const refreshPersonalSection = (inst, { nudgeSort = false } = {}) => {
+    if (!inst || typeof inst.forceUpdate !== 'function') return
+    try { inst.forceUpdate() } catch (_) {}
+    if (nudgeSort) nudgePersonalSectionSort(inst)
   }
 
-  const syncPinnedStreamers = () => {
+  const syncPinnedStreamers = ({ forceReactRefresh = false } = {}) => {
     if (!isChatEnabled()) return false
     const sections = findFollowedChannelSections()
     if (!sections.length) return false
     const pinned = loadPinnedStreamers()
     const pinIndex = new Map(pinned.map((login, index) => [login, index]))
-    if (pinnedLiveCache.size > pinIndex.size) {
-      for (const key of [...pinnedLiveCache.keys()]) {
-        if (!pinIndex.has(key)) pinnedLiveCache.delete(key)
-      }
-    }
-    const metaMap = loadPinnedMeta()
-    let metaDirty = false
-    const missingForFetch = []
 
     for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
       const section = sections[sectionIndex]
       const entries = []
       const seenCards = new Set()
       for (const link of $$('a', section)) {
-        if (link.closest?.('.ttc-pin-streamer-btn') || link.closest?.('.ttc-virtual-pin-item')) continue
+        if (link.closest?.('.ttc-pin-streamer-btn')) continue
         const href = link.getAttribute?.('href') || ''
         const login = loginFromHref(href)
         if (!login) continue
         const card = link.closest?.('.side-nav-card') || link.parentElement
         if (!card || seenCards.has(card)) continue
-        if (card.hasAttribute?.('data-ttc-pinned-virtual') || card.classList?.contains?.('ttc-virtual-pin-card')) continue
         seenCards.add(card)
         entries.push({ card, link, login })
-      }
-      if (sectionIndex > 0) {
-        for (const staleVirtual of $$('.ttc-virtual-pin-item', section)) {
-          if (virtualPinTooltipOwner === staleVirtual) hideVirtualPinTooltip()
-          staleVirtual.remove()
-        }
       }
       if (!entries.length) continue
       const listContainer = findCardsCommonParent(entries.map(e => e.card), section)
       if (!listContainer) continue
-      listContainer.classList?.add('ttc-followed-list')
-      const nativeLogins = new Set(entries.map(e => e.login))
+      const reactInst = sectionIndex === 0 ? findReactPersonalSection(section, entries[0]?.card) : null
+      if (reactInst) {
+        const newlyHooked = hookPersonalSectionRender(reactInst)
+        if ((newlyHooked && pinned.length > 0) || forceReactRefresh) {
+          refreshPersonalSection(reactInst, { nudgeSort: true })
+        }
+        listContainer.classList?.remove('ttc-followed-list')
+      } else {
+        listContainer.classList?.add('ttc-followed-list')
+      }
+
       const rows = entries.map(entry => {
         let item = entry.card
         while (item && item.parentElement !== listContainer) item = item.parentElement
         const pinPos = pinIndex.has(entry.login) ? pinIndex.get(entry.login) : -1
-        if (pinPos !== -1 && captureNativeCardMeta(entry.card, entry.login, metaMap)) {
-          metaDirty = true
-        }
         return {
           ...entry,
           item: item || entry.card,
@@ -4934,25 +4653,10 @@
         }
       })
 
-      let missingPinned = []
-      const existingVirtuals = new Map()
-      if (sectionIndex === 0) {
-        for (const vItem of $$('.ttc-virtual-pin-item', section)) {
-          const vLogin = normalizeLogin(vItem.getAttribute?.('data-ttc-pinned-virtual') || '')
-          if (!vLogin || !pinIndex.has(vLogin) || nativeLogins.has(vLogin) || existingVirtuals.has(vLogin)) {
-            if (virtualPinTooltipOwner === vItem) hideVirtualPinTooltip()
-            vItem.remove()
-          } else {
-            existingVirtuals.set(vLogin, vItem)
-          }
-        }
-        missingPinned = pinned.filter(login => !nativeLogins.has(login))
-      }
-
-      const hasPinned = rows.some(row => row.pinPos !== -1) || missingPinned.length > 0
+      const hasPinned = rows.some(row => row.pinPos !== -1)
       for (const row of rows) {
         const isPinned = row.pinPos !== -1
-        const nextOrder = !hasPinned
+        const nextOrder = reactInst || !hasPinned
           ? ''
           : (isPinned && row.live
             ? String(-4000 + row.pinPos)
@@ -4975,7 +4679,7 @@
             event.stopPropagation?.()
             const targetLogin = btn.getAttribute?.('data-pin-login') || row.login
             togglePinnedStreamer(targetLogin)
-            syncPinnedStreamers()
+            syncPinnedStreamers({ forceReactRefresh: true })
           })
           row.card.appendChild(btn)
         }
@@ -4989,33 +4693,9 @@
         if (btn.getAttribute('title') !== nextTitle) btn.setAttribute('title', nextTitle)
         if (btn.textContent !== nextGlyph) btn.textContent = nextGlyph
       }
-
-      if (sectionIndex === 0 && missingPinned.length > 0) {
-        syncVirtualPinLayoutMetrics(listContainer, entries)
-        for (const login of missingPinned) {
-          const pinPos = pinIndex.get(login)
-          let vItem = existingVirtuals.get(login)
-          if (!vItem) {
-            vItem = createVirtualPinnedItem(login)
-            listContainer.appendChild(vItem)
-          } else if (vItem.parentElement !== listContainer) {
-            listContainer.appendChild(vItem)
-          }
-          const liveInfo = pinnedLiveCache.get(login) || null
-          const isLive = Boolean(liveInfo?.live)
-          const nextOrder = isLive ? String(-4000 + pinPos) : String(-2000 + pinPos)
-          if (vItem.style.order !== nextOrder) vItem.style.order = nextOrder
-          updateVirtualPinnedItem(vItem, login, metaMap[login], liveInfo)
-          missingForFetch.push(login)
-        }
-      }
     }
-
-    if (metaDirty) savePinnedMeta(pinned)
-    if (missingForFetch.length > 0) fetchMissingPinnedUsers(missingForFetch)
     return sections.length > 0
   }
-  syncPinnedStreamersRef = syncPinnedStreamers
 
   const schedulePinnedStreamersSync = () => {
     if (pinnedSidebarSyncFrame) return
@@ -5027,99 +4707,6 @@
       pinnedSidebarSyncFrame = 0
       syncPinnedStreamers()
     })
-  }
-
-  const fetchMissingPinnedUsers = logins => {
-    if (!isChatEnabled() || typeof fetch !== 'function' || pinnedGqlInflight) return Promise.resolve(null)
-    const now = Date.now()
-    if (now - pinnedGqlLastErrorAt < PINNED_GQL_ERROR_COOLDOWN_MS) return Promise.resolve(null)
-    const stale = [...new Set((Array.isArray(logins) ? logins : []).map(normalizeLogin).filter(Boolean))]
-      .filter(login => {
-        const cached = pinnedLiveCache.get(login)
-        return !cached || now - cached.checkedAt >= PINNED_GQL_TTL_MS
-      })
-    if (!stale.length) return Promise.resolve(null)
-    const batch = stale.slice(0, 50)
-    const request = (async () => {
-      let shouldResync = false
-      const headers = buildCommunityGqlHeaders()
-      try {
-        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(GQL_TIMEOUT_MS)
-          : undefined
-        internalGqlFetchDepth++
-        let response
-        try {
-          response = await fetch(GQL_URL, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              query: PINNED_GQL_QUERY,
-              variables: { logins: batch },
-            }),
-            ...(signal ? { signal } : {}),
-          })
-        } finally {
-          internalGqlFetchDepth--
-        }
-        if (!response?.ok) throw new Error(`HTTP ${response?.status}`)
-        const payload = await response.json()
-        const errors = Array.isArray(payload?.errors) ? payload.errors : []
-        const users = payload?.data?.users
-        if (errors.length > 0 && (!Array.isArray(users) || !users.some(Boolean))) {
-          const integrityFailed = errors.some(err =>
-            err?.extensions?.code === 'IntegrityCheckFailed' || /integrity/i.test(String(err?.message || ''))
-          )
-          if (integrityFailed) {
-            pinnedNeedsIntegrity = true
-            if (headers['Client-Integrity']) {
-              gqlSessionHeaders.integrity = ''
-              gqlSessionHeaders.integrityExpiresAt = 0
-            }
-          }
-          throw new Error('GQL users error')
-        }
-        if (!Array.isArray(users)) throw new Error('Invalid users response')
-        pinnedNeedsIntegrity = false
-        const metaMap = loadPinnedMeta()
-        const checkedAt = Date.now()
-        const returned = new Set()
-        for (const userObj of users) {
-          const login = normalizeLogin(userObj?.login)
-          if (!login) continue
-          returned.add(login)
-          const rawName = String(userObj?.displayName || '').replace(/\s+/g, ' ').trim().slice(0, 64)
-          const formattedName = rawName
-            ? (rawName.toLowerCase() !== login ? `${rawName} (${login})` : rawName)
-            : (metaMap[login]?.displayName || login)
-          const avatar = safeArchiveUrl(userObj?.profileImageURL || '') || metaMap[login]?.avatar || ''
-          metaMap[login] = { displayName: formattedName, avatar }
-          const stream = userObj?.stream && typeof userObj.stream === 'object' ? userObj.stream : null
-          pinnedLiveCache.set(login, {
-            live: Boolean(stream),
-            viewersCount: Number(stream?.viewersCount) || 0,
-            game: String(stream?.game?.displayName || '').trim(),
-            checkedAt,
-          })
-        }
-        for (const login of batch) {
-          if (!returned.has(login)) {
-            pinnedLiveCache.set(login, { live: false, viewersCount: 0, game: '', checkedAt })
-          }
-        }
-        savePinnedMeta(loadPinnedStreamers())
-        shouldResync = true
-        return payload
-      } catch (_) {
-        pinnedGqlLastErrorAt = Date.now()
-        return null
-      } finally {
-        pinnedGqlInflight = null
-        if (shouldResync && isChatEnabled()) schedulePinnedStreamersSync()
-      }
-    })()
-    pinnedGqlInflight = request
-    return request
   }
 
   const syncCommunityWatch = (state, { immediate = false } = {}) => {
@@ -5928,25 +5515,30 @@
       pinnedSidebarSyncFrame = 0
     }
     unmount()
-    hideVirtualPinTooltip()
-    virtualPinTooltip?.remove?.()
-    virtualPinTooltip = null
-    virtualPinTooltipLink = null
-    virtualPinTooltipOwner = null
+    clearPersonalSectionSortNudge()
+    if (hookedPersonalSection) {
+      const inst = hookedPersonalSection
+      hookedPersonalSection = null
+      applyPinnedOrderToPersonalSection(inst)
+      if (inst.render === inst._ttcWrappedRender && inst._ttcOrigRender) {
+        inst.render = inst._ttcOrigRender
+        delete inst._ttcRenderHooked
+        delete inst._ttcOrigRender
+        delete inst._ttcWrappedRender
+      }
+      refreshPersonalSection(inst, { nudgeSort: true })
+    }
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
     for (const el of $$('.ttc-pin-streamer-btn')) el.remove()
-    for (const el of $$('.ttc-virtual-pin-item')) el.remove()
     for (const list of $$('.ttc-followed-list')) {
       list.classList?.remove('ttc-followed-list')
-      delete list._ttcVpinMetricsKey
-      delete list._ttcVpinFont
-      for (const prop of VPIN_METRIC_PROPS) list.style?.removeProperty?.(prop)
       for (const child of [...(list.children || [])]) {
         if (child?.style) child.style.order = ''
         child?.classList?.remove('ttc-pinned-item')
       }
     }
+    for (const el of $$('.ttc-pinned-item')) el.classList?.remove('ttc-pinned-item')
     for (const card of $$('.ttc-side-nav-card')) card.classList?.remove('ttc-side-nav-card')
     for (const avatar of $$('.ttc-side-nav-avatar')) avatar.classList?.remove('ttc-side-nav-avatar')
     ext?.updateWatchStatus?.('', 0)
@@ -6166,27 +5758,8 @@
       .ttc-pin-streamer-btn:hover { color: #f59e0b; border-color: rgba(245, 158, 11, 0.6); }
       .ttc-pin-streamer-btn[aria-pressed="true"] { color: #f59e0b; border-color: rgba(245, 158, 11, 0.55); }
       .ttc-pin-streamer-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
-      .ttc-virtual-pin-item { width: 100%; }
-      .ttc-virtual-pin-card { position: relative; display: flex; align-items: center; width: 100%; }
-      .ttc-virtual-pin-link { display: flex; align-items: center; box-sizing: border-box; flex: 1 1 auto; min-width: 0; min-height: var(--ttc-vpin-row-height, 42px); padding: 5px var(--ttc-vpin-pad-right, 10px) 5px var(--ttc-vpin-pad-left, 10px); gap: var(--ttc-vpin-gap, 10px); color: inherit; text-decoration: none; cursor: pointer; }
-      .ttc-virtual-pin-link:hover { background: transparent; text-decoration: none; }
-      .ttc-virtual-pin-avatar { position: relative; flex: 0 0 var(--ttc-vpin-avatar, 30px); width: var(--ttc-vpin-avatar, 30px); height: var(--ttc-vpin-avatar, 30px); border-radius: 50%; overflow: hidden; background: rgba(255, 255, 255, 0.12); display: inline-flex; align-items: center; justify-content: center; color: var(--color-text-alt-2, #adadb8); }
-      .ttc-virtual-pin-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
-      .ttc-virtual-pin-avatar--offline img { filter: grayscale(1); opacity: 0.72; }
-      .ttc-virtual-pin-info { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex: 1 1 auto; min-width: 0; }
-      .ttc-virtual-pin-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
-      .ttc-virtual-pin-name { font-family: var(--ttc-vpin-name-font, inherit); font-size: var(--ttc-vpin-name-size, 14px); font-weight: var(--ttc-vpin-name-weight, 600); line-height: var(--ttc-vpin-name-line, 1.2); color: var(--ttc-vpin-name-color, var(--color-text-base, #efeff1)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .ttc-virtual-pin-game { font-family: var(--ttc-vpin-game-font, inherit); font-size: var(--ttc-vpin-game-size, 14px); font-weight: var(--ttc-vpin-game-weight, 400); line-height: var(--ttc-vpin-game-line, 1.4); color: var(--ttc-vpin-game-color, var(--color-text-alt-2, #d3d3d9)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-      .ttc-virtual-pin-status { display: inline-flex; align-items: center; justify-content: flex-start; gap: 5px; flex: 0 0 auto; min-width: var(--ttc-vpin-status-min, 44px); font-family: var(--ttc-vpin-status-font, inherit); font-size: var(--ttc-vpin-status-size, 14px); font-weight: var(--ttc-vpin-status-weight, 400); line-height: var(--ttc-vpin-status-line, 1.4); color: var(--ttc-vpin-status-color, var(--color-text-base, #efeff1)); white-space: nowrap; }
-      .ttc-virtual-pin-live-dot { width: 8px; height: 8px; border-radius: 50%; background: #eb0400; flex-shrink: 0; }
-      .side-nav--collapsed .ttc-virtual-pin-info { display: none; }
-      .ttc-virtual-pin-tooltip { position: fixed; z-index: 2147483647; display: none; box-sizing: border-box; padding: 0 0 0 8px; pointer-events: auto; }
-      .ttc-virtual-pin-tooltip[data-visible="true"] { display: block; }
-      .ttc-virtual-pin-tooltip-card { box-sizing: border-box; padding: 4px; border-radius: 6px; background: var(--color-background-float, #323239); box-shadow: 0 4px 8px rgba(0, 0, 0, 0.6), 0 0 4px rgba(0, 0, 0, 0.4); }
-      .ttc-virtual-pin-tooltip-link { display: block; padding: 4px 6px; border-radius: 4px; color: var(--color-text-base, #efeff1); font-size: 14px; font-weight: 400; line-height: 19.6px; text-decoration: none; white-space: nowrap; cursor: pointer; }
-      .ttc-virtual-pin-tooltip-link:hover, .ttc-virtual-pin-tooltip-link:focus-visible { background: var(--color-background-interactable-alpha-hover, rgba(255, 255, 255, 0.16)); color: var(--color-text-base, #efeff1); text-decoration: none; }
       @media (prefers-contrast: more) {
-        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip-card { border: 1px solid currentColor; }
+        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid currentColor; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { outline: 1px solid currentColor; }
         .ttc-roles .ttc-role-input:checked + label { outline: 1px solid currentColor; }
@@ -6195,7 +5768,7 @@
         .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; }
       }
       @media (forced-colors: active) {
-        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip-card { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-view-switch { border-color: ButtonText; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { background: Highlight; color: HighlightText; forced-color-adjust: none; }
         .ttc-pin-streamer-btn[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
@@ -6224,21 +5797,11 @@
       if (event.key === PINNED_STREAMERS_KEY || event.key === null) {
         pinnedStreamersCache = null
         pinnedStreamersRevision++
-        syncPinnedStreamers()
-      }
-      if (event.key === PINNED_META_KEY || event.key === null) {
-        pinnedMetaCache = null
-        if (isChatEnabled()) schedulePinnedStreamersSync()
+        syncPinnedStreamers({ forceReactRefresh: true })
       }
     })
     document.addEventListener('click', handleEmoteFavoriteClick, true)
     const handleViewportScroll = event => {
-      if (virtualPinTooltipOwner) {
-        const scrollTarget = event?.target
-        if (!scrollTarget || scrollTarget === document || scrollTarget === window || scrollTarget.contains?.(virtualPinTooltipOwner)) {
-          hideVirtualPinTooltip()
-        }
-      }
       if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
       if (target && target.nodeType === 1 && (
@@ -6249,15 +5812,14 @@
       schedulePanelPosition()
     }
     const handleViewportResize = () => {
-      if (virtualPinTooltipOwner) hideVirtualPinTooltip()
       schedulePanelPosition()
     }
     window.addEventListener('resize', handleViewportResize)
     window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
     document.addEventListener('fullscreenchange', handleViewportResize)
     const isTtcSidebarMutationNode = node => node?.nodeType === 1 &&
-      Boolean(node.matches?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn, .ttc-virtual-pin-tooltip') || node.closest?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn, .ttc-virtual-pin-tooltip'))
-    const BODY_OBSERVER_IGNORED_SELECTOR = '[data-a-target="chat-scroller"], .video-chat__message-list-wrapper, .ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-virtual-pin-item, .ttc-virtual-pin-tooltip'
+      Boolean(node.matches?.('.ttc-pin-streamer-btn') || node.closest?.('.ttc-pin-streamer-btn'))
+    const BODY_OBSERVER_IGNORED_SELECTOR = '[data-a-target="chat-scroller"], .video-chat__message-list-wrapper, .ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn'
     const observer = new MutationObserver(mutations => {
       if (!isChatEnabled()) return
       let needEmote = false
@@ -6327,16 +5889,12 @@
         if (mounted) {
           syncCommunityWatch(mounted)
         }
-        if (loadPinnedStreamers().length > 0) {
-          schedulePinnedStreamersSync()
-        }
       }
     })
     window.addEventListener('pagehide', () => { for (const history of histories.values()) flushHistory(history).catch(() => {}) })
     setInterval(() => {
       if (!isChatEnabled() || document.hidden) return
       pruneHistories()
-      if (loadPinnedStreamers().length > 0) schedulePinnedStreamersSync()
     }, 60000)
     // Twitch's SPA can reuse the same chat nodes on pushState without adding DOM.
     let lastPath = location.pathname
@@ -6373,7 +5931,7 @@
     if (changedKeys.includes('pinnedStreamers')) {
       pinnedStreamersCache = null
       pinnedStreamersRevision++
-      if (isChatEnabled()) syncPinnedStreamers()
+      if (isChatEnabled()) syncPinnedStreamers({ forceReactRefresh: true })
     }
   })
 
