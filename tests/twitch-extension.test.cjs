@@ -229,7 +229,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.10')
+  assert.equal(manifest.version, '1.0.11')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1548,6 +1548,8 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.ok(doc.querySelector('.ttc-watch-refresh'))
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-link:hover\s*\{[^}]*background:\s*transparent;/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-status\s*\{[^}]*justify-content:\s*flex-start;[^}]*min-width:/)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
 
@@ -1789,12 +1791,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const followedSection = sideNav.appendChild(doc.createElement('div'))
   followedSection.setAttribute('data-test-selector', 'followed-section')
   const followedList = followedSection.appendChild(doc.createElement('div'))
-  const makeSideNavRow = (login, live) => {
+  const makeSideNavRow = (login, live, hrefOverride = '') => {
     const row = followedList.appendChild(doc.createElement('div'))
     const card = row.appendChild(doc.createElement('div'))
     card.className = 'side-nav-card'
     const link = card.appendChild(doc.createElement('a'))
-    link.setAttribute('href', `/${login}`)
+    link.setAttribute('href', hrefOverride || `/${login}`)
     const av = link.appendChild(doc.createElement('div'))
     av.className = live ? 'side-nav-card__avatar' : 'side-nav-card__avatar side-nav-card__avatar--offline'
     const title = link.appendChild(doc.createElement('p'))
@@ -1809,8 +1811,9 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   }
   const liveOtherRow = makeSideNavRow('live_other', true)
   const recentOfflineRow = makeSideNavRow('recent_offline', false)
+  const vodHrefOfflineRow = makeSideNavRow('snowwolf0627', false, '/snowwolf0627/videos?filter=all')
 
-  let dynamicPins = ['old_live_pin', 'old_offline_pin']
+  let dynamicPins = ['snowwolf0627', 'old_live_pin', 'old_offline_pin']
   win.__twitchTweaksExt.getSyncedData = () => ({
     chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, users: ['synced_cloud_user'], watchUsers: ['mod_friend'] },
     pinnedStreamers: [...dynamicPins],
@@ -1820,11 +1823,29 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
   await flushMicrotasks()
 
+  // Native offline channel with /videos?filter=all href is pinned cleanly with zero virtual duplicate
+  assert.ok(vodHrefOfflineRow.querySelector('.ttc-pin-streamer-btn'))
+  assert.equal(doc.querySelector('[data-ttc-pinned-virtual="snowwolf0627"]'), null)
+  assert.ok(Number(vodHrefOfflineRow.style.order) < Number(recentOfflineRow.style.order))
+
   const vLive = doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]')
   const vOff = doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]')
   assert.ok(vLive && vOff)
   assert.equal(vLive.classList.contains('ttc-virtual-pin-item'), true)
   assert.equal(vOff.classList.contains('ttc-virtual-pin-item'), true)
+  assert.equal(vLive.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_live_pin')
+  assert.equal(vOff.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_offline_pin/videos?filter=all')
+
+  // Offline virtual card shows '檢視所有近期影片' tooltip on hover/leave while live card does not
+  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
+  const vPinTip = doc.querySelector('.ttc-virtual-pin-tooltip')
+  assert.ok(vPinTip)
+  assert.equal(vPinTip.textContent, '檢視所有近期影片')
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseleave' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
+  vLive.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
   assert.ok(Number(vLive.style.order) < Number(liveOtherRow.style.order), 'virtual live pinned stays ahead of unpinned live')
   assert.ok(Number(liveOtherRow.style.order) < Number(vOff.style.order), 'virtual offline pinned stays below live')
   assert.ok(Number(vOff.style.order) < Number(recentOfflineRow.style.order), 'virtual offline pinned stays ahead of unpinned offline')
@@ -1912,6 +1933,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(styleEl.disabled, true)
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
   assert.equal(doc.querySelector('.ttc-virtual-pin-item'), null)
+  assert.equal(doc.querySelector('.ttc-virtual-pin-tooltip'), null)
   pickerSearchInput.value = 'Kappa'
   pickerSearchInput.dispatchEvent({ type: 'input' })
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)

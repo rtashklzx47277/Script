@@ -529,7 +529,8 @@
       const url = new URL(href, location.href)
       if (!/(?:^|\.)twitch\.tv$/i.test(url.hostname)) return ''
       const path = url.pathname.toLowerCase().split('/').filter(Boolean)
-      return path.length === 1 && /^[a-z0-9_]{1,25}$/.test(path[0]) && !RESERVED_PATHS.has(path[0]) ? path[0] : ''
+      const isChannelPath = path.length === 1 || (path.length === 2 && /^(?:videos|home|about|schedule|clips)$/.test(path[1]))
+      return isChannelPath && /^[a-z0-9_]{1,25}$/.test(path[0]) && !RESERVED_PATHS.has(path[0]) ? path[0] : ''
     } catch (_) { return '' }
   }
 
@@ -4589,6 +4590,95 @@
       }),
     ])
 
+  let virtualPinTooltip = null
+  let virtualPinTooltipOwner = null
+
+  const hideVirtualPinTooltip = () => {
+    virtualPinTooltipOwner = null
+    if (virtualPinTooltip) virtualPinTooltip.setAttribute('data-visible', 'false')
+  }
+
+  const ensureVirtualPinTooltip = () => {
+    if (virtualPinTooltip && virtualPinTooltip.isConnected) return virtualPinTooltip
+    virtualPinTooltip = element('div', {
+      class: 'ttc-virtual-pin-tooltip',
+      role: 'tooltip',
+      'data-visible': 'false',
+    }, ['檢視所有近期影片'])
+    document.body?.appendChild?.(virtualPinTooltip)
+    return virtualPinTooltip
+  }
+
+  const showVirtualPinTooltip = item => {
+    if (!isChatEnabled() || !item || item.getAttribute?.('data-ttc-virtual-live') === 'true') {
+      hideVirtualPinTooltip()
+      return
+    }
+    const tip = ensureVirtualPinTooltip()
+    if (!tip) return
+    virtualPinTooltipOwner = item
+    const itemRect = typeof item.getBoundingClientRect === 'function' ? item.getBoundingClientRect() : null
+    const navRect = typeof item.closest === 'function'
+      ? item.closest('.side-nav, [data-a-target="side-nav-bar"]')?.getBoundingClientRect?.()
+      : null
+    if (itemRect && (itemRect.width > 0 || itemRect.height > 0)) {
+      const anchorRight = navRect && navRect.right > 0 ? navRect.right : itemRect.right
+      tip.style.left = `${Math.round(anchorRight + 6)}px`
+      tip.style.top = `${Math.round(itemRect.top)}px`
+    }
+    tip.setAttribute('data-visible', 'true')
+  }
+
+  const VPIN_METRIC_PROPS = [
+    '--ttc-vpin-row-height',
+    '--ttc-vpin-pad-left',
+    '--ttc-vpin-pad-right',
+    '--ttc-vpin-avatar',
+    '--ttc-vpin-gap',
+    '--ttc-vpin-status-min',
+  ]
+
+  const syncVirtualPinLayoutMetrics = (listContainer, entries) => {
+    if (!listContainer?.style?.setProperty || !entries?.length) return
+    const sample = entries.find(entry => !isSideNavCardLive(entry.card)) || entries[0]
+    if (!sample || typeof sample.link?.getBoundingClientRect !== 'function') return
+    const linkRect = sample.link.getBoundingClientRect()
+    if (!(linkRect.width > 0 && linkRect.height > 0)) return
+    const avatarEl = $('.side-nav-card__avatar, .tw-avatar, img', sample.card)
+    const titleEl = $('[data-a-target="side-nav-title"], .side-nav-card__title, p', sample.card)
+    const statusEl = $('[data-a-target="side-nav-live-status"], .side-nav-card__live-status', sample.card)
+    const avatarRect = avatarEl?.getBoundingClientRect?.()
+    const titleRect = titleEl?.getBoundingClientRect?.()
+    const statusRect = statusEl?.getBoundingClientRect?.()
+
+    const rowHeight = Math.max(30, Math.round(linkRect.height))
+    const avatarSize = avatarRect && avatarRect.width > 0
+      ? Math.min(40, Math.max(20, Math.round(avatarRect.width)))
+      : 30
+    const padLeft = avatarRect && avatarRect.width > 0
+      ? Math.min(24, Math.max(0, Math.round(avatarRect.left - linkRect.left)))
+      : 10
+    const gap = avatarRect && avatarRect.width > 0 && titleRect && titleRect.width > 0
+      ? Math.min(24, Math.max(4, Math.round(titleRect.left - avatarRect.right)))
+      : 10
+    const padRight = statusRect && statusRect.width > 0
+      ? Math.min(24, Math.max(4, Math.round(linkRect.right - statusRect.right)))
+      : 10
+    const statusMin = statusRect && statusRect.width > 0
+      ? Math.min(90, Math.max(28, Math.round(statusRect.width)))
+      : 44
+
+    const key = `${rowHeight}|${padLeft}|${padRight}|${avatarSize}|${gap}|${statusMin}`
+    if (listContainer._ttcVpinMetricsKey === key) return
+    listContainer._ttcVpinMetricsKey = key
+    listContainer.style.setProperty('--ttc-vpin-row-height', `${rowHeight}px`)
+    listContainer.style.setProperty('--ttc-vpin-pad-left', `${padLeft}px`)
+    listContainer.style.setProperty('--ttc-vpin-pad-right', `${padRight}px`)
+    listContainer.style.setProperty('--ttc-vpin-avatar', `${avatarSize}px`)
+    listContainer.style.setProperty('--ttc-vpin-gap', `${gap}px`)
+    listContainer.style.setProperty('--ttc-vpin-status-min', `${statusMin}px`)
+  }
+
   const updateVirtualPinnedItem = (item, login, meta, liveInfo) => {
     if (!item || !login) return
     const isLive = Boolean(liveInfo?.live)
@@ -4599,10 +4689,12 @@
     const renderKey = `${isLive}|${displayName}|${avatar}|${game}|${viewers}`
     if (item._ttcRenderKey === renderKey) return
     item._ttcRenderKey = renderKey
+    item.setAttribute('data-ttc-virtual-live', isLive ? 'true' : 'false')
+    if (isLive && virtualPinTooltipOwner === item) hideVirtualPinTooltip()
 
     const link = $('.ttc-virtual-pin-link', item)
     if (!link) return
-    link.setAttribute('href', `/${login}`)
+    link.setAttribute('href', isLive ? `/${login}` : `/${login}/videos?filter=all`)
     link.setAttribute(
       'aria-label',
       isLive
@@ -4641,6 +4733,7 @@
   }
 
   const createVirtualPinnedItem = login => {
+    const link = element('a', { class: 'ttc-virtual-pin-link', href: `/${login}/videos?filter=all` })
     const btn = element('button', {
       type: 'button',
       class: 'ttc-pin-streamer-btn',
@@ -4649,19 +4742,27 @@
       'aria-label': `已釘選 ${login}（點擊取消釘選）`,
       title: `取消釘選 ${login}`,
     }, ['★'])
+    const card = element('div', { class: 'side-nav-card ttc-side-nav-card ttc-virtual-pin-card' }, [link, btn])
+    const item = element('div', {
+      class: 'ttc-virtual-pin-item ttc-pinned-item',
+      'data-ttc-pinned-virtual': login,
+      'data-ttc-virtual-live': 'false',
+    }, [card])
+    link.addEventListener('mouseenter', () => showVirtualPinTooltip(item))
+    link.addEventListener('mouseleave', () => hideVirtualPinTooltip())
+    link.addEventListener('focusin', () => showVirtualPinTooltip(item))
+    link.addEventListener('focusout', () => hideVirtualPinTooltip())
+    link.addEventListener('click', () => hideVirtualPinTooltip())
+    btn.addEventListener('mouseenter', () => hideVirtualPinTooltip())
     btn.addEventListener('click', event => {
       event.preventDefault?.()
       event.stopPropagation?.()
+      hideVirtualPinTooltip()
       const targetLogin = btn.getAttribute?.('data-pin-login') || login
       togglePinnedStreamer(targetLogin)
       syncPinnedStreamersRef()
     })
-    const link = element('a', { class: 'ttc-virtual-pin-link', href: `/${login}` })
-    const card = element('div', { class: 'side-nav-card ttc-side-nav-card ttc-virtual-pin-card' }, [link, btn])
-    return element('div', {
-      class: 'ttc-virtual-pin-item ttc-pinned-item',
-      'data-ttc-pinned-virtual': login,
-    }, [card])
+    return item
   }
 
   const syncPinnedStreamers = () => {
@@ -4695,7 +4796,10 @@
         entries.push({ card, link, login })
       }
       if (sectionIndex > 0) {
-        for (const staleVirtual of $$('.ttc-virtual-pin-item', section)) staleVirtual.remove()
+        for (const staleVirtual of $$('.ttc-virtual-pin-item', section)) {
+          if (virtualPinTooltipOwner === staleVirtual) hideVirtualPinTooltip()
+          staleVirtual.remove()
+        }
       }
       if (!entries.length) continue
       const listContainer = findCardsCommonParent(entries.map(e => e.card), section)
@@ -4723,6 +4827,7 @@
         for (const vItem of $$('.ttc-virtual-pin-item', section)) {
           const vLogin = normalizeLogin(vItem.getAttribute?.('data-ttc-pinned-virtual') || '')
           if (!vLogin || !pinIndex.has(vLogin) || nativeLogins.has(vLogin) || existingVirtuals.has(vLogin)) {
+            if (virtualPinTooltipOwner === vItem) hideVirtualPinTooltip()
             vItem.remove()
           } else {
             existingVirtuals.set(vLogin, vItem)
@@ -4773,6 +4878,7 @@
       }
 
       if (sectionIndex === 0 && missingPinned.length > 0) {
+        syncVirtualPinLayoutMetrics(listContainer, entries)
         for (const login of missingPinned) {
           const pinPos = pinIndex.get(login)
           let vItem = existingVirtuals.get(login)
@@ -5709,12 +5815,18 @@
       pinnedSidebarSyncFrame = 0
     }
     unmount()
+    hideVirtualPinTooltip()
+    virtualPinTooltip?.remove?.()
+    virtualPinTooltip = null
+    virtualPinTooltipOwner = null
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
     for (const el of $$('.ttc-pin-streamer-btn')) el.remove()
     for (const el of $$('.ttc-virtual-pin-item')) el.remove()
     for (const list of $$('.ttc-followed-list')) {
       list.classList?.remove('ttc-followed-list')
+      delete list._ttcVpinMetricsKey
+      for (const prop of VPIN_METRIC_PROPS) list.style?.removeProperty?.(prop)
       for (const child of [...(list.children || [])]) {
         if (child?.style) child.style.order = ''
         child?.classList?.remove('ttc-pinned-item')
@@ -5941,20 +6053,22 @@
       .ttc-pin-streamer-btn:focus-visible { outline: 2px solid #9147ff; outline-offset: 1px; }
       .ttc-virtual-pin-item { width: 100%; }
       .ttc-virtual-pin-card { position: relative; display: flex; align-items: center; width: 100%; }
-      .ttc-virtual-pin-link { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; padding: 5px 10px; gap: 10px; color: inherit; text-decoration: none; cursor: pointer; }
-      .ttc-virtual-pin-link:hover { background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); text-decoration: none; }
-      .ttc-virtual-pin-avatar { position: relative; flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%; overflow: hidden; background: rgba(255, 255, 255, 0.12); display: inline-flex; align-items: center; justify-content: center; color: var(--color-text-alt-2, #adadb8); }
+      .ttc-virtual-pin-link { display: flex; align-items: center; box-sizing: border-box; flex: 1 1 auto; min-width: 0; min-height: var(--ttc-vpin-row-height, 42px); padding: 5px var(--ttc-vpin-pad-right, 10px) 5px var(--ttc-vpin-pad-left, 10px); gap: var(--ttc-vpin-gap, 10px); color: inherit; text-decoration: none; cursor: pointer; }
+      .ttc-virtual-pin-link:hover { background: transparent; text-decoration: none; }
+      .ttc-virtual-pin-avatar { position: relative; flex: 0 0 var(--ttc-vpin-avatar, 30px); width: var(--ttc-vpin-avatar, 30px); height: var(--ttc-vpin-avatar, 30px); border-radius: 50%; overflow: hidden; background: rgba(255, 255, 255, 0.12); display: inline-flex; align-items: center; justify-content: center; color: var(--color-text-alt-2, #adadb8); }
       .ttc-virtual-pin-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
       .ttc-virtual-pin-avatar--offline img { filter: grayscale(1); opacity: 0.72; }
       .ttc-virtual-pin-info { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex: 1 1 auto; min-width: 0; }
       .ttc-virtual-pin-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
       .ttc-virtual-pin-name { font-size: 14px; font-weight: 600; line-height: 1.2; color: var(--color-text-base, #efeff1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .ttc-virtual-pin-game { font-size: 13px; line-height: 1.2; color: var(--color-text-alt-2, #adadb8); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-      .ttc-virtual-pin-status { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 13px; line-height: 1.2; color: var(--color-text-alt-2, #adadb8); white-space: nowrap; }
+      .ttc-virtual-pin-status { display: inline-flex; align-items: center; justify-content: flex-start; gap: 5px; flex: 0 0 auto; min-width: var(--ttc-vpin-status-min, 44px); font-size: 13px; line-height: 1.2; color: var(--color-text-alt-2, #adadb8); white-space: nowrap; }
       .ttc-virtual-pin-live-dot { width: 8px; height: 8px; border-radius: 50%; background: #eb0400; flex-shrink: 0; }
       .side-nav--collapsed .ttc-virtual-pin-info { display: none; }
+      .ttc-virtual-pin-tooltip { position: fixed; z-index: 2147483647; display: none; box-sizing: border-box; padding: 10px 14px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); border-radius: 6px; color: var(--color-text-base, #efeff1); background: var(--color-background-alt, #1f1f23); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); font-size: 14px; font-weight: 400; line-height: 1.3; white-space: nowrap; pointer-events: none; }
+      .ttc-virtual-pin-tooltip[data-visible="true"] { display: block; }
       @media (prefers-contrast: more) {
-        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid currentColor; }
+        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip { border: 1px solid currentColor; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { outline: 1px solid currentColor; }
         .ttc-roles .ttc-role-input:checked + label { outline: 1px solid currentColor; }
@@ -5963,7 +6077,7 @@
         .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; }
       }
       @media (forced-colors: active) {
-        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-view-switch { border-color: ButtonText; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { background: Highlight; color: HighlightText; forced-color-adjust: none; }
         .ttc-pin-streamer-btn[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
@@ -6001,6 +6115,7 @@
     })
     document.addEventListener('click', handleEmoteFavoriteClick, true)
     const handleViewportScroll = event => {
+      if (virtualPinTooltipOwner) hideVirtualPinTooltip()
       if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
       if (target && target.nodeType === 1 && (
@@ -6010,12 +6125,16 @@
       )) return
       schedulePanelPosition()
     }
-    window.addEventListener('resize', schedulePanelPosition)
+    const handleViewportResize = () => {
+      if (virtualPinTooltipOwner) hideVirtualPinTooltip()
+      schedulePanelPosition()
+    }
+    window.addEventListener('resize', handleViewportResize)
     window.addEventListener('scroll', handleViewportScroll, { capture: true, passive: true })
-    document.addEventListener('fullscreenchange', schedulePanelPosition)
+    document.addEventListener('fullscreenchange', handleViewportResize)
     const isTtcSidebarMutationNode = node => node?.nodeType === 1 &&
-      Boolean(node.matches?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn') || node.closest?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn'))
-    const BODY_OBSERVER_IGNORED_SELECTOR = '[data-a-target="chat-scroller"], .video-chat__message-list-wrapper, .ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-virtual-pin-item'
+      Boolean(node.matches?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn, .ttc-virtual-pin-tooltip') || node.closest?.('.ttc-virtual-pin-item, .ttc-pin-streamer-btn, .ttc-virtual-pin-tooltip'))
+    const BODY_OBSERVER_IGNORED_SELECTOR = '[data-a-target="chat-scroller"], .video-chat__message-list-wrapper, .ttc-panel, .ttc-toggle, .ttc-tooltip, .ttc-watch-banner, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-virtual-pin-item, .ttc-virtual-pin-tooltip'
     const observer = new MutationObserver(mutations => {
       if (!isChatEnabled()) return
       let needEmote = false
