@@ -4591,9 +4591,10 @@
     ])
 
   let virtualPinTooltip = null
+  let virtualPinTooltipLink = null
   let virtualPinTooltipOwner = null
   let virtualPinTooltipHideTimer = 0
-  const VIRTUAL_PIN_TOOLTIP_HIDE_DELAY_MS = 150
+  const VIRTUAL_PIN_TOOLTIP_HIDE_DELAY_MS = 300
 
   const clearVirtualPinTooltipTimer = () => {
     if (!virtualPinTooltipHideTimer) return
@@ -4616,18 +4617,23 @@
   }
 
   const ensureVirtualPinTooltip = () => {
-    if (virtualPinTooltip && virtualPinTooltip.isConnected) return virtualPinTooltip
-    virtualPinTooltip = element('a', {
-      class: 'ttc-virtual-pin-tooltip',
-      role: 'tooltip',
+    if (virtualPinTooltip && virtualPinTooltip.isConnected && virtualPinTooltipLink) return virtualPinTooltip
+    virtualPinTooltipLink = element('a', {
+      class: 'ttc-virtual-pin-tooltip-link',
       href: '#',
-      'data-visible': 'false',
     }, ['檢視所有近期影片'])
+    const card = element('div', { class: 'ttc-virtual-pin-tooltip-card' }, [virtualPinTooltipLink])
+    virtualPinTooltip = element('div', {
+      class: 'ttc-virtual-pin-tooltip',
+      role: 'dialog',
+      'aria-label': '檢視所有近期影片',
+      'data-visible': 'false',
+    }, [card])
     virtualPinTooltip.addEventListener('mouseenter', clearVirtualPinTooltipTimer)
     virtualPinTooltip.addEventListener('mouseleave', scheduleHideVirtualPinTooltip)
     virtualPinTooltip.addEventListener('focusin', clearVirtualPinTooltipTimer)
     virtualPinTooltip.addEventListener('focusout', scheduleHideVirtualPinTooltip)
-    virtualPinTooltip.addEventListener('click', () => hideVirtualPinTooltip())
+    virtualPinTooltipLink.addEventListener('click', () => hideVirtualPinTooltip())
     document.body?.appendChild?.(virtualPinTooltip)
     return virtualPinTooltip
   }
@@ -4644,9 +4650,9 @@
       return
     }
     const tip = ensureVirtualPinTooltip()
-    if (!tip) return
+    if (!tip || !virtualPinTooltipLink) return
     virtualPinTooltipOwner = item
-    tip.setAttribute('href', `/${login}/videos?filter=all`)
+    virtualPinTooltipLink.setAttribute('href', `/${login}/videos?filter=all`)
     const listContainer = typeof item.closest === 'function' ? item.closest('.ttc-followed-list') : item.parentNode
     if (listContainer?._ttcVpinFont) tip.style.fontFamily = listContainer._ttcVpinFont
     const itemRect = typeof item.getBoundingClientRect === 'function' ? item.getBoundingClientRect() : null
@@ -4655,7 +4661,10 @@
       : null
     if (itemRect && (itemRect.width > 0 || itemRect.height > 0)) {
       const anchorRight = navRect && navRect.right > 0 ? navRect.right : itemRect.right
-      tip.style.left = `${Math.round(anchorRight + 4)}px`
+      const cardLeft = Math.round(anchorRight + 4)
+      const bridgeLeft = Math.max(0, Math.min(cardLeft - 8, Math.floor(itemRect.right) - 2))
+      tip.style.left = `${bridgeLeft}px`
+      tip.style.paddingLeft = `${Math.max(4, cardLeft - bridgeLeft)}px`
       tip.style.top = `${Math.round(itemRect.top)}px`
     }
     tip.setAttribute('data-visible', 'true')
@@ -4678,6 +4687,11 @@
     '--ttc-vpin-status-weight',
     '--ttc-vpin-status-line',
     '--ttc-vpin-status-color',
+    '--ttc-vpin-game-font',
+    '--ttc-vpin-game-size',
+    '--ttc-vpin-game-weight',
+    '--ttc-vpin-game-line',
+    '--ttc-vpin-game-color',
   ]
 
   const syncVirtualPinLayoutMetrics = (listContainer, entries) => {
@@ -4686,12 +4700,21 @@
     if (!sample || typeof sample.link?.getBoundingClientRect !== 'function') return
     const linkRect = sample.link.getBoundingClientRect()
     if (!(linkRect.width > 0 && linkRect.height > 0)) return
-    const avatarEl = $('.side-nav-card__avatar, .tw-avatar, img', sample.card)
-    const titleEl = $('[data-a-target="side-nav-title"], .side-nav-card__title, p', sample.card)
-    const statusEl = $('[data-a-target="side-nav-live-status"], .side-nav-card__live-status', sample.card)
+    const avatarEl = $('.side-nav-card__avatar', sample.card) || $('.tw-avatar', sample.card) || $('img', sample.card)
+    const titleEl = $('[data-a-target="side-nav-title"]', sample.card)
+      || $('.side-nav-card__title p', sample.card)
+      || $('.side-nav-card__title', sample.card)
+      || $('p', sample.card)
+    const statusBox = $('[data-a-target="side-nav-live-status"]', sample.card)
+      || $('.side-nav-card__live-status', sample.card)
+    const statusTextEl = (statusBox && ($('span', statusBox) || statusBox)) || null
+    const liveSample = entries.find(entry => isSideNavCardLive(entry.card)) || null
+    const gameEl = liveSample
+      ? ($('.side-nav-card__metadata p', liveSample.card) || $('[data-a-target="side-nav-game-title"]', liveSample.card))
+      : null
     const avatarRect = avatarEl?.getBoundingClientRect?.()
     const titleRect = titleEl?.getBoundingClientRect?.()
-    const statusRect = statusEl?.getBoundingClientRect?.()
+    const statusRect = statusBox?.getBoundingClientRect?.()
 
     const rowHeight = Math.max(30, Math.round(linkRect.height))
     const avatarSize = avatarRect && avatarRect.width > 0
@@ -4712,7 +4735,8 @@
 
     const readCssStyle = el => (el && typeof getComputedStyle === 'function' ? getComputedStyle(el) : null)
     const titleCs = readCssStyle(titleEl)
-    const statusCs = readCssStyle(statusEl)
+    const statusCs = readCssStyle(statusTextEl)
+    const gameCs = readCssStyle(gameEl)
     const nameFont = titleCs?.fontFamily || ''
     const nameSize = titleCs?.fontSize || ''
     const nameWeight = titleCs?.fontWeight || ''
@@ -4723,8 +4747,17 @@
     const statusWeight = statusCs?.fontWeight || ''
     const statusLine = statusCs?.lineHeight && statusCs.lineHeight !== 'normal' ? statusCs.lineHeight : ''
     const statusColor = statusCs?.color || ''
+    const gameFont = gameCs?.fontFamily || ''
+    const gameSize = gameCs?.fontSize || ''
+    const gameWeight = gameCs?.fontWeight || ''
+    const gameLine = gameCs?.lineHeight && gameCs.lineHeight !== 'normal' ? gameCs.lineHeight : ''
+    const gameColor = gameCs?.color || ''
 
-    const typoKey = [nameFont, nameSize, nameWeight, nameLine, nameColor, statusFont, statusSize, statusWeight, statusLine, statusColor].join('|')
+    const typoKey = [
+      nameFont, nameSize, nameWeight, nameLine, nameColor,
+      statusFont, statusSize, statusWeight, statusLine, statusColor,
+      gameFont, gameSize, gameWeight, gameLine, gameColor,
+    ].join('|')
     const key = `${rowHeight}|${padLeft}|${padRight}|${avatarSize}|${gap}|${statusMin}|${typoKey}`
     if (listContainer._ttcVpinMetricsKey === key) return
     listContainer._ttcVpinMetricsKey = key
@@ -4747,6 +4780,11 @@
       ['--ttc-vpin-status-weight', statusWeight],
       ['--ttc-vpin-status-line', statusLine],
       ['--ttc-vpin-status-color', statusColor],
+      ['--ttc-vpin-game-font', gameFont],
+      ['--ttc-vpin-game-size', gameSize],
+      ['--ttc-vpin-game-weight', gameWeight],
+      ['--ttc-vpin-game-line', gameLine],
+      ['--ttc-vpin-game-color', gameColor],
     ]
     for (const [prop, val] of propValues) {
       if (val) listContainer.style.setProperty(prop, val)
@@ -5893,6 +5931,7 @@
     hideVirtualPinTooltip()
     virtualPinTooltip?.remove?.()
     virtualPinTooltip = null
+    virtualPinTooltipLink = null
     virtualPinTooltipOwner = null
     for (const el of $$('.ttc-fav-emotes')) el.remove()
     for (const el of $$('[data-ttc-fav]')) el.removeAttribute?.('data-ttc-fav')
@@ -6134,19 +6173,20 @@
       .ttc-virtual-pin-avatar { position: relative; flex: 0 0 var(--ttc-vpin-avatar, 30px); width: var(--ttc-vpin-avatar, 30px); height: var(--ttc-vpin-avatar, 30px); border-radius: 50%; overflow: hidden; background: rgba(255, 255, 255, 0.12); display: inline-flex; align-items: center; justify-content: center; color: var(--color-text-alt-2, #adadb8); }
       .ttc-virtual-pin-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
       .ttc-virtual-pin-avatar--offline img { filter: grayscale(1); opacity: 0.72; }
-      .ttc-virtual-pin-info { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex: 1 1 auto; min-width: 0; }
+      .ttc-virtual-pin-info { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex: 1 1 auto; min-width: 0; }
       .ttc-virtual-pin-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
       .ttc-virtual-pin-name { font-family: var(--ttc-vpin-name-font, inherit); font-size: var(--ttc-vpin-name-size, 14px); font-weight: var(--ttc-vpin-name-weight, 600); line-height: var(--ttc-vpin-name-line, 1.2); color: var(--ttc-vpin-name-color, var(--color-text-base, #efeff1)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .ttc-virtual-pin-game { font-family: var(--ttc-vpin-status-font, inherit); font-size: var(--ttc-vpin-status-size, 13px); font-weight: var(--ttc-vpin-status-weight, 400); line-height: var(--ttc-vpin-status-line, 1.2); color: var(--ttc-vpin-status-color, var(--color-text-alt-2, #adadb8)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-      .ttc-virtual-pin-status { display: inline-flex; align-items: center; justify-content: flex-start; gap: 5px; flex: 0 0 auto; min-width: var(--ttc-vpin-status-min, 44px); font-family: var(--ttc-vpin-status-font, inherit); font-size: var(--ttc-vpin-status-size, 13px); font-weight: var(--ttc-vpin-status-weight, 400); line-height: var(--ttc-vpin-status-line, 1.2); color: var(--ttc-vpin-status-color, var(--color-text-alt-2, #adadb8)); white-space: nowrap; }
+      .ttc-virtual-pin-game { font-family: var(--ttc-vpin-game-font, inherit); font-size: var(--ttc-vpin-game-size, 14px); font-weight: var(--ttc-vpin-game-weight, 400); line-height: var(--ttc-vpin-game-line, 1.4); color: var(--ttc-vpin-game-color, var(--color-text-alt-2, #d3d3d9)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+      .ttc-virtual-pin-status { display: inline-flex; align-items: center; justify-content: flex-start; gap: 5px; flex: 0 0 auto; min-width: var(--ttc-vpin-status-min, 44px); font-family: var(--ttc-vpin-status-font, inherit); font-size: var(--ttc-vpin-status-size, 14px); font-weight: var(--ttc-vpin-status-weight, 400); line-height: var(--ttc-vpin-status-line, 1.4); color: var(--ttc-vpin-status-color, var(--color-text-base, #efeff1)); white-space: nowrap; }
       .ttc-virtual-pin-live-dot { width: 8px; height: 8px; border-radius: 50%; background: #eb0400; flex-shrink: 0; }
       .side-nav--collapsed .ttc-virtual-pin-info { display: none; }
-      .ttc-virtual-pin-tooltip { position: fixed; z-index: 2147483647; display: none; box-sizing: border-box; padding: 10px 14px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.14)); border-radius: 6px; color: var(--color-text-base, #efeff1); background: var(--color-background-alt, #1f1f23); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); font-size: 14px; font-weight: 400; line-height: 1.3; text-decoration: none; white-space: nowrap; cursor: pointer; pointer-events: auto; }
-      .ttc-virtual-pin-tooltip::before { content: ""; position: absolute; top: 0; bottom: 0; left: -10px; width: 10px; }
-      .ttc-virtual-pin-tooltip:hover, .ttc-virtual-pin-tooltip:focus-visible { background: var(--color-background-alt-2, #26262c); color: var(--color-text-base, #efeff1); text-decoration: none; }
+      .ttc-virtual-pin-tooltip { position: fixed; z-index: 2147483647; display: none; box-sizing: border-box; padding: 0 0 0 8px; pointer-events: auto; }
       .ttc-virtual-pin-tooltip[data-visible="true"] { display: block; }
+      .ttc-virtual-pin-tooltip-card { box-sizing: border-box; padding: 4px; border-radius: 6px; background: var(--color-background-float, #323239); box-shadow: 0 4px 8px rgba(0, 0, 0, 0.6), 0 0 4px rgba(0, 0, 0, 0.4); }
+      .ttc-virtual-pin-tooltip-link { display: block; padding: 4px 6px; border-radius: 4px; color: var(--color-text-base, #efeff1); font-size: 14px; font-weight: 400; line-height: 19.6px; text-decoration: none; white-space: nowrap; cursor: pointer; }
+      .ttc-virtual-pin-tooltip-link:hover, .ttc-virtual-pin-tooltip-link:focus-visible { background: var(--color-background-interactable-alpha-hover, rgba(255, 255, 255, 0.16)); color: var(--color-text-base, #efeff1); text-decoration: none; }
       @media (prefers-contrast: more) {
-        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip { border: 1px solid currentColor; }
+        .ttc-deleted-tag, .ttc-fav-emotes, .ttc-pin-streamer-btn, .ttc-view-switch, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip-card { border: 1px solid currentColor; }
         .ttc-fav-emote-btn:focus-visible, .ttc-fav-emote-btn[data-drag-over="true"], .ttc-pin-streamer-btn:focus-visible { outline: 2px solid currentColor; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { outline: 1px solid currentColor; }
         .ttc-roles .ttc-role-input:checked + label { outline: 1px solid currentColor; }
@@ -6155,7 +6195,7 @@
         .ttc-panel .ttc-target-list .ttc-target-remove { opacity: 1; }
       }
       @media (forced-colors: active) {
-        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
+        .ttc-deleted-tag, .ttc-pin-streamer-btn, .ttc-panel .ttc-latest, .ttc-replies-toggle, .ttc-virtual-pin-tooltip-card { border: 1px solid ButtonText; color: ButtonText; background: ButtonFace; }
         .ttc-view-switch { border-color: ButtonText; }
         .ttc-panel .ttc-view-switch button[aria-pressed="true"] { background: Highlight; color: HighlightText; forced-color-adjust: none; }
         .ttc-pin-streamer-btn[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
@@ -6193,7 +6233,12 @@
     })
     document.addEventListener('click', handleEmoteFavoriteClick, true)
     const handleViewportScroll = event => {
-      if (virtualPinTooltipOwner) hideVirtualPinTooltip()
+      if (virtualPinTooltipOwner) {
+        const scrollTarget = event?.target
+        if (!scrollTarget || scrollTarget === document || scrollTarget === window || scrollTarget.contains?.(virtualPinTooltipOwner)) {
+          hideVirtualPinTooltip()
+        }
+      }
       if (!mounted || (!mounted.inTopLayer && !mounted.tooltipOpen)) return
       const target = event?.target
       if (target && target.nodeType === 1 && (

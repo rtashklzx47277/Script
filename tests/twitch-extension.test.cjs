@@ -236,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.12')
+  assert.equal(manifest.version, '1.0.13')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1206,7 +1206,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       this.children = []
       this.attrs = new Map()
       this.listeners = new Map()
-      this.style = {}
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) { this._props.set(k, String(v)); this[k] = String(v) },
+        getPropertyValue(k) { return this._props.get(k) || '' },
+        removeProperty(k) { this._props.delete(k); delete this[k] },
+      }
       this.disabled = false
       this.hidden = false
       this.checked = false
@@ -1327,7 +1332,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       }
       return copy
     }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 340, bottom: 500, width: 340, height: 500 } }
+    getBoundingClientRect() { return this._rect || { left: 0, top: 0, right: 340, bottom: 500, width: 340, height: 500 } }
     matches(sel) {
       const matchAtom = (el, p) => {
         if (!el || el.nodeType !== 1) return false
@@ -1476,6 +1481,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   }
 
   let chatBodyObserver = null
+  const winListeners = new Map()
   const win = {
     document: doc,
     location: {
@@ -1495,7 +1501,28 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       disconnect() {}
     },
     fetch: baseFetch,
-    addEventListener: () => {},
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, [])
+      winListeners.get(type).push(fn)
+    },
+    dispatchEvent: (evt) => {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt)
+    },
+    getComputedStyle: (el) => {
+      if (el?.matches?.('[data-a-target="side-nav-title"]')) {
+        return { fontFamily: 'Inter, sans-serif', fontSize: '14px', fontWeight: '600', lineHeight: '15.4px', color: 'rgb(239, 239, 241)' }
+      }
+      if (el?.tagName === 'span' && el.parentElement?.matches?.('[data-a-target="side-nav-live-status"]')) {
+        return { fontFamily: 'Inter, sans-serif', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(239, 239, 241)' }
+      }
+      if (el?.tagName === 'p' && el.parentElement?.matches?.('.side-nav-card__metadata')) {
+        return { fontFamily: 'Inter, sans-serif', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(211, 211, 217)' }
+      }
+      if (el?.matches?.('.side-nav-card__title, .side-nav-card__live-status, [data-a-target="side-nav-live-status"]')) {
+        return { fontFamily: 'Inter, sans-serif', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(191, 148, 255)' }
+      }
+      return { fontFamily: 'Inter, sans-serif', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(239, 239, 241)' }
+    },
     __twitchTweaksExt: {
       getConfig: () => ({ ...extCfg }),
       getSyncedData: () => ({
@@ -1557,9 +1584,11 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
   assert.match(styleEl.textContent, /\.ttc-virtual-pin-link:hover\s*\{[^}]*background:\s*transparent;/)
   assert.match(styleEl.textContent, /\.ttc-virtual-pin-name\s*\{[^}]*--ttc-vpin-name-font/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-game\s*\{[^}]*--ttc-vpin-game-font/)
   assert.match(styleEl.textContent, /\.ttc-virtual-pin-status\s*\{[^}]*justify-content:\s*flex-start;[^}]*min-width:[^}]*--ttc-vpin-status-font/)
   assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip\s*\{[^}]*pointer-events:\s*auto;/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip::before\s*\{/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip-card\s*\{[^}]*--color-background-float/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip-link\s*\{[^}]*line-height:\s*19\.6px;/)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
 
@@ -1798,6 +1827,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   // Older/unloaded pinned streamers render via virtual sidebar cards, promote when live, and deduplicate when native loads
   const sideNav = body.appendChild(doc.createElement('nav'))
   sideNav.className = 'side-nav'
+  sideNav._rect = { left: 0, top: 50, right: 240, bottom: 765, width: 240, height: 715 }
   const followedSection = sideNav.appendChild(doc.createElement('div'))
   followedSection.setAttribute('data-test-selector', 'followed-section')
   const followedList = followedSection.appendChild(doc.createElement('div'))
@@ -1807,16 +1837,28 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
     card.className = 'side-nav-card'
     const link = card.appendChild(doc.createElement('a'))
     link.setAttribute('href', hrefOverride || `/${login}`)
+    link._rect = { left: 4, top: 300, right: 222, bottom: 340, width: 218, height: 40 }
     const av = link.appendChild(doc.createElement('div'))
     av.className = live ? 'side-nav-card__avatar' : 'side-nav-card__avatar side-nav-card__avatar--offline'
-    const title = link.appendChild(doc.createElement('p'))
+    av._rect = { left: 12, top: 305, right: 42, bottom: 335, width: 30, height: 30 }
+    const titleWrap = link.appendChild(doc.createElement('div'))
+    titleWrap.className = 'side-nav-card__title'
+    const title = titleWrap.appendChild(doc.createElement('p'))
     title.setAttribute('data-a-target', 'side-nav-title')
     title.textContent = login
+    title._rect = { left: 50, top: 310, right: 170, bottom: 328, width: 120, height: 18 }
     if (live) {
-      const status = card.appendChild(doc.createElement('span'))
-      status.setAttribute('data-a-target', 'side-nav-live-status')
-      status.textContent = '500'
+      const metaWrap = link.appendChild(doc.createElement('div'))
+      metaWrap.className = 'side-nav-card__metadata'
+      const gameP = metaWrap.appendChild(doc.createElement('p'))
+      gameP.textContent = 'Just Chatting'
     }
+    const statusBox = card.appendChild(doc.createElement('div'))
+    statusBox.className = 'side-nav-card__live-status'
+    statusBox.setAttribute('data-a-target', 'side-nav-live-status')
+    statusBox._rect = { left: 174, top: 310, right: 214, bottom: 330, width: 40, height: 20 }
+    const statusText = statusBox.appendChild(doc.createElement('span'))
+    statusText.textContent = live ? '500' : '離線'
     return row
   }
   const liveOtherRow = makeSideNavRow('live_other', true)
@@ -1833,6 +1875,12 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
   await flushMicrotasks()
 
+  // Native typography is mirrored from inner <p>/<span> elements (not purple wrapper links)
+  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-name-weight'), '600')
+  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-name-color'), 'rgb(239, 239, 241)')
+  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-status-color'), 'rgb(239, 239, 241)')
+  assert.equal(followedList.style.getPropertyValue('--ttc-vpin-game-color'), 'rgb(211, 211, 217)')
+
   // Native offline channel with /videos?filter=all href is pinned cleanly with zero virtual duplicate
   assert.ok(vodHrefOfflineRow.querySelector('.ttc-pin-streamer-btn'))
   assert.equal(doc.querySelector('[data-ttc-pinned-virtual="snowwolf0627"]'), null)
@@ -1841,37 +1889,47 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   const vLive = doc.querySelector('[data-ttc-pinned-virtual="old_live_pin"]')
   const vOff = doc.querySelector('[data-ttc-pinned-virtual="old_offline_pin"]')
   assert.ok(vLive && vOff)
+  vOff._rect = { left: 4, top: 423, right: 222, bottom: 463, width: 218, height: 40 }
   assert.equal(vLive.classList.contains('ttc-virtual-pin-item'), true)
   assert.equal(vOff.classList.contains('ttc-virtual-pin-item'), true)
   assert.equal(vLive.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_live_pin')
   assert.equal(vOff.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_offline_pin')
 
-  // Offline virtual card shows hoverable/clickable '檢視所有近期影片' link popover, while live card does not
+  // Offline virtual card shows hoverable/clickable '檢視所有近期影片' popover with zero-gap bridge
   vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
   const vPinTip = doc.querySelector('.ttc-virtual-pin-tooltip')
-  assert.ok(vPinTip)
-  assert.equal(vPinTip.tagName.toUpperCase(), 'A')
-  assert.equal(vPinTip.getAttribute('href'), '/old_offline_pin/videos?filter=all')
-  assert.equal(vPinTip.textContent, '檢視所有近期影片')
+  const vPinTipLink = doc.querySelector('.ttc-virtual-pin-tooltip-link')
+  assert.ok(vPinTip && vPinTipLink)
+  assert.equal(vPinTipLink.tagName.toUpperCase(), 'A')
+  assert.equal(vPinTipLink.getAttribute('href'), '/old_offline_pin/videos?filter=all')
+  assert.equal(vPinTipLink.textContent, '檢視所有近期影片')
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+  const bridgeLeftPx = parseInt(vPinTip.style.left, 10)
+  const bridgePadPx = parseInt(vPinTip.style.paddingLeft, 10)
+  assert.ok(bridgeLeftPx <= 220, 'bridge starts overlapping itemRect.right to prevent dead zone')
+  assert.equal(bridgeLeftPx + bridgePadPx, 244, 'visual card starts 4px outside side-nav.right')
+
+  // Unrelated chat scroller scroll events must not dismiss the sidebar tooltip
+  win.dispatchEvent({ type: 'scroll', target: scroller })
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
 
-  // Moving pointer from offline row to popover cancels hide timer and keeps popover open
+  // Moving pointer from offline row to popover cancels 300ms hide timer and keeps popover open
   vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseleave' })
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
   vPinTip.dispatchEvent({ type: 'mouseenter' })
-  fakeTimers.runTimeouts((entry) => entry.delay === 150)
+  fakeTimers.runTimeouts((entry) => entry.delay === 300)
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
 
   // Leaving popover hides it after the grace delay
   vPinTip.dispatchEvent({ type: 'mouseleave' })
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  fakeTimers.runTimeouts((entry) => entry.delay === 150)
+  fakeTimers.runTimeouts((entry) => entry.delay === 300)
   assert.equal(vPinTip.getAttribute('data-visible'), 'false')
 
   // Clicking popover hides it immediately
   vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
-  vPinTip.dispatchEvent({ type: 'click' })
+  vPinTipLink.dispatchEvent({ type: 'click' })
   assert.equal(vPinTip.getAttribute('data-visible'), 'false')
 
   vLive.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
@@ -2000,7 +2058,12 @@ test('chat-tweaks virtual pinned handles GQL errors, >50 batching, empty game ar
       this.children = []
       this.attrs = new Map()
       this.listeners = new Map()
-      this.style = {}
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) { this._props.set(k, String(v)); this[k] = String(v) },
+        getPropertyValue(k) { return this._props.get(k) || '' },
+        removeProperty(k) { this._props.delete(k); delete this[k] },
+      }
       this.disabled = false
       this.hidden = false
       this._textContent = ''
