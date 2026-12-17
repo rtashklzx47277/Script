@@ -236,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.16')
+  assert.equal(manifest.version, '1.0.17')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1584,6 +1584,9 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
   assert.match(styleEl.textContent, /\.ttc-pin-streamer-btn\s*\{/)
   assert.match(styleEl.textContent, /\.ttc-self-mention-line\s*\{[^}]*#f43f5e/)
+  assert.ok(styleEl.textContent.includes('.ttc-self-mention-line .mention-fragment:not(.mention-fragment--recipient):not(.mention-fragment--sender)'))
+  assert.ok(styleEl.textContent.includes('.ttc-vod-mention-line .mention-fragment:not(.mention-fragment--recipient):not(.mention-fragment--sender)'))
+  assert.match(styleEl.textContent, /\.tw-root--theme-light[^{]*\.ttc-self-mention-line\s+\.mention-fragment:not\(\.mention-fragment--recipient\):not\(\.mention-fragment--sender\)\s*\{[^}]*#be123c/)
   assert.equal(styleEl.textContent.includes('.ttc-virtual-pin-'), false)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
@@ -2026,6 +2029,13 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(domReplyLine.classList.contains('ttc-vod-mention-line'), true)
 
   // Self-mention highlight matches logged-in user @login, @displayName, reply-to-self, and takes priority over target highlight
+  let rawDocCookie = doc.cookie || ''
+  let cookieReads = 0
+  Object.defineProperty(doc, 'cookie', {
+    configurable: true,
+    get() { cookieReads++; return rawDocCookie },
+    set(val) { rawDocCookie = String(val || '') },
+  })
   doc.cookie = 'twilight-user=' + encodeURIComponent(JSON.stringify({ login: 'derek3710', displayName: '大顆洋蔥' }))
   const selfMentionDomLine = makeChatLine({ user: 'viewer_a', text: '' })
   const selfMentionFrag = selfMentionDomLine.querySelector('[data-a-target="chat-line-message-body"]').appendChild(doc.createElement('span'))
@@ -2044,11 +2054,35 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
       },
     },
   }
+  const selfFiberPartsLine = makeChatLine({ user: 'viewer_e', text: '' })
+  const selfFiberPartsBody = selfFiberPartsLine.querySelector('[data-a-target="chat-line-message-body"]')
+  const selfFiberPartsSpan = selfFiberPartsBody.appendChild(doc.createElement('span'))
+  selfFiberPartsSpan.className = 'mention-fragment mention-fragment--recipient'
+  selfFiberPartsSpan.textContent = '@derek3710'
+  const fiberPartsSelectors = []
+  const origFiberBodyQsa = selfFiberPartsBody.querySelectorAll.bind(selfFiberPartsBody)
+  selfFiberPartsBody.querySelectorAll = (sel, ...rest) => {
+    fiberPartsSelectors.push(sel)
+    return origFiberBodyQsa(sel, ...rest)
+  }
+  selfFiberPartsLine.__reactFiber$test = {
+    memoizedProps: {
+      message: {
+        id: 'm-parts-1',
+        user: { userLogin: 'viewer_e' },
+        messageParts: [{ type: 4, content: { recipient: 'derek3710', currentUserMentionRelation: 1 } }],
+      },
+    },
+  }
   const selfOwnLine = makeChatLine({ user: 'derek3710', text: 'self ping @derek3710' })
-  for (const el of [selfMentionDomLine, selfDisplayLine, falsePrefixLine, selfTargetPriorityLine, selfReplyLine, selfOwnLine]) {
+  for (const el of [selfMentionDomLine, selfDisplayLine, falsePrefixLine, selfTargetPriorityLine, selfReplyLine, selfFiberPartsLine, selfOwnLine]) {
     scroller.appendChild(el)
   }
+  cookieReads = 0
   for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(cookieReads, 1)
+  assert.equal(fiberPartsSelectors.some((sel) => sel.includes('mention-fragment') || sel.includes('chat-message-mention')), false)
+  assert.equal(selfFiberPartsLine.classList.contains('ttc-self-mention-line'), true)
   assert.equal(selfMentionDomLine.classList.contains('ttc-self-mention-line'), true)
   assert.equal(selfMentionDomLine.classList.contains('ttc-vod-mention-line'), false)
   assert.equal(selfDisplayLine.classList.contains('ttc-self-mention-line'), true)
@@ -2057,6 +2091,32 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(selfTargetPriorityLine.classList.contains('ttc-vod-target-line'), false)
   assert.equal(selfReplyLine.classList.contains('ttc-self-mention-line'), true)
   assert.equal(selfOwnLine.classList.contains('ttc-self-mention-line'), false)
+
+  // Second sync invalidates cookie cache TTL and reads document.cookie once again
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(cookieReads, 2)
+
+  // Switching or clearing React fiber currentUserLogin updates/clears fiberSelfUserLogin
+  doc.cookie = ''
+  const switchedUserLine = makeChatLine({ user: 'viewer_f', text: 'hi @second_user' })
+  switchedUserLine.__reactFiber$test = {
+    memoizedProps: {
+      currentUserLogin: 'second_user',
+      currentUserDisplayName: 'Second User',
+      message: { id: 'm-switch-1', user: { userLogin: 'viewer_f' } },
+    },
+  }
+  scroller.appendChild(switchedUserLine)
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(switchedUserLine.classList.contains('ttc-self-mention-line'), true)
+
+  switchedUserLine.__reactFiber$test.memoizedProps.currentUserLogin = ''
+  switchedUserLine.__reactFiber$test.memoizedProps.currentUserDisplayName = ''
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(switchedUserLine.classList.contains('ttc-self-mention-line'), false)
+
+  doc.cookie = 'twilight-user=' + encodeURIComponent(JSON.stringify({ login: 'derek3710', displayName: '大顆洋蔥' }))
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
 
   sortCalls.length = 0
   extCfg = { ...extCfg, chatEnabled: false }

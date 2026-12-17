@@ -76,6 +76,8 @@
   let fiberSelfUserLogin = ''
   let fiberSelfUserDisplayName = ''
   let cachedSelfCookieRaw = null
+  let cachedSelfCookieAt = 0
+  const SELF_COOKIE_TTL_MS = 10_000
   let cachedSelfCookieIdentity = { login: '', displayName: '' }
   let cachedSelfPatternKey = ''
   let cachedSelfLoginRe = null
@@ -1601,14 +1603,20 @@
     try {
       if (!fiber) return null
       let current = fiber
+      let sawSelfLogin = false
+      let sawSelfDisplay = false
       for (let step = 0; step < 20 && current; step++) {
         const props = current.memoizedProps
         if (props && typeof props === 'object') {
-          if (!fiberSelfUserLogin && typeof props.currentUserLogin === 'string') {
-            fiberSelfUserLogin = normalizeLogin(props.currentUserLogin)
+          if (!sawSelfLogin && 'currentUserLogin' in props) {
+            sawSelfLogin = true
+            fiberSelfUserLogin = typeof props.currentUserLogin === 'string' ? normalizeLogin(props.currentUserLogin) : ''
           }
-          if (!fiberSelfUserDisplayName && typeof props.currentUserDisplayName === 'string') {
-            fiberSelfUserDisplayName = props.currentUserDisplayName.replace(/\s+/g, ' ').trim().toLowerCase()
+          if (!sawSelfDisplay && 'currentUserDisplayName' in props) {
+            sawSelfDisplay = true
+            fiberSelfUserDisplayName = typeof props.currentUserDisplayName === 'string'
+              ? props.currentUserDisplayName.replace(/\s+/g, ' ').trim().toLowerCase()
+              : ''
           }
         }
         const message = props?.message || props?.msg
@@ -1815,9 +1823,11 @@
   }
 
   const getLineMessageBody = (line, authorContainer) => {
+    const direct = $(BODY_SELECTOR, line)
+    if (direct) return direct
     const contentParent = $('[data-a-target="chat-message-text"], .text-fragment, .chat-line__message--emote-button, [data-a-target="chat-message-mention"], .mention-fragment', line)?.parentElement ||
       $('.video-chat__message', line)?.lastElementChild
-    return $(BODY_SELECTOR, line) || (contentParent && contentParent !== authorContainer ? contentParent : null)
+    return contentParent && contentParent !== authorContainer ? contentParent : null
   }
 
   const getLineMessageId = (line, user = '', fiber = getReactFiber(line)) => {
@@ -1886,24 +1896,32 @@
     if (vodLine) {
       for (const raw of vodMeta?.mentions || []) pushVodMention(mentions, seenMentions, raw)
     }
-    if (Array.isArray(fiberMsg?.messageParts)) {
+    const hasFiberParts = Array.isArray(fiberMsg?.messageParts)
+    if (hasFiberParts) {
       for (const part of fiberMsg.messageParts) {
         if (part?.type !== 4) continue
         if (typeof part.content?.recipient === 'string') pushVodMention(mentions, seenMentions, part.content.recipient)
         if (part.content?.currentUserMentionRelation === 1) mentionsSelf = true
       }
+    } else if (body.children?.length) {
+      for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
     }
-    for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
     return { user, moderator, broadcaster, vip, verified, reply, author, body, badges, id,
       vodOffset: vodMeta ? vodMeta.vodOffset : null,
       broadcastAt: vodMeta ? vodMeta.broadcastAt : null,
       mentions,
-      mentionsSelf }
+      mentionsSelf,
+      hasFiberParts }
   }
 
   const escapeRegex = str => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
   const readSelfCookieIdentity = () => {
+    const now = Date.now()
+    if (cachedSelfCookieAt && now - cachedSelfCookieAt < SELF_COOKIE_TTL_MS) {
+      return cachedSelfCookieIdentity
+    }
+    cachedSelfCookieAt = now
     const rawCookie = String(document.cookie || '')
     if (rawCookie === cachedSelfCookieRaw) return cachedSelfCookieIdentity
     cachedSelfCookieRaw = rawCookie
@@ -1990,7 +2008,7 @@
     const self = getSelfIdentity()
     if (self.login && message.user === self.login) return false
     if (message.mentionsSelf) return true
-    if (message.body && $('.mention-fragment--recipient', message.body)) return true
+    if (!message.hasFiberParts && message.body?.children?.length && $('.mention-fragment--recipient', message.body)) return true
     if (message.mentions?.length && (self.login || self.displayName)) {
       for (const raw of message.mentions) {
         const clean = String(raw || '').replace(/^@/, '').trim().toLowerCase()
@@ -2055,6 +2073,7 @@
   }
 
   onIrcSelfUserChange = () => {
+    if (!isChatEnabled()) return
     if (mounted?.history && mounted.scroller?.isConnected) {
       syncVodMentionHighlights(mounted.scroller, mounted.history)
     }
@@ -5653,6 +5672,7 @@
   }
 
   const syncSettings = () => {
+    cachedSelfCookieAt = 0
     globalSettings = defaultSettings()
     if (!histories.size) {
       globalSettings = loadSettings()
@@ -5798,10 +5818,11 @@
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line:hover { background: rgba(245, 158, 11, 0.24); background: color-mix(in srgb, #f59e0b 24%, transparent); }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.14)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 14%, transparent); box-shadow: inset 3px 0 0 var(--color-text-link, #9147ff); border-radius: 4px; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line:hover { background: var(--color-background-button-text-active, rgba(145, 71, 255, 0.22)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 22%, transparent); }
-      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line .mention-fragment { color: var(--color-text-link, #bf94ff); font-weight: 600; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line .mention-fragment:not(.mention-fragment--recipient):not(.mention-fragment--sender) { color: var(--color-text-link, #bf94ff); font-weight: 600; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line { background: rgba(244, 63, 94, 0.18); background: color-mix(in srgb, #f43f5e 18%, transparent); box-shadow: inset 3px 0 0 #f43f5e; border-radius: 4px; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line:hover { background: rgba(244, 63, 94, 0.26); background: color-mix(in srgb, #f43f5e 26%, transparent); }
-      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line .mention-fragment { color: #fda4af; font-weight: 700; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line .mention-fragment:not(.mention-fragment--recipient):not(.mention-fragment--sender) { color: #fda4af; font-weight: 700; }
+      .tw-root--theme-light :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line .mention-fragment:not(.mention-fragment--recipient):not(.mention-fragment--sender) { color: #be123c; }
       @media (prefers-contrast: more) {
         .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: #ffffff; --ttc-scrollbar-track: #000000; }
         .ttc-toggle:focus-visible, .ttc-panel button:focus-visible, .ttc-panel input:focus-visible, .ttc-replies-toggle:focus-visible { outline: 2px solid currentColor; }
@@ -6085,6 +6106,7 @@
         }
       } else {
         if (!isChatEnabled()) return
+        cachedSelfCookieAt = 0
         pruneHistories()
         if (mounted) {
           syncCommunityWatch(mounted)
