@@ -30,6 +30,13 @@ function createFakeTimers() {
     clearInterval: (id) => {
       timers.delete(id)
     },
+    runTimeouts: (predicate = () => true) => {
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.interval || !predicate(entry)) continue
+        timers.delete(id)
+        entry.fn()
+      }
+    },
     count: () => timers.size,
   }
 }
@@ -229,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.11')
+  assert.equal(manifest.version, '1.0.12')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1549,7 +1556,10 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
   assert.match(styleEl.textContent, /\.ttc-virtual-pin-link:hover\s*\{[^}]*background:\s*transparent;/)
-  assert.match(styleEl.textContent, /\.ttc-virtual-pin-status\s*\{[^}]*justify-content:\s*flex-start;[^}]*min-width:/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-name\s*\{[^}]*--ttc-vpin-name-font/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-status\s*\{[^}]*justify-content:\s*flex-start;[^}]*min-width:[^}]*--ttc-vpin-status-font/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip\s*\{[^}]*pointer-events:\s*auto;/)
+  assert.match(styleEl.textContent, /\.ttc-virtual-pin-tooltip::before\s*\{/)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
 
@@ -1834,16 +1844,36 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(vLive.classList.contains('ttc-virtual-pin-item'), true)
   assert.equal(vOff.classList.contains('ttc-virtual-pin-item'), true)
   assert.equal(vLive.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_live_pin')
-  assert.equal(vOff.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_offline_pin/videos?filter=all')
+  assert.equal(vOff.querySelector('.ttc-virtual-pin-link').getAttribute('href'), '/old_offline_pin')
 
-  // Offline virtual card shows '檢視所有近期影片' tooltip on hover/leave while live card does not
+  // Offline virtual card shows hoverable/clickable '檢視所有近期影片' link popover, while live card does not
   vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
   const vPinTip = doc.querySelector('.ttc-virtual-pin-tooltip')
   assert.ok(vPinTip)
+  assert.equal(vPinTip.tagName.toUpperCase(), 'A')
+  assert.equal(vPinTip.getAttribute('href'), '/old_offline_pin/videos?filter=all')
   assert.equal(vPinTip.textContent, '檢視所有近期影片')
   assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+
+  // Moving pointer from offline row to popover cancels hide timer and keeps popover open
   vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseleave' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+  vPinTip.dispatchEvent({ type: 'mouseenter' })
+  fakeTimers.runTimeouts((entry) => entry.delay === 150)
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+
+  // Leaving popover hides it after the grace delay
+  vPinTip.dispatchEvent({ type: 'mouseleave' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+  fakeTimers.runTimeouts((entry) => entry.delay === 150)
   assert.equal(vPinTip.getAttribute('data-visible'), 'false')
+
+  // Clicking popover hides it immediately
+  vOff.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'true')
+  vPinTip.dispatchEvent({ type: 'click' })
+  assert.equal(vPinTip.getAttribute('data-visible'), 'false')
+
   vLive.querySelector('.ttc-virtual-pin-link').dispatchEvent({ type: 'mouseenter' })
   assert.equal(vPinTip.getAttribute('data-visible'), 'false')
   assert.ok(Number(vLive.style.order) < Number(liveOtherRow.style.order), 'virtual live pinned stays ahead of unpinned live')
