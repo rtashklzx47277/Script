@@ -73,6 +73,13 @@
   const ircFilteredEvents = new WeakMap()
   const activeIrcSockets = new Set()
   let ircCurrentUser = ''
+  let fiberSelfUserLogin = ''
+  let fiberSelfUserDisplayName = ''
+  let cachedSelfCookieRaw = null
+  let cachedSelfCookieIdentity = { login: '', displayName: '' }
+  let cachedSelfPatternKey = ''
+  let cachedSelfLoginRe = null
+  let cachedSelfDisplayRe = null
   const gqlSessionHeaders = {
     clientId: GQL_CLIENT_ID,
     integrity: '',
@@ -86,6 +93,7 @@
   let notifyCommunityIntegrityReady = () => {}
   let onIrcMembershipEvent = () => {}
   let onIrcMessageDelete = () => {}
+  let onIrcSelfUserChange = () => {}
   let hasActiveWatchUsers = () => false
   const viewDates = new WeakMap()
   const rowAnchorKeys = new WeakMap()
@@ -395,7 +403,10 @@
       const welcomeMatch = IRC_WELCOME_LINE.exec(line)
       if (welcomeMatch) {
         const selfLogin = String(welcomeMatch[1] || '').trim().toLowerCase()
-        if (/^[a-z0-9_]{1,25}$/.test(selfLogin)) ircCurrentUser = selfLogin
+        if (/^[a-z0-9_]{1,25}$/.test(selfLogin) && selfLogin !== ircCurrentUser) {
+          ircCurrentUser = selfLogin
+          onIrcSelfUserChange()
+        }
         kept.push(line)
         continue
       }
@@ -1591,7 +1602,16 @@
       if (!fiber) return null
       let current = fiber
       for (let step = 0; step < 20 && current; step++) {
-        const message = current.memoizedProps?.message || current.memoizedProps?.msg
+        const props = current.memoizedProps
+        if (props && typeof props === 'object') {
+          if (!fiberSelfUserLogin && typeof props.currentUserLogin === 'string') {
+            fiberSelfUserLogin = normalizeLogin(props.currentUserLogin)
+          }
+          if (!fiberSelfUserDisplayName && typeof props.currentUserDisplayName === 'string') {
+            fiberSelfUserDisplayName = props.currentUserDisplayName.replace(/\s+/g, ' ').trim().toLowerCase()
+          }
+        }
+        const message = props?.message || props?.msg
         if (message && typeof message === 'object') {
           const fiberUser = String(message.user?.userLogin || message.user?.login || '').toLowerCase()
           if (expectedUser && fiberUser && fiberUser !== expectedUser) {
@@ -1862,14 +1882,80 @@
     }
     const mentions = []
     const seenMentions = new Set()
+    let mentionsSelf = false
     if (vodLine) {
       for (const raw of vodMeta?.mentions || []) pushVodMention(mentions, seenMentions, raw)
+    }
+    if (Array.isArray(fiberMsg?.messageParts)) {
+      for (const part of fiberMsg.messageParts) {
+        if (part?.type !== 4) continue
+        if (typeof part.content?.recipient === 'string') pushVodMention(mentions, seenMentions, part.content.recipient)
+        if (part.content?.currentUserMentionRelation === 1) mentionsSelf = true
+      }
     }
     for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
     return { user, moderator, broadcaster, vip, verified, reply, author, body, badges, id,
       vodOffset: vodMeta ? vodMeta.vodOffset : null,
       broadcastAt: vodMeta ? vodMeta.broadcastAt : null,
-      mentions }
+      mentions,
+      mentionsSelf }
+  }
+
+  const escapeRegex = str => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+  const readSelfCookieIdentity = () => {
+    const rawCookie = String(document.cookie || '')
+    if (rawCookie === cachedSelfCookieRaw) return cachedSelfCookieIdentity
+    cachedSelfCookieRaw = rawCookie
+    let login = ''
+    let displayName = ''
+    if (rawCookie) {
+      for (const part of rawCookie.split(';')) {
+        const idx = part.indexOf('=')
+        if (idx === -1) continue
+        const k = part.slice(0, idx).trim()
+        const v = part.slice(idx + 1).trim()
+        if (k === 'twilight-user') {
+          try {
+            const parsed = JSON.parse(decodeURIComponent(v))
+            if (!login && parsed?.login) login = normalizeLogin(parsed.login)
+            if (!displayName && typeof parsed?.displayName === 'string') {
+              displayName = parsed.displayName.replace(/\s+/g, ' ').trim().toLowerCase()
+            }
+          } catch (_) {}
+        } else if (k === 'name' && !login) {
+          try { login = normalizeLogin(decodeURIComponent(v)) } catch (_) { login = normalizeLogin(v) }
+        }
+      }
+    }
+    cachedSelfCookieIdentity = { login, displayName }
+    return cachedSelfCookieIdentity
+  }
+
+  const getSelfIdentity = () => {
+    const cookieSelf = readSelfCookieIdentity()
+    return {
+      login: cookieSelf.login || fiberSelfUserLogin || ircCurrentUser || '',
+      displayName: cookieSelf.displayName || fiberSelfUserDisplayName || '',
+    }
+  }
+
+  const getSelfMentionPatterns = self => {
+    const key = `${self.login}|${self.displayName}`
+    if (key === cachedSelfPatternKey) {
+      return { loginRe: cachedSelfLoginRe, displayRe: cachedSelfDisplayRe }
+    }
+    cachedSelfPatternKey = key
+    cachedSelfLoginRe = self.login
+      ? new RegExp(`(?<![a-z0-9_])@${escapeRegex(self.login)}(?![a-z0-9_])`, 'i')
+      : null
+    cachedSelfDisplayRe = self.displayName && self.displayName !== self.login
+      ? new RegExp(
+        `(?:^|[\\s\\u3000([{「『【（,.:;!?，。！？、：；])@${escapeRegex(self.displayName)}(?=$|[\\s\\u3000)\\]}」』】）,.:;!?~～，。！？、：；])`,
+        'i'
+      )
+      : null
+    return { loginRe: cachedSelfLoginRe, displayRe: cachedSelfDisplayRe }
   }
 
   const resolveMentionUser = (mentionText, history) => {
@@ -1899,25 +1985,60 @@
     }, history.settings)
   }
 
-  const VOD_HIGHLIGHT_CLASSES = ['ttc-vod-target-line', 'ttc-vod-mention-line']
+  const isSelfMentioned = (line, message, history) => {
+    if (!line || !message) return false
+    const self = getSelfIdentity()
+    if (self.login && message.user === self.login) return false
+    if (message.mentionsSelf) return true
+    if (message.body && $('.mention-fragment--recipient', message.body)) return true
+    if (message.mentions?.length && (self.login || self.displayName)) {
+      for (const raw of message.mentions) {
+        const clean = String(raw || '').replace(/^@/, '').trim().toLowerCase()
+        if (!clean) continue
+        if (self.login && (clean === self.login || resolveMentionUser(raw, history) === self.login)) return true
+        if (self.displayName && clean === self.displayName) return true
+      }
+    }
+    if (message.reply) {
+      if (self.login && message.reply.parentUser === self.login) return true
+      if (self.displayName && message.reply.parentDisplayName &&
+        message.reply.parentDisplayName.replace(/\s+/g, ' ').trim().toLowerCase() === self.displayName) {
+        return true
+      }
+    }
+    if (self.login || self.displayName) {
+      const bodyText = String(message.body?.textContent || '')
+      if (bodyText.includes('@')) {
+        const { loginRe, displayRe } = getSelfMentionPatterns(self)
+        if ((loginRe && loginRe.test(bodyText)) || (displayRe && displayRe.test(bodyText))) return true
+      }
+    }
+    return false
+  }
+
+  const VOD_HIGHLIGHT_CLASSES = ['ttc-vod-target-line', 'ttc-vod-mention-line', 'ttc-self-mention-line']
 
   const applyVodMentionHighlight = (line, message, owner, history, skipPanelCheck = false) => {
     if (!line?.classList) return false
     const nativeLine = isVodNativeLine(line, history, skipPanelCheck) && Boolean(history?.settings)
     const isTarget = Boolean(nativeLine && message && matchesTarget(message, history.settings))
     const notExcluded = Boolean(message && !getLoginSet(history.settings.excludedUsers).has(message.user))
+    const isSelfMention = Boolean(nativeLine && message && notExcluded && isSelfMentioned(line, message, history))
     const mentionsTarget = Boolean(
+      !isSelfMention &&
       message?.mentions?.length &&
       message.mentions.some(mentionText => matchesVodMentionTarget(mentionText, message.user, owner, history))
     )
     const repliesTarget = Boolean(
+      !isSelfMention &&
       !history?.channel?.startsWith('vod:') &&
       matchesReplyTarget(message?.reply, history?.settings)
     )
-    const isMention = Boolean(nativeLine && !isTarget && notExcluded && (mentionsTarget || repliesTarget))
-    line.classList.toggle('ttc-vod-target-line', isTarget)
-    line.classList.toggle('ttc-vod-mention-line', isMention)
-    return isTarget || isMention
+    const isMention = Boolean(nativeLine && !isSelfMention && !isTarget && notExcluded && (mentionsTarget || repliesTarget))
+    line.classList.toggle('ttc-self-mention-line', isSelfMention)
+    line.classList.toggle('ttc-vod-target-line', isTarget && !isSelfMention)
+    line.classList.toggle('ttc-vod-mention-line', isMention && !isSelfMention)
+    return isSelfMention || isTarget || isMention
   }
 
   const syncVodMentionHighlights = (root, history) => {
@@ -1930,6 +2051,12 @@
       const message = readMessage(line, owner, history, isVod)
       if (message) applyVodMentionHighlight(line, message, owner, history, true)
       else for (const cls of VOD_HIGHLIGHT_CLASSES) line.classList?.remove(cls)
+    }
+  }
+
+  onIrcSelfUserChange = () => {
+    if (mounted?.history && mounted.scroller?.isConnected) {
+      syncVodMentionHighlights(mounted.scroller, mounted.history)
     }
   }
 
@@ -5672,11 +5799,15 @@
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { background: var(--color-background-button-text-hover, rgba(145, 71, 255, 0.14)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 14%, transparent); box-shadow: inset 3px 0 0 var(--color-text-link, #9147ff); border-radius: 4px; }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line:hover { background: var(--color-background-button-text-active, rgba(145, 71, 255, 0.22)); background: color-mix(in srgb, var(--color-text-link, #9147ff) 22%, transparent); }
       :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line .mention-fragment { color: var(--color-text-link, #bf94ff); font-weight: 600; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line { background: rgba(244, 63, 94, 0.18); background: color-mix(in srgb, #f43f5e 18%, transparent); box-shadow: inset 3px 0 0 #f43f5e; border-radius: 4px; }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line:hover { background: rgba(244, 63, 94, 0.26); background: color-mix(in srgb, #f43f5e 26%, transparent); }
+      :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line .mention-fragment { color: #fda4af; font-weight: 700; }
       @media (prefers-contrast: more) {
         .ttc-list, .ttc-target-list, .ttc-managing > .ttc-toolbar { --ttc-scrollbar-thumb: #ffffff; --ttc-scrollbar-track: #000000; }
         .ttc-toggle:focus-visible, .ttc-panel button:focus-visible, .ttc-panel input:focus-visible, .ttc-replies-toggle:focus-visible { outline: 2px solid currentColor; }
         :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-target-line { outline: 2px solid currentColor; outline-offset: -2px; box-shadow: inset 4px 0 0 #f59e0b; }
         :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-vod-mention-line { outline: 1px solid currentColor; outline-offset: -1px; box-shadow: inset 4px 0 0 currentColor; }
+        :is(.video-chat, .stream-chat) :is(.vod-message, .chat-line__message, [data-a-target="chat-line-message"], [data-test-selector="message-layout"]).ttc-self-mention-line { outline: 2px solid currentColor; outline-offset: -2px; box-shadow: inset 4px 0 0 #f43f5e; }
       }
       .ttc-list { flex: 1; min-height: 0; overflow: auto; padding: 2px 0; }
       .ttc-message { padding: 6px 10px; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.07)); overflow-wrap: anywhere; line-height: 1.55; content-visibility: auto; contain-intrinsic-size: auto none auto 32px; }

@@ -236,7 +236,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.15')
+  assert.equal(manifest.version, '1.0.16')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -1583,6 +1583,7 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.match(styleEl.textContent, /\.ttc-roles\s*\{[^}]*flex-wrap:\s*nowrap;/)
   assert.match(styleEl.textContent, /\.ttc-panel \.ttc-watch-refresh\s*\{[^}]*min-block-size:\s*22px;/)
   assert.match(styleEl.textContent, /\.ttc-pin-streamer-btn\s*\{/)
+  assert.match(styleEl.textContent, /\.ttc-self-mention-line\s*\{[^}]*#f43f5e/)
   assert.equal(styleEl.textContent.includes('.ttc-virtual-pin-'), false)
   assert.equal(styleEl.textContent.includes('.ttc-toggle[data-watch-online="true"]'), false)
   assert.equal(styleEl.textContent.includes('ttc-watch-pulse'), false)
@@ -2024,6 +2025,39 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(fiberNoReplyLine.classList.contains('ttc-vod-mention-line'), false)
   assert.equal(domReplyLine.classList.contains('ttc-vod-mention-line'), true)
 
+  // Self-mention highlight matches logged-in user @login, @displayName, reply-to-self, and takes priority over target highlight
+  doc.cookie = 'twilight-user=' + encodeURIComponent(JSON.stringify({ login: 'derek3710', displayName: '大顆洋蔥' }))
+  const selfMentionDomLine = makeChatLine({ user: 'viewer_a', text: '' })
+  const selfMentionFrag = selfMentionDomLine.querySelector('[data-a-target="chat-line-message-body"]').appendChild(doc.createElement('span'))
+  selfMentionFrag.className = 'mention-fragment'
+  selfMentionFrag.textContent = '@derek3710'
+  const selfDisplayLine = makeChatLine({ user: 'viewer_b', text: '哈囉 @大顆洋蔥，早安' })
+  const falsePrefixLine = makeChatLine({ user: 'viewer_c', text: '我要喝 @大顆洋蔥湯' })
+  const selfTargetPriorityLine = makeChatLine({ user: 'synced_cloud_user', text: 'yo @derek3710' })
+  const selfReplyLine = makeChatLine({ user: 'viewer_d', text: '收到' })
+  selfReplyLine.__reactFiber$test = {
+    memoizedProps: {
+      message: {
+        id: 'r-self-1',
+        user: { userLogin: 'viewer_d' },
+        reply: { parentMsgId: 'p-self', parentUserLogin: 'derek3710', parentDisplayName: '大顆洋蔥', parentMessageBody: 'hi' },
+      },
+    },
+  }
+  const selfOwnLine = makeChatLine({ user: 'derek3710', text: 'self ping @derek3710' })
+  for (const el of [selfMentionDomLine, selfDisplayLine, falsePrefixLine, selfTargetPriorityLine, selfReplyLine, selfOwnLine]) {
+    scroller.appendChild(el)
+  }
+  for (const fn of syncListeners) fn({ changedKeys: ['chatSettings'] })
+  assert.equal(selfMentionDomLine.classList.contains('ttc-self-mention-line'), true)
+  assert.equal(selfMentionDomLine.classList.contains('ttc-vod-mention-line'), false)
+  assert.equal(selfDisplayLine.classList.contains('ttc-self-mention-line'), true)
+  assert.equal(falsePrefixLine.classList.contains('ttc-self-mention-line'), false)
+  assert.equal(selfTargetPriorityLine.classList.contains('ttc-self-mention-line'), true)
+  assert.equal(selfTargetPriorityLine.classList.contains('ttc-vod-target-line'), false)
+  assert.equal(selfReplyLine.classList.contains('ttc-self-mention-line'), true)
+  assert.equal(selfOwnLine.classList.contains('ttc-self-mention-line'), false)
+
   sortCalls.length = 0
   extCfg = { ...extCfg, chatEnabled: false }
   for (const fn of cfgListeners) fn(extCfg)
@@ -2031,6 +2065,8 @@ test('chat-tweaks gates hooks on chatEnabled, syncs storage, and updates watch s
   assert.equal(styleEl.disabled, true)
   assert.equal(doc.querySelector('.ttc-fav-emotes'), null)
   assert.equal(doc.querySelector('.ttc-pin-streamer-btn'), null)
+  assert.equal(selfMentionDomLine.classList.contains('ttc-self-mention-line'), false)
+  assert.equal(selfDisplayLine.classList.contains('ttc-self-mention-line'), false)
   assert.equal(personalSectionInst.props.initialDisplayAmount, 5)
   assert.equal(personalSectionInst.render, origPersonalRender)
   assert.equal(personalSectionInst.props.sort.type, 'viewers_desc')
