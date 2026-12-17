@@ -177,7 +177,7 @@ function boot({ saved, savedProfiles, storage: customStorage, blocked = false, t
     Node: { ELEMENT_NODE: 1 }, HTMLElement: Element, AbortController,
     getComputedStyle: element => ({ color: element.style.color || 'white',
       backgroundColor: element.style.backgroundColor || 'rgba(0, 0, 0, 0)', display: 'block', visibility: 'visible' }),
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { constructor(cb) { this.cb = cb } observe() {} disconnect() {} },
     localStorage: {
       getItem(key) { if (blocked) throw Error('Blocked'); return storage.get(key) || null },
       setItem(key, value) { if (blocked) throw Error('Blocked'); storage.set(key, value) },
@@ -197,7 +197,7 @@ function boot({ saved, savedProfiles, storage: customStorage, blocked = false, t
       readMessage, matchesFilter, captureLine, captureTree, captureMutations, renderMessages, changeTargetUsers,
       SC_COLOR_TIERS, SUPPORT_FILTER_KEY, loadSupportFilter, saveSupportFilter,
       classifySupportColors, getRecordColorTier, matchesSupportFilter, updateSupportFilterUI,
-      TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS, applyNativeTargetHighlight, syncNativeTargetHighlights, clearNativeTargetHighlights,
+      TARGET_HIGHLIGHT_CLASS, TARGET_HOST_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS, applyNativeTargetHighlight, syncNativeTargetHighlights, clearNativeTargetHighlights,
       syncNativeStickyTarget, scheduleNativeStickySync,
       scheduleMessageRender, releaseMessageViews, handleMessageVisibility,
       archiveTree, restoreTree, archiveRecord, restoreRecord, restoreHistory, flushHistory, pruneHistories, pruneArchive,
@@ -3011,6 +3011,7 @@ test('YouTube native target highlight: matches roles, handles, UCIDs, replay, su
   assert.match(stylesText, /#item-scroller:has\(#items > \.ytcf-target-line\)\s*\{\s*scroll-padding-top:\s*var\(--ytcf-sticky-offset,\s*48px\);\s*\}/)
   assert.match(stylesText, /#item-scroller #item-offset\s*\{[\s\S]*overflow:\s*clip\s*!important;/)
   assert.match(stylesText, /#item-scroller #items\s*\{\s*overflow:\s*visible\s*!important;\s*\}/)
+  assert.match(stylesText, /#item-scroller #items:has\(> \.ytcf-target-line\),\s*#item-scroller\.ytcf-has-targets #items\s*\{[\s\S]*transform:\s*none\s*!important;[\s\S]*transition:\s*none\s*!important;[\s\S]*will-change:\s*auto\s*!important;/)
   assert.match(stylesText, /#item-scroller #items > :is\([^)]+\)\.ytcf-target-line\b[\s\S]*position:\s*sticky\s*!important;[\s\S]*top:\s*0\s*!important;[\s\S]*z-index:\s*2;[\s\S]*color-mix\(in oklab, var\(--ytcf-target-highlight-color, #f59e0b\) var\(--ytcf-target-bg-mix\), var\(--yt-live-chat-background-color, #fff\)\)/)
   assert.match(stylesText, /#item-scroller #items > :is\([^)]+\)\.ytcf-target-line\.ytcf-target-unsticky\s*\{[\s\S]*position:\s*relative\s*!important;[\s\S]*top:\s*auto\s*!important;/)
   assert.match(stylesText, /#item-scroller #items > :is\([^)]+\)\.ytcf-target-line\.ytcf-target-stuck\s*\{[\s\S]*--ytcf-target-stuck-shadow:/)
@@ -3344,6 +3345,7 @@ test('YouTube native target sticky: sticks latest target (including SC/membershi
   assert.equal(targetC.line.classList.contains('ytcf-target-line'), true)
   assert.equal(targetA.line.classList.contains('ytcf-target-stuck'), false)
   assert.equal(targetA.line.classList.contains('ytcf-target-unsticky'), false)
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), true)
   assert.equal(scroller.style['--ytcf-sticky-offset'], undefined)
 
   // Scrolling down: A becomes stuck at top, offset = 36px; B and C stay in flow.
@@ -3393,6 +3395,7 @@ test('YouTube native target sticky: sticks latest target (including SC/membershi
   assert.equal(scroller.style['--ytcf-sticky-offset'], '54px')
 
   state.updateSettings({ ...state.history.settings, excludedUsers: ['@alice'] })
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), false)
   for (const item of [targetA, targetB, targetC]) {
     assert.equal(item.line.classList.contains('ytcf-target-line'), false)
     assert.equal(item.line.classList.contains('ytcf-target-stuck'), false)
@@ -3402,6 +3405,7 @@ test('YouTube native target sticky: sticks latest target (including SC/membershi
 
   // Re-include @alice and test hidden/unmeasured scroller clears stuck state & offset.
   state.updateSettings({ ...state.history.settings, excludedUsers: [] })
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), true)
   assert.equal(targetC.line.classList.contains('ytcf-target-stuck'), true)
   assert.equal(scroller.style['--ytcf-sticky-offset'], '54px')
   scrollerHeight = 0
@@ -3422,16 +3426,23 @@ test('YouTube native target sticky: sticks latest target (including SC/membershi
   assert.equal(targetC.line.classList.contains('ytcf-target-stuck'), true)
   assert.equal(scroller.style['--ytcf-sticky-offset'], '54px')
 
-  // Active smooth-scroll transform on #items queues follow-up rAF until transform settles to 0.
+  // Transform on #items is neutralized by CSS while targets exist: no transform-chasing rAF loop,
+  // style-only mutations on #items do not trigger sticky resync, while new message nodes do.
   items.style.transform = 'translateY(24px)'
   env.api.syncNativeStickyTarget(state)
+  assert.equal(env.frames.size, 0)
+  state.observer.cb([{ type: 'attributes', target: items, attributeName: 'style', addedNodes: [] }])
+  assert.equal(env.frames.size, 0)
+  const newPlain = env.message('@viewer', 'new message', '', 'sticky-plain-2')
+  items.appendChild(newPlain.line)
+  state.observer.cb([{ type: 'childList', target: items, addedNodes: [newPlain.line] }])
   assert.equal(env.frames.size, 1)
-  items.style.transform = 'translateY(0px)'
   env.flushFrames()
   assert.equal(env.frames.size, 0)
 
-  // Unmount removes all target/sticky classes and --ytcf-sticky-offset.
+  // Unmount removes all target/sticky classes, ytcf-has-targets, and --ytcf-sticky-offset.
   env.api.unmount()
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), false)
   for (const item of [targetA, targetB, targetC]) {
     assert.equal(item.line.classList.contains('ytcf-target-line'), false)
     assert.equal(item.line.classList.contains('ytcf-target-stuck'), false)

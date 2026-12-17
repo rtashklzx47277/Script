@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        YouTube Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.8.21
+// @version     0.8.22
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/YouTubeLiveChatTweaks.user.js
 // @description 提供 YouTube 聊天室用戶資訊卡、獨立 SC／會員事件紀錄與類型顏色篩選、全域角色與帳號包含／排除篩選、原生聊天室篩選目標不透明底色高亮並固定於頂部、表情複製、重新載入、斷線自動恢復與自動跟隨。
@@ -2623,9 +2623,9 @@
       )
 
     const TARGET_HIGHLIGHT_CLASS = 'ytcf-target-line'
+    const TARGET_HOST_CLASS = 'ytcf-has-targets'
     const TARGET_STUCK_CLASS = 'ytcf-target-stuck'
     const TARGET_UNSTICKY_CLASS = 'ytcf-target-unsticky'
-    const ZERO_TRANSFORM_RE = /^(?:none|translateY\(\s*0(?:px)?\s*\)|translate3d\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\))$/i
     const setCssVar = (node, name, value) => {
       if (!node?.style) return
       if (typeof node.style.setProperty === 'function') {
@@ -2662,10 +2662,13 @@
       if (!state?.scroller?.isConnected || !state?.items?.isConnected || state.history?.enabled) return
       const targets = $$(`.${TARGET_HIGHLIGHT_CLASS}`, state.items)
       if (!targets.length) {
+        state.scroller.classList.remove(TARGET_HOST_CLASS)
         state.hasNativeTargets = false
-        state.stickyTransformTicks = 0
         removeCssVar(state.scroller, '--ytcf-sticky-offset')
         return
+      }
+      if (!state.scroller.classList.contains(TARGET_HOST_CLASS)) {
+        state.scroller.classList.add(TARGET_HOST_CLASS)
       }
       state.hasNativeTargets = true
       const scrollerRect = state.scroller.getBoundingClientRect()
@@ -2673,7 +2676,6 @@
       if (!(scrollerHeight > 0)) {
         for (const line of targets) line.classList.remove(TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
         removeCssVar(state.scroller, '--ytcf-sticky-offset')
-        state.stickyTransformTicks = 0
         return
       }
       const scrollerTop = scrollerRect.top
@@ -2701,13 +2703,6 @@
         else removeCssVar(state.scroller, '--ytcf-sticky-offset')
       } else {
         removeCssVar(state.scroller, '--ytcf-sticky-offset')
-      }
-      const transform = String(state.items.style?.transform || '').trim()
-      if (transform && !ZERO_TRANSFORM_RE.test(transform) && (state.stickyTransformTicks || 0) < 30) {
-        state.stickyTransformTicks = (state.stickyTransformTicks || 0) + 1
-        scheduleNativeStickySync(state)
-      } else {
-        state.stickyTransformTicks = 0
       }
     }
 
@@ -2737,7 +2732,7 @@
 
     const clearNativeTargetHighlights = root => {
       if (!root) return
-      root.classList?.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
+      root.classList?.remove(TARGET_HOST_CLASS, TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
       for (const line of $$(`.${TARGET_HIGHLIGHT_CLASS}, .${TARGET_STUCK_CLASS}, .${TARGET_UNSTICKY_CLASS}`, root)) {
         line.classList.remove(TARGET_HIGHLIGHT_CLASS, TARGET_STUCK_CLASS, TARGET_UNSTICKY_CLASS)
       }
@@ -3845,16 +3840,7 @@
       captureTree(sourceItems, state.history)
       state.stickyController = new AbortController()
       scroller.addEventListener('scroll', () => {
-        if (mounted === state) {
-          state.stickyTransformTicks = 0
-          scheduleNativeStickySync(state)
-        }
-      }, { passive: true, signal: state.stickyController.signal })
-      sourceItems.addEventListener('transitionend', () => {
-        if (mounted === state) {
-          state.stickyTransformTicks = 0
-          scheduleNativeStickySync(state)
-        }
+        if (mounted === state) scheduleNativeStickySync(state)
       }, { passive: true, signal: state.stickyController.signal })
       if (typeof ResizeObserver === 'function') {
         state.stickyResizeObserver = new ResizeObserver(() => {
@@ -3865,8 +3851,9 @@
       state.observer = new MutationObserver(mutations => {
         if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
         if (captureMutations(mutations, state.history)) scheduleMessageRender(state)
-        if (!state.history.enabled && (state.hasNativeTargets || $(`.${TARGET_HIGHLIGHT_CLASS}`, sourceItems))) {
-          state.stickyTransformTicks = 0
+        const onlyItemsStyleMutation = mutations.length > 0 &&
+          mutations.every(m => m.type === 'attributes' && m.target === sourceItems)
+        if (!onlyItemsStyleMutation && !state.history.enabled && (state.hasNativeTargets || $(`.${TARGET_HIGHLIGHT_CLASS}`, sourceItems))) {
           scheduleNativeStickySync(state)
         }
       })
@@ -3980,6 +3967,12 @@
       }
       #item-scroller #items {
         overflow: visible !important;
+      }
+      #item-scroller #items:has(> .ytcf-target-line),
+      #item-scroller.ytcf-has-targets #items {
+        transform: none !important;
+        transition: none !important;
+        will-change: auto !important;
       }
       #item-scroller #items > :is(${NATIVE_MESSAGE_SELECTOR}).ytcf-target-line {
         --ytcf-target-highlight-accent: var(--ytcf-target-highlight-color, #f59e0b);

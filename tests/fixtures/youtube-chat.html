@@ -423,7 +423,14 @@
     const button = menu.appendChild(document.createElement('button'))
     button.setAttribute('aria-label', '訊息選項')
     button.textContent = '⋮'
-    items().appendChild(line)
+    const scroller = document.getElementById('item-scroller')
+    const list = items()
+    const nearBottom = scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48)
+    list.appendChild(line)
+    if (nearBottom && list.children.length > 4) {
+      list.style.transform = 'translateY(36px)'
+      requestAnimationFrame(() => { list.style.transform = 'translateY(0px)' })
+    }
     return line
   }
   function addMembershipEvent(kind) {
