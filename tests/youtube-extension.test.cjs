@@ -91,7 +91,7 @@ function createChromeMock({
   localInitial = {},
   sessionInitial = {},
   failSyncSet = false,
-  manifestVersion = '1.0.9',
+  manifestVersion = '1.0.10',
 } = {}) {
   const storageListeners = new Set()
   const messageListeners = new Set()
@@ -199,7 +199,7 @@ test('youtube-extension manifest, icons, and popup HTML satisfy MV3 and CSP rule
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.9')
+  assert.equal(manifest.version, '1.0.10')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2376,7 +2376,7 @@ test('youtube-extension popup hydrates settings, disables dependencies, locks du
   assert.equal(playerEnabled.disabled, false)
   assert.equal(resetBtn.disabled, false)
 
-  assert.equal(elements.get('ext-version').textContent, 'v1.0.9')
+  assert.equal(elements.get('ext-version').textContent, 'v1.0.10')
   assert.equal(rememberMusicVolume.checked, true)
   rememberMusicVolume.checked = false
   await rememberMusicVolume.dispatchEvent({ type: 'change' })
@@ -4670,6 +4670,7 @@ test('v1.0.7 performance regression: refresh fast path, chat timer sleep, settle
     addEventListener: () => {},
   }
   docRef = cDoc
+  const cObservers = []
   const cWin = {
     document: cDoc,
     location: { href: 'https://www.youtube.com/live_chat?v=perf13', origin: 'https://www.youtube.com', pathname: '/live_chat', search: '?v=perf13' },
@@ -4677,7 +4678,7 @@ test('v1.0.7 performance regression: refresh fast path, chat timer sleep, settle
       getItem: (k) => { lsReads.set(k, (lsReads.get(k) || 0) + 1); return null },
       setItem: () => {},
     },
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { constructor(cb) { this.cb = cb; cObservers.push(this) } observe(target, options) { this.target = target; this.options = options } disconnect() {} },
     AbortController,
     HTMLElement: El,
     Node: El,
@@ -4717,10 +4718,17 @@ test('v1.0.7 performance regression: refresh fast path, chat timer sleep, settle
   runScript('content/chat-tweaks.js', cWin)
   await flushMicrotasks()
 
-  // Drain rAFs queued by sticky transform; settled check must stop early (<= 6 reads, well below 30)
-  for (let i = 0; i < 40 && rafQueue.length; i++) rafQueue.shift()()
+  // CSS neutralizes #items transform while targets exist; draining startup rAFs must not loop on transform
+  const filterStyle = cHead.querySelector('#ytt-chat-filter-style')?.textContent || ''
+  assert.match(filterStyle, /#item-scroller #items:has\(> \.ytcf-target-line\),\s*#item-scroller\.ytcf-has-targets #items\s*\{[\s\S]*transform:\s*none\s*!important;[\s\S]*transition:\s*none\s*!important;[\s\S]*will-change:\s*auto\s*!important;/)
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), true)
+  for (let i = 0; i < 10 && rafQueue.length; i++) rafQueue.shift()()
   assert.equal(rafQueue.length, 0)
-  assert.ok(stickyRectReads > 0 && stickyRectReads <= 6, `Expected settled sticky sync to stop <= 6 reads, got ${stickyRectReads}`)
+  assert.ok(stickyRectReads > 0 && stickyRectReads <= 2, `Expected no transform-chasing sticky loop (<= 2 reads), got ${stickyRectReads}`)
+  const filterObserver = cObservers.find((o) => o.target === items && o.options?.attributes)
+  assert.ok(filterObserver)
+  filterObserver.cb([{ type: 'attributes', attributeName: 'style', target: items, addedNodes: [] }])
+  assert.equal(rafQueue.length, 0)
 
   // Healthy 1s polls skip getChannel()/localStorage and skip getComputedStyle on hidden #show-more
   const streamReadsBeforePoll = lsReads.get('youtube-live-chat-tweaks-streams-v1') || 0
@@ -4740,11 +4748,12 @@ test('v1.0.7 performance regression: refresh fast path, chat timer sleep, settle
     ['first msg', 'second msg']
   )
 
-  // Disabling chatEnabled stops all interval timers, and re-enabling restores them
+  // Disabling chatEnabled stops all interval timers and clears ytcf-has-targets, and re-enabling restores them
   assert.ok(cTimers.count() > 0)
   cExtCfg = { ...cExtCfg, chatEnabled: false }
   for (const fn of cCfgListeners) fn(cExtCfg)
   assert.equal(cTimers.count(), 0)
+  assert.equal(scroller.classList.contains('ytcf-has-targets'), false)
   cExtCfg = { ...cExtCfg, chatEnabled: true }
   for (const fn of cCfgListeners) fn(cExtCfg)
   assert.ok(cTimers.count() > 0)
