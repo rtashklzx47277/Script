@@ -1378,6 +1378,86 @@
       updateArchiveStatus(history)
     } finally { history.writePromise = null }
   }
+  const PROVISIONAL_MSG_ID_RE = /^\d{10,16}$/
+  const isProvisionalMessageId = id => PROVISIONAL_MSG_ID_RE.test(String(id || ''))
+  const PROVISIONAL_RECONCILE_WINDOW_MS = 30_000
+  const MAX_TRACKED_NONCES = 200
+
+  const rememberNonce = (history, nonce, record) => {
+    if (!history?.nonces || !nonce || !record) return
+    history.nonces.delete(nonce)
+    if (history.nonces.size >= MAX_TRACKED_NONCES) {
+      history.nonces.delete(history.nonces.keys().next().value)
+    }
+    history.nonces.set(nonce, record)
+  }
+
+  const findRecentProvisionalRecord = (history, user, fingerprint, rawFingerprint = fingerprint, now = Date.now()) => {
+    const msgs = history?.messages
+    if (!msgs?.length || !user || !fingerprint) return null
+    for (let i = msgs.length - 1, scanned = 0; i >= 0 && scanned < 60; i--, scanned++) {
+      const candidate = msgs[i]
+      if (!candidate?.retained) continue
+      if (now - candidate.createdAt > PROVISIONAL_RECONCILE_WINDOW_MS) break
+      if (candidate.user !== user || !isProvisionalMessageId(candidate.id)) continue
+      if (Math.abs(now - candidate.createdAt) <= PROVISIONAL_RECONCILE_WINDOW_MS &&
+        (candidate.fingerprint === fingerprint || candidate.fingerprint === rawFingerprint)) {
+        return candidate
+      }
+    }
+    return null
+  }
+
+  const promoteProvisionalRecord = (history, record, nextId) => {
+    if (!history || !record || !nextId || record.id === nextId) return false
+    if (record.id && !isProvisionalMessageId(record.id)) return false
+    const oldId = record.id
+    const oldStorageId = record.storageId
+    if (oldId && history.ids?.get(oldId) === record) history.ids.delete(oldId)
+    if (oldStorageId && history.byStorageId?.get(oldStorageId) === record) history.byStorageId.delete(oldStorageId)
+    if (oldStorageId && oldStorageId !== nextId) {
+      history.saveQueue?.delete(oldStorageId)
+      history.deleteQueue?.add(oldStorageId)
+    }
+    record.id = nextId
+    record.storageId = nextId
+    history.ids?.set(nextId, record)
+    history.byStorageId?.set(nextId, record)
+    if (record.renderedView) rowAnchorKeys.set(record.renderedView, `msg:${nextId}`)
+    if (record._hasView !== false && record._hydratedView) rowAnchorKeys.set(record._hydratedView, `msg:${nextId}`)
+    saveRecord(history, record)
+    return true
+  }
+
+  const dedupeProvisionalArchiveRecords = (records, history) => {
+    if (!records.some(item => isProvisionalMessageId(item.id))) return records
+    const confirmedByKey = new Map()
+    for (const item of records) {
+      if (!item.id || isProvisionalMessageId(item.id)) continue
+      const key = `${item.user}\0${item.fingerprint || ''}`
+      let list = confirmedByKey.get(key)
+      if (!list) {
+        list = []
+        confirmedByKey.set(key, list)
+      }
+      list.push(item)
+    }
+    if (!confirmedByKey.size) return records
+    const matchedConfirmed = new WeakSet()
+    return records.filter(item => {
+      if (!isProvisionalMessageId(item.id)) return true
+      const candidates = confirmedByKey.get(`${item.user}\0${item.fingerprint || ''}`)
+      const match = candidates?.find(confirmed =>
+        !matchedConfirmed.has(confirmed) &&
+        Math.abs(confirmed.createdAt - item.createdAt) <= PROVISIONAL_RECONCILE_WINDOW_MS
+      )
+      if (!match) return true
+      matchedConfirmed.add(match)
+      if (item.storageId) history?.deleteQueue?.add(item.storageId)
+      return false
+    })
+  }
+
   const saveRecord = (history, record) => {
     if (history.archiveError) return
     const saved = archiveRecord(history, record)
@@ -1407,10 +1487,11 @@
         request.onerror = () => reject(request.error)
       })
       let [saved] = await Promise.all([read, done])
-      const records = saved.filter(item => validArchiveRecord(item, history.scope)).sort(compareRecords)
+      let records = saved.filter(item => validArchiveRecord(item, history.scope)).sort(compareRecords)
       saved = null
       const restored = []
       const isVod = history.channel.startsWith('vod:')
+      if (!isVod) records = dedupeProvisionalArchiveRecords(records, history)
       let deadline = nowMs() + 50
       for (let i = 0; i < records.length; i++) {
         const item = records[i]
@@ -1423,7 +1504,21 @@
             continue
           }
         }
-        const current = item.id ? history.ids.get(item.id) : null
+        let current = item.id ? history.ids.get(item.id) : null
+        if (!current && !isVod && item.id && !isProvisionalMessageId(item.id)) {
+          const provisional = findRecentProvisionalRecord(history, item.user, item.fingerprint, item.fingerprint, item.createdAt)
+          if (provisional && promoteProvisionalRecord(history, provisional, item.id)) current = provisional
+        } else if (!current && !isVod && isProvisionalMessageId(item.id)) {
+          const liveConfirmed = history.messages.find(record =>
+            record.retained && record.id && !isProvisionalMessageId(record.id) &&
+            record.user === item.user && record.fingerprint === item.fingerprint &&
+            Math.abs(record.createdAt - item.createdAt) <= PROVISIONAL_RECONCILE_WINDOW_MS
+          )
+          if (liveConfirmed) {
+            if (item.storageId) history.deleteQueue.add(item.storageId)
+            continue
+          }
+        }
         if (current) {
           current.createdAt = Math.min(current.createdAt, item.createdAt)
           current.order = Number.isSafeInteger(item.order) ? item.order : current.order
@@ -1566,7 +1661,7 @@
     if (!history) {
       history = {
         channel, settings: loadSettings(channel), vodStartTime: null, messages: [], nodes: new WeakMap(),
-        scope: channel, ids: new Map(), byStorageId: new Map(), knownRoles: new Map(), displayNames: new Map(),
+        scope: channel, ids: new Map(), byStorageId: new Map(), nonces: new Map(), knownRoles: new Map(), displayNames: new Map(),
         saveQueue: new Map(), deleteQueue: new Set(), saveTimer: 0,
         archiveReady: false, archiveError: false,
         enabled: false, follow: true, search: '', dirty: new Set(), removed: new Set(),
@@ -1864,6 +1959,7 @@
     const vodLine = Boolean(isVod || line.matches?.('.vod-message') || (!(history?.channel && !history.channel.startsWith('vod:')) && line.closest?.('.video-chat')))
     const vodMeta = vodLine ? readVodMeta(line, user, fiber) : null
     const id = getLineMessageId(line, user, fiber) || vodMeta?.id || ''
+    const nonce = typeof fiberMsg?.nonce === 'string' ? fiberMsg.nonce.trim() : ''
     const rawReply = fiberMsg?.reply && typeof fiberMsg.reply === 'object' ? fiberMsg.reply : null
     const domReply = vodLine || (fiberMsg && !rawReply && 'reply' in fiberMsg) ? null : readDomReply(line, authorContainer, body)
     let reply = null
@@ -1906,7 +2002,7 @@
     } else if (body.children?.length) {
       for (const raw of readVodMentionsFromDom(body)) pushVodMention(mentions, seenMentions, raw)
     }
-    return { user, moderator, broadcaster, vip, verified, reply, author, body, badges, id,
+    return { user, moderator, broadcaster, vip, verified, reply, author, body, badges, id, nonce,
       vodOffset: vodMeta ? vodMeta.vodOffset : null,
       broadcastAt: vodMeta ? vodMeta.broadcastAt : null,
       mentions,
@@ -2308,7 +2404,21 @@
     const deletedInfo = message.id ? deletedMessages.get(message.id) : null
     if (!isVod) noteWatchSpeechOnce(line, message, history, isLiveMutation, deletedInfo)
     if (deletedInfo) applyNativeDeletedMark(line, deletedInfo)
-    const previous = message.id ? history.ids.get(message.id) : history.nodes.get(line)
+    let previous = message.id ? history.ids.get(message.id) : null
+    if (!previous && !isVod && message.nonce) {
+      const byNonce = history.nonces?.get(message.nonce)
+      if (byNonce?.retained && byNonce.user === message.user &&
+        (!byNonce.id || isProvisionalMessageId(byNonce.id) || isProvisionalMessageId(message.id) || byNonce.id === message.id)) {
+        previous = byNonce
+      }
+    }
+    if (!previous) {
+      const byNode = history.nodes.get(line)
+      if (byNode?.retained && byNode.user === message.user &&
+        (!message.id || !byNode.id || byNode.id === message.id || (!isVod && isProvisionalMessageId(byNode.id)))) {
+        previous = byNode
+      }
+    }
     // Only retain messages matching the active filter so unchecked roles and
     // excluded accounts do not bloat retained history.
     if (!(previous?.retained && previous.user === message.user) && !matchesFilter(message, history.settings)) return false
@@ -2322,8 +2432,20 @@
       : ''
     const rawFingerprint = `${message.user}\n${message.moderator}\n${message.broadcaster}\n${message.vip}\n${message.verified}\n${replyKey}\n${message.author.textContent}\n${message.body.innerHTML}`
     const fingerprint = hashFingerprint(rawFingerprint)
+    if (!previous && !isVod && message.id && !isProvisionalMessageId(message.id)) {
+      previous = findRecentProvisionalRecord(history, message.user, fingerprint, rawFingerprint, Date.now())
+    }
+    if (!isVod && previous && previous.retained && previous.user === message.user &&
+      message.id && !isProvisionalMessageId(message.id) &&
+      (!previous.id || isProvisionalMessageId(previous.id))) {
+      promoteProvisionalRecord(history, previous, message.id)
+    }
     if (previous && (previous.fingerprint === fingerprint || previous.fingerprint === rawFingerprint)) {
       history.nodes.set(line, previous)
+      if (!isVod && message.nonce) {
+        previous.nonce = message.nonce
+        rememberNonce(history, message.nonce, previous)
+      }
       if (deletedInfo) markRecordDeleted(previous, deletedInfo.reason, deletedInfo.duration, history)
       return false
     }
@@ -2351,6 +2473,7 @@
         : null
       record = Object.assign(previous, { moderator: message.moderator,
         broadcaster: message.broadcaster, vip: message.vip, verified: message.verified, reply: message.reply, vodOffset, broadcastAt,
+        nonce: !isVod ? (message.nonce || previous.nonce || '') : '',
         deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
         _searchText: '', view, fingerprint })
       if (nextDeletedReason) syncDeletedView(record)
@@ -2360,6 +2483,7 @@
       record = Object.assign(Object.create(ChatRecordProto), {
         id: message.id, user: message.user, moderator: message.moderator,
         broadcaster: message.broadcaster, vip: message.vip, verified: message.verified, reply: message.reply, vodOffset, broadcastAt,
+        nonce: !isVod ? (message.nonce || '') : '',
         deletedReason: nextDeletedReason, deletedDuration: nextDeletedDuration,
         _searchText: '', _savedTree: null, _hydratedView: view, _hasView: true, _history: history,
         fingerprint, retained: true,
@@ -2376,7 +2500,8 @@
       }
     }
     history.nodes.set(line, record)
-    if (message.id) history.ids.set(message.id, record)
+    if (record.id) history.ids.set(record.id, record)
+    if (!isVod && record.nonce) rememberNonce(history, record.nonce, record)
     history.byStorageId?.set(record.storageId, record)
     history.dirty.add(record)
     saveRecord(history, record)
@@ -2388,6 +2513,7 @@
     record.retained = false
     record._searchText = ''
     history.dirty.delete(record)
+    if (record.nonce && history.nonces?.get(record.nonce) === record) history.nonces.delete(record.nonce)
     if (record.id && history.ids?.get(record.id) === record) history.ids.delete(record.id)
     if (record.storageId && history.byStorageId?.get(record.storageId) === record) history.byStorageId.delete(record.storageId)
     if (record.renderedView) history.removed.add(record)

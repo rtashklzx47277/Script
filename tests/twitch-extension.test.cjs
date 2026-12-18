@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const fakeIndexedDB = require('./helpers/indexeddb.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const EXT_DIR = path.join(ROOT, 'twitch-extension')
@@ -236,7 +237,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.17')
+  assert.equal(manifest.version, '1.0.18')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -2314,6 +2315,8 @@ test('chat-tweaks pinned fallback uses DOM order without GQL fetch and limits Re
   runScript('content/chat-tweaks.js', {
     ...win,
     performance: { now: () => nowPerf },
+    requestAnimationFrame: (fn) => { const id = nextRafId++; rafQueue.set(id, fn); return id },
+    cancelAnimationFrame: (id) => { rafQueue.delete(id) },
     setTimeout: fakeTimers.setTimeout,
     clearTimeout: fakeTimers.clearTimeout,
     setInterval: fakeTimers.setInterval,
@@ -2354,6 +2357,472 @@ test('chat-tweaks pinned fallback uses DOM order without GQL fetch and limits Re
   currentPins = ['live_0', 'live_1', 'live_2', 'live_3', 'live_4', 'live_5', 'live_6']
   for (const fn of syncListeners) fn({ changedKeys: ['pinnedStreamers'] })
   assert.equal(inst.props.initialDisplayAmount, 7)
+})
+
+test('chat-tweaks deduplicates provisional self-sent replies across MessageIdUpdate and restoreHistory', async () => {
+  const extCfg = { ...configApi.DEFAULT_EXT_CONFIG }
+  const database = fakeIndexedDB()
+  const now = Date.now()
+  const parentReplyMeta = {
+    parentId: 'parent-old-1',
+    parentUser: 'mea_07311',
+    parentDisplayName: '小碗泡咪',
+    parentText: 'hi there',
+    parentDeleted: false,
+    parentModerator: false,
+    parentBroadcaster: false,
+    parentVip: true,
+    parentVerified: true,
+  }
+  const makeSavedTree = (replyText) => ({
+    tag: 'div',
+    attributes: [['class', 'ttc-message ttc-has-reply']],
+    children: [
+      { tag: 'div', attributes: [['class', 'ttc-reply']], children: [{ text: '回覆 @小碗泡咪 (mea_07311)：hi there' }] },
+      { tag: 'time', attributes: [['class', 'ttc-time']], children: [{ text: '22:00:00' }] },
+      { tag: 'strong', children: [{ text: '大顆洋蔥 (derek3710)' }] },
+      { text: `: ${replyText}` },
+    ],
+  })
+  database.records.set(JSON.stringify(['shroud', 'parent-old-1']), {
+    scope: 'shroud',
+    storageId: 'parent-old-1',
+    id: 'parent-old-1',
+    user: 'mea_07311',
+    createdAt: now - 30000,
+    order: 1,
+    expiresAt: now + 86400000,
+    vodOffset: null,
+    broadcastAt: null,
+    moderator: false,
+    broadcaster: false,
+    vip: true,
+    verified: true,
+    reply: null,
+    deletedReason: '',
+    deletedDuration: null,
+    fingerprint: 'fp-parent-1',
+    tree: {
+      tag: 'div',
+      attributes: [['class', 'ttc-message']],
+      children: [
+        { tag: 'time', attributes: [['class', 'ttc-time']], children: [{ text: '21:59:30' }] },
+        { tag: 'strong', children: [{ text: '小碗泡咪 (mea_07311)' }] },
+        { text: ': hi there' },
+      ],
+    },
+  })
+  database.records.set(JSON.stringify(['shroud', '1797604479108']), {
+    scope: 'shroud',
+    storageId: '1797604479108',
+    id: '1797604479108',
+    user: 'derek3710',
+    createdAt: now - 5000,
+    order: 2,
+    expiresAt: now + 86400000,
+    vodOffset: null,
+    broadcastAt: null,
+    moderator: false,
+    broadcaster: false,
+    vip: false,
+    verified: false,
+    reply: parentReplyMeta,
+    deletedReason: '',
+    deletedDuration: null,
+    fingerprint: 'fp-old-dup',
+    tree: makeSavedTree('saved dup'),
+  })
+  database.records.set(JSON.stringify(['shroud', 'c997a1f5-577a-4ab4-b346-6f23bc493752']), {
+    scope: 'shroud',
+    storageId: 'c997a1f5-577a-4ab4-b346-6f23bc493752',
+    id: 'c997a1f5-577a-4ab4-b346-6f23bc493752',
+    user: 'derek3710',
+    createdAt: now - 3000,
+    order: 3,
+    expiresAt: now + 86400000,
+    vodOffset: null,
+    broadcastAt: null,
+    moderator: false,
+    broadcaster: false,
+    vip: false,
+    verified: false,
+    reply: parentReplyMeta,
+    deletedReason: '',
+    deletedDuration: null,
+    fingerprint: 'fp-old-dup',
+    tree: makeSavedTree('saved dup'),
+  })
+  // Unmatched provisional record without UUID pair must stay intact
+  database.records.set(JSON.stringify(['shroud', '1797604400000']), {
+    scope: 'shroud',
+    storageId: '1797604400000',
+    id: '1797604400000',
+    user: 'derek3710',
+    createdAt: now - 20000,
+    order: 4,
+    expiresAt: now + 86400000,
+    vodOffset: null,
+    broadcaster: false,
+    moderator: false,
+    vip: false,
+    verified: false,
+    reply: parentReplyMeta,
+    deletedReason: '',
+    deletedDuration: null,
+    fingerprint: 'fp-lonely-prov',
+    tree: makeSavedTree('lonely provisional'),
+  })
+
+  class El {
+    constructor(tag = 'div') {
+      this.tagName = tag
+      this.nodeType = 1
+      this.children = []
+      this.attrs = new Map()
+      this.listeners = new Map()
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) { this._props.set(k, String(v)); this[k] = String(v) },
+        getPropertyValue(k) { return this._props.get(k) || '' },
+        removeProperty(k) { this._props.delete(k); delete this[k] },
+      }
+      this.disabled = false
+      this.hidden = false
+      this.checked = false
+      this.value = ''
+      this._textContent = ''
+      this.className = ''
+      this.scrollHeight = 100
+      this.clientHeight = 100
+      this.scrollTop = 0
+    }
+    get attributes() {
+      const attrs = new Map(this.attrs)
+      if (this.className) attrs.set('class', this.className)
+      return [...attrs].map(([name, value]) => ({ name, value }))
+    }
+    get innerHTML() {
+      return this._textContent || this.children.map((c) => `<${c.tagName}>${c.innerHTML}</${c.tagName}>`).join('')
+    }
+    get textContent() {
+      return (this._textContent || '') + this.children.map((c) => c.textContent).join('')
+    }
+    set textContent(v) {
+      this._textContent = String(v)
+      this.replaceChildren()
+    }
+    get firstChild() { return this.children[0] || null }
+    get childNodes() {
+      return [...(this._textContent ? [{ nodeType: 3, textContent: this._textContent }] : []), ...this.children]
+    }
+    get lastElementChild() { return this.children.at(-1) || null }
+    get nextElementSibling() {
+      const sibs = this.parentElement?.children
+      if (!sibs) return null
+      const idx = sibs.indexOf(this)
+      return idx !== -1 ? (sibs[idx + 1] || null) : null
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) { if (cur === doc || cur === htmlEl) return true; cur = cur.parentElement }
+      return false
+    }
+    get classList() {
+      const self = this
+      const list = () => new Set((self.className || '').split(/\s+/).filter(Boolean))
+      const commit = (set) => { self.className = [...set].join(' ') }
+      return {
+        contains: (name) => list().has(name),
+        add: (...names) => { const s = list(); for (const n of names) s.add(n); commit(s) },
+        remove: (...names) => { const s = list(); for (const n of names) s.delete(n); commit(s) },
+        toggle: (name, force) => {
+          const s = list()
+          const next = force === undefined ? !s.has(name) : !!force
+          if (next) s.add(name); else s.delete(name)
+          commit(s)
+          return next
+        },
+      }
+    }
+    appendChild(c) { c.remove?.(); c.parentElement = this; this.children.push(c); return c }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c)
+      c.remove?.()
+      const i = this.children.indexOf(ref)
+      if (i === -1) this.children.push(c)
+      else this.children.splice(i, 0, c)
+      c.parentElement = this
+      return c
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this)
+        this.parentElement = null
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const c of [...this.children]) c.remove?.()
+      this.children.length = 0
+      for (const node of nodes) {
+        if (typeof node === 'string') this._textContent += node
+        else if (node) this.appendChild(node)
+      }
+    }
+    replaceWith(node) {
+      const parent = this.parentElement
+      if (!parent || !node) return
+      const idx = parent.children.indexOf(this)
+      node.remove?.()
+      node.parentElement = parent
+      if (idx === -1) parent.children.push(node)
+      else parent.children.splice(idx, 1, node)
+      this.parentElement = null
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v))
+      if (k === 'class') this.className = String(v)
+      if (k === 'id') this.id = String(v)
+    }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null }
+    hasAttribute(k) { return this.attrs.has(k) }
+    removeAttribute(k) { this.attrs.delete(k) }
+    contains(t) { return Boolean(t && (t === this || this.children.some((c) => c === t || c.contains?.(t)))) }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) fn(evt)
+    }
+    cloneNode(deep = false) {
+      const copy = new El(this.tagName)
+      for (const [k, v] of this.attrs.entries()) copy.setAttribute(k, v)
+      copy._textContent = this._textContent
+      if (deep) for (const c of this.children) copy.appendChild(c.cloneNode(true))
+      return copy
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 340, bottom: 500, width: 340, height: 500 } }
+    matches(sel) {
+      const matchAtom = (el, p) => {
+        if (!el || el.nodeType !== 1) return false
+        if (!p || p === '*') return true
+        if (p.startsWith('#')) return el.id === p.slice(1) || el.getAttribute('id') === p.slice(1)
+        if (p.startsWith('.')) return (el.className || '').split(/\s+/).includes(p.slice(1))
+        const attr = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? el.attrs.has(attr[1]) : el.getAttribute(attr[1]) === attr[2]
+        return p.toLowerCase() === el.tagName.toLowerCase()
+      }
+      return sel.split(',').some((branch) => {
+        const parts = branch.trim().split(/\s+/).filter(Boolean)
+        if (!parts.length) return false
+        if (!matchAtom(this, parts[parts.length - 1])) return false
+        let cur = this.parentElement
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (cur && !matchAtom(cur, parts[i])) cur = cur.parentElement
+          if (!cur) return false
+          cur = cur.parentElement
+        }
+        return true
+      })
+    }
+    closest(sel) { return this.matches(sel) ? this : (this.parentElement?.closest?.(sel) || null) }
+    querySelectorAll(sel) {
+      return this.children.filter((c) => c.nodeType === 1).flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)])
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
+  }
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const streamChat = body.appendChild(new El('div'))
+  streamChat.className = 'stream-chat'
+  const header = streamChat.appendChild(new El('div'))
+  header.className = 'stream-chat-header'
+  const scroller = streamChat.appendChild(new El('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    title: 'shroud - Twitch',
+    head,
+    body,
+    documentElement: htmlEl,
+    cookie: '',
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t, remove: () => {} }),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    addEventListener: () => {},
+  }
+
+  class MessageEventMock {
+    constructor(data, target) {
+      this._data = data
+      this.target = target
+    }
+  }
+  Object.defineProperty(MessageEventMock.prototype, 'data', {
+    configurable: true,
+    enumerable: true,
+    get() { return this._data },
+  })
+
+  const syncListeners = new Set()
+  const observers = []
+  let nextRafId = 1
+  const rafQueue = new Map()
+  const flushRaf = () => {
+    for (const [id, fn] of [...rafQueue.entries()]) {
+      rafQueue.delete(id)
+      fn()
+    }
+  }
+  let nowPerf = 1000
+  const localMap = new Map()
+  const win = {
+    document: doc,
+    indexedDB: database,
+    location: { href: 'https://www.twitch.tv/shroud', pathname: '/shroud' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    localStorage: { getItem: (k) => (localMap.has(k) ? localMap.get(k) : null), setItem: (k, v) => localMap.set(k, String(v)) },
+    MessageEvent: MessageEventMock,
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.target = null; observers.push(this) }
+      observe(target) { this.target = target }
+      disconnect() {}
+    },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ fontFamily: 'Inter', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(239,239,241)' }),
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...extCfg }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, vip: true },
+        pinnedStreamers: [],
+        favoriteEmotes: [],
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
+      saveChatSettings: () => {},
+      saveFavoriteEmotes: () => {},
+      savePinnedStreamers: () => {},
+      updateWatchStatus: () => {},
+    },
+  }
+  win.window = win
+  win.globalThis = win
+  const fakeTimers = createFakeTimers()
+  runScript('content/chat-tweaks.js', {
+    ...win,
+    performance: { now: () => nowPerf },
+    requestAnimationFrame: (fn) => { const id = nextRafId++; rafQueue.set(id, fn); return id },
+    cancelAnimationFrame: (id) => { rafQueue.delete(id) },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    console,
+    Date,
+    URL,
+  })
+
+  // Wait for restoreHistory() + flushHistory() to finish
+  for (let i = 0; i < 20; i++) await flushMicrotasks()
+
+  // Existing provisional duplicate was auto-deleted from IndexedDB while confirmed & unmatched provisional remain
+  assert.equal(database.records.has(JSON.stringify(['shroud', '1797604479108'])), false)
+  assert.equal(database.records.has(JSON.stringify(['shroud', 'c997a1f5-577a-4ab4-b346-6f23bc493752'])), true)
+  assert.equal(database.records.has(JSON.stringify(['shroud', '1797604400000'])), true)
+
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '2 則回覆')
+
+  const makeReplyLine = ({ user, id, nonce = '', text }) => {
+    const line = new El('div')
+    line.className = 'chat-line__message'
+    const hdr = line.appendChild(new El('div'))
+    hdr.className = 'chat-line__username-container'
+    const author = hdr.appendChild(new El('span'))
+    author.setAttribute('data-a-target', 'chat-message-username')
+    author.setAttribute('data-a-user', user)
+    author.textContent = user === 'derek3710' ? '大顆洋蔥' : user
+    const msgBody = line.appendChild(new El('span'))
+    msgBody.setAttribute('data-a-target', 'chat-line-message-body')
+    msgBody.textContent = text
+    line.__reactFiber$test = {
+      memoizedProps: {
+        message: {
+          id,
+          nonce,
+          user: { userLogin: user },
+          reply: {
+            parentMsgId: 'parent-old-1',
+            parentUserLogin: 'mea_07311',
+            parentDisplayName: '小碗泡咪',
+            parentMessageBody: 'hi there',
+          },
+        },
+      },
+    }
+    return line
+  }
+  const emitMutation = (added = []) => {
+    const scrollerObs = observers.find((o) => o.target === scroller)
+    assert.ok(scrollerObs)
+    scrollerObs.cb([{ addedNodes: added, removedNodes: [], target: scroller }])
+    flushRaf()
+  }
+
+  // 1. Provisional self-sent reply followed by remounted server UUID with matching nonce deduplicates to 1 record
+  const provWithNonce = makeReplyLine({ user: 'derek3710', id: '1797604500001', nonce: 'nonce-1', text: 'live reply 1' })
+  scroller.appendChild(provWithNonce)
+  emitMutation([provWithNonce])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '3 則回覆')
+
+  provWithNonce.remove()
+  const confWithNonce = makeReplyLine({ user: 'derek3710', id: '11111111-1111-4111-8111-111111111111', nonce: 'nonce-1', text: 'live reply 1' })
+  scroller.appendChild(confWithNonce)
+  emitMutation([confWithNonce])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '3 則回覆')
+
+  fakeTimers.runTimeouts((entry) => entry.delay === 500)
+  for (let i = 0; i < 15; i++) await flushMicrotasks()
+  assert.equal(database.records.has(JSON.stringify(['shroud', '1797604500001'])), false)
+  assert.equal(database.records.has(JSON.stringify(['shroud', '11111111-1111-4111-8111-111111111111'])), true)
+
+  // Promoted server UUID works for IRC CLEARMSG deletion lookup
+  const ircTarget = { url: 'wss://irc-ws.chat.twitch.tv', readyState: 1, send: () => {} }
+  const clearEvt = new MessageEventMock('@target-msg-id=11111111-1111-4111-8111-111111111111;login=derek3710 :tmi.twitch.tv CLEARMSG #shroud :live reply 1', ircTarget)
+  assert.equal(clearEvt.data, '')
+  flushRaf()
+  assert.equal(confWithNonce.classList.contains('ttc-deleted-line'), true)
+  assert.ok(doc.querySelector('.ttc-deleted-message'))
+
+  // 2. Provisional reply without nonce followed by remounted UUID reconciles via recent fingerprint
+  const provNoNonce = makeReplyLine({ user: 'derek3710', id: '1797604510000', text: 'no nonce reply' })
+  scroller.appendChild(provNoNonce)
+  emitMutation([provNoNonce])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '4 則回覆')
+
+  provNoNonce.remove()
+  const confNoNonce = makeReplyLine({ user: 'derek3710', id: '22222222-2222-4222-8222-222222222222', text: 'no nonce reply' })
+  scroller.appendChild(confNoNonce)
+  emitMutation([confNoNonce])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '4 則回覆')
+
+  // 3. Two genuine replies with identical text and distinct confirmed server UUIDs stay separate
+  const genuine1 = makeReplyLine({ user: 'derek3710', id: '33333333-3333-4333-8333-333333333333', text: 'genuine repeat' })
+  scroller.appendChild(genuine1)
+  emitMutation([genuine1])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '5 則回覆')
+
+  const genuine2 = makeReplyLine({ user: 'derek3710', id: '44444444-4444-4444-8444-444444444444', text: 'genuine repeat' })
+  scroller.appendChild(genuine2)
+  emitMutation([genuine2])
+  assert.equal(doc.querySelector('.ttc-replies-toggle').textContent, '6 則回覆')
 })
 
 // =========================================================================
