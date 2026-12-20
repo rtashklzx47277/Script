@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.6
+// @version     0.17.7
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -2387,14 +2387,14 @@
     record.renderedView = null
     record.visible = false
   }
-  const renderMessageSearch = (state, query, preservedAnchor = null) => {
+  const renderMessageSearch = (state, query, preservedAnchor = null, preserveWindow = false) => {
     const { list, empty, latest } = state
     const history = getViewHistory(state)
-    const resetLimit = state.searchQuery !== query
+    const resetLimit = !preserveWindow && state.searchQuery !== query
     state.searchQuery = query
     if (resetLimit || !Number.isFinite(state.searchRenderLimit)) state.searchRenderLimit = RENDER_BATCH_SIZE
     const limit = Math.max(RENDER_BATCH_SIZE, state.searchRenderLimit)
-    const anchor = state.inSearchMode ? (preservedAnchor || (!history.follow ? captureViewportAnchor(state) : null)) : null
+    const anchor = preservedAnchor || (state.inSearchMode && !history.follow ? captureViewportAnchor(state) : null)
     if (!state.inSearchMode) {
       releaseMessageViews(state)
       state.inSearchMode = true
@@ -2406,7 +2406,15 @@
       .filter(record => record.retained && matchesFilter(record, history.settings) &&
         words.every(word => messageSearchText(record).includes(word)))
       .sort(compareRecords)
-    const start = Math.max(0, hits.length - limit)
+    let start = Math.max(0, hits.length - limit)
+    if (preserveWindow && preservedAnchor?.key?.startsWith('msg:')) {
+      const anchorId = preservedAnchor.key.slice(4)
+      const anchorIdx = hits.findIndex(r => r.storageId === anchorId)
+      if (anchorIdx !== -1 && anchorIdx < start) {
+        start = anchorIdx
+        state.searchRenderLimit = hits.length - start
+      }
+    }
     const page = start > 0 ? hits.slice(start) : hits
     const shown = new Set(page)
     for (const record of state.searchShown || []) if (!shown.has(record)) unmountRecordView(state, record)
@@ -2739,6 +2747,9 @@
     if (!list || !anchor) return
     const node = anchor.key ? resolveAnchorNode(state, anchor.key) : null
     if (node && typeof list.getBoundingClientRect === 'function' && typeof node.getBoundingClientRect === 'function') {
+      if (Number.isFinite(anchor.top) && Math.abs(list.scrollTop - anchor.top) > 0.5) {
+        list.scrollTop = Math.max(0, anchor.top)
+      }
       const delta = node.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset
       if (Math.abs(delta) > 0.5) list.scrollTop += delta
     } else {
@@ -2769,13 +2780,13 @@
     if (!state.mountedTailOrder || record.order > state.mountedTailOrder) state.mountedTailOrder = record.order
   }
 
-  const renderMessages = (state, rebuild = false, preservedAnchor = null) => {
+  const renderMessages = (state, rebuild = false, preservedAnchor = null, preserveWindow = false) => {
     cancelMessageRender(state)
     cancelListFollow(state)
     const { list, empty, latest } = state
     const history = getViewHistory(state)
     const query = normalizeSearch(history.search)
-    if (query) { renderMessageSearch(state, query, preservedAnchor); return }
+    if (query) { renderMessageSearch(state, query, preservedAnchor, preserveWindow); return }
     if (state.inSearchMode) releaseMessageViews(state)
     const viewingLiveFromVod = state.history.channel.startsWith('vod:') && state.vodSource === 'live'
     empty.textContent = viewingLiveFromVod
@@ -2786,7 +2797,7 @@
     state.targetReplyRefs ||= new Map()
     const filterKey = JSON.stringify({ ...history.settings, watchUsers: undefined, watchSound: undefined, watchDesktopNotify: undefined })
     const contextChanged = state.renderedHistory !== history || state.filterKey !== filterKey
-    if (contextChanged) state.renderLimit = RENDER_BATCH_SIZE
+    if (contextChanged && !preserveWindow) state.renderLimit = RENDER_BATCH_SIZE
     state.renderLimit = Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE)
     const full = rebuild || contextChanged
     const anchor = preservedAnchor || (!history.follow ? captureViewportAnchor(state) : null)
@@ -2809,7 +2820,15 @@
         if (record._hasView !== false) record.view?.classList?.remove('ttc-has-replies')
         if (matchesFilter(record, history.settings)) matching.push(record)
       }
-      const start = Math.max(0, matching.length - state.renderLimit)
+      let start = Math.max(0, matching.length - state.renderLimit)
+      if (preserveWindow && preservedAnchor?.key?.startsWith('msg:')) {
+        const anchorId = preservedAnchor.key.slice(4)
+        const anchorIdx = matching.findIndex(r => r.storageId === anchorId)
+        if (anchorIdx !== -1 && anchorIdx < start) {
+          start = anchorIdx
+          state.renderLimit = matching.length - start
+        }
+      }
       renderRecords = start > 0 ? matching.slice(start) : matching
       const shownSet = new Set(renderRecords)
       for (const record of history.messages) {
@@ -4864,6 +4883,7 @@
     } else {
       state.button.setAttribute('aria-describedby', tooltip.id)
       collapseReplyDrawers(state)
+      for (const entry of state.savedSourceViews?.values() || []) entry.openReplyThreads?.clear()
     }
     if (enabled) {
       const viewHistory = getViewHistory(state)
@@ -4983,6 +5003,19 @@
   }
   const renderVodTimeMode = renderVodHistoryControls
 
+  const saveSourceViewState = (state, history = getViewHistory(state)) => {
+    if (!state || !history) return
+    state.savedSourceViews ||= new Map()
+    const canCapture = Boolean(state.history?.enabled && !state.panel?.hidden && !state.panel?.classList?.contains?.('ttc-managing'))
+    const prev = state.savedSourceViews.get(history.channel)
+    state.savedSourceViews.set(history.channel, {
+      anchor: history.follow ? null : (canCapture ? captureViewportAnchor(state) : (prev?.anchor || null)),
+      renderLimit: history.follow ? RENDER_BATCH_SIZE : Math.max(RENDER_BATCH_SIZE, state.renderLimit || RENDER_BATCH_SIZE),
+      searchRenderLimit: history.follow ? RENDER_BATCH_SIZE : Math.max(RENDER_BATCH_SIZE, state.searchRenderLimit || RENDER_BATCH_SIZE),
+      openReplyThreads: new Set(state.openReplyThreads || []),
+    })
+  }
+
   const setVodSource = (state, mode) => {
     if (!state?.history?.channel?.startsWith('vod:')) return
     const nextMode = mode === 'live' ? 'live' : 'vod'
@@ -4996,19 +5029,29 @@
       state.liveHistory.settings = cloneSettings(state.history.settings)
     }
     if ((state.vodSource === 'live' ? 'live' : 'vod') === nextMode) return
+    saveSourceViewState(state, getViewHistory(state))
     clearTimeout(state.searchTimer)
     state.searchTimer = 0
     releaseMessageViews(state)
-    state.openReplyThreads?.clear()
     state.savedReaderAnchor = null
     state.readerScrollIntent = false
     state.locationPinned = false
     state.vodSource = nextMode
     const viewHistory = getViewHistory(state)
+    const saved = state.savedSourceViews?.get(viewHistory.channel) || null
+    state.openReplyThreads = new Set(saved?.openReplyThreads || [])
     if (state.messageSearch) state.messageSearch.value = viewHistory.search || ''
     renderVodHistoryControls(state)
     updateArchiveStatus(viewHistory)
-    if (state.history.enabled) renderMessages(state, true)
+    if (!viewHistory.follow && saved) {
+      state.renderLimit = Math.max(RENDER_BATCH_SIZE, saved.renderLimit || RENDER_BATCH_SIZE)
+      state.searchRenderLimit = Math.max(RENDER_BATCH_SIZE, saved.searchRenderLimit || RENDER_BATCH_SIZE)
+      if (state.history.enabled) renderMessages(state, true, saved.anchor || null, true)
+    } else {
+      state.renderLimit = RENDER_BATCH_SIZE
+      state.searchRenderLimit = RENDER_BATCH_SIZE
+      if (state.history.enabled) renderMessages(state, true, null, false)
+    }
   }
 
   const createPanel = (state) => {
@@ -5307,10 +5350,28 @@
     const targetSettings = $('.ttc-targets', panel)
     const targetButton = $('.ttc-target-summary', panel)
     const setTargetsOpen = open => {
+      const wasManaging = panel.classList.contains('ttc-managing')
+      const viewHistory = getViewHistory(state)
+      if (open && !wasManaging && state.history.enabled && !state.panel.hidden) {
+        state.targetsReturnAnchor = !viewHistory?.follow ? captureViewportAnchor(state) : null
+      }
       targetSettings.hidden = !open
       targetButton.setAttribute('aria-expanded', String(open))
       panel.classList.toggle('ttc-managing', open)
       $('.ttc-message-search', panel).hidden = open
+      if (!open && wasManaging && state.history.enabled && !state.panel.hidden) {
+        if (viewHistory?.follow) {
+          state.list.scrollTop = state.list.scrollHeight
+          state.followScrollTop = state.list.scrollTop
+        } else if (state.targetsReturnAnchor) {
+          const anchor = state.targetsReturnAnchor
+          state.targetsReturnAnchor = null
+          state.restoringScroll = true
+          restoreViewportAnchor(state, anchor)
+          state.restoringScroll = false
+          state.locationPinned = true
+        }
+      }
     }
     state.setTargetsOpen = setTargetsOpen
     targetButton.addEventListener('click', () => setTargetsOpen(targetSettings.hidden))
@@ -5412,7 +5473,7 @@
     if (mounted && (mounted.history.channel !== channel || mounted.header !== header ||
       mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected)) unmount()
     if (mounted || !channel || !header || !host) return
-    const state = { history: getHistory(channel), stream, header, scroller, host, vodSource: 'vod', liveHistory: null }
+    const state = { history: getHistory(channel), stream, header, scroller, host, vodSource: 'vod', liveHistory: null, savedSourceViews: new Map() }
     state.host.classList.add('ttc-host')
     scroller.classList.add('ttc-source')
     const button = element('button', {
@@ -5646,24 +5707,33 @@
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
       .ttc-managing .ttc-vod-bar, .ttc-managing .ttc-vod-time-modes { display: none !important; }
-      .ttc-vod-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-      .ttc-vod-source-modes { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 6px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); }
-      .ttc-panel .ttc-vod-source-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 24px; padding: 2px 8px; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
-      .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
-      .ttc-panel .ttc-vod-source-modes button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
-      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto; }
-      .ttc-panel .ttc-vod-time-modes button { min-block-size: 24px; padding: 2px 6px; border: 0; border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
-      .ttc-panel .ttc-vod-time-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
+      .ttc-vod-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; min-block-size: 32px; margin-top: 8px; padding-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); }
+      .ttc-vod-source-modes { display: inline-flex; align-items: stretch; gap: 12px; flex-shrink: 0; align-self: stretch; }
+      .ttc-panel .ttc-vod-source-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 28px; padding: 3px 2px 6px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ttc-panel .ttc-vod-source-modes button:focus-visible { outline-offset: 1px; border-radius: 3px; }
+      .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); border-bottom-color: #9147ff; }
+      .ttc-panel .ttc-vod-source-modes button[aria-disabled="true"] { opacity: 0.42; cursor: not-allowed; }
+      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; margin-left: auto; margin-bottom: 4px; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 5px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.05)); }
+      .ttc-panel .ttc-vod-time-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 24px; padding: 1px 7px; border: 0; border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 10.5px; font-weight: 500; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ttc-panel .ttc-vod-time-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-active, rgba(255, 255, 255, 0.16)); box-shadow: inset 0 0 0 1px var(--color-border-base, rgba(255, 255, 255, 0.14)); font-weight: 600; }
       @media (hover: hover) {
-        .ttc-panel .ttc-vod-source-modes button:not([aria-pressed="true"]):not([aria-disabled="true"]):hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+        .ttc-panel .ttc-vod-source-modes button:not([aria-pressed="true"]):not([aria-disabled="true"]):hover { color: var(--color-text-base, #efeff1); }
+        .ttc-panel .ttc-vod-time-modes button:not([aria-pressed="true"]):hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .ttc-panel .ttc-vod-source-modes button, .ttc-panel .ttc-vod-time-modes button { transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease; }
       }
       @media (prefers-contrast: more) {
-        .ttc-vod-source-modes { border-color: currentColor; }
-        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
+        .ttc-vod-bar { border-bottom-color: currentColor; }
+        .ttc-vod-time-modes { border-color: currentColor; }
+        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { border-bottom-color: currentColor; }
+        .ttc-panel .ttc-vod-time-modes button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
       }
       @media (forced-colors: active) {
-        .ttc-vod-source-modes { border-color: ButtonText; }
-        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: HighlightText; background: Highlight; forced-color-adjust: none; }
+        .ttc-vod-bar { border-bottom-color: ButtonText; }
+        .ttc-vod-time-modes { border-color: ButtonText; }
+        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: Highlight; border-bottom-color: Highlight; forced-color-adjust: none; }
+        .ttc-panel .ttc-vod-time-modes button[aria-pressed="true"] { color: HighlightText; background: Highlight; forced-color-adjust: none; }
       }
       .ttc-target-search { display: flex; align-items: center; gap: 6px; margin-top: 8px; white-space: nowrap; }
       .ttc-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--color-border-base, #ffffff44); border-radius: 4px; color: inherit; background: var(--color-background-input, #ffffff11); font-size: 12px; }

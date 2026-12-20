@@ -237,7 +237,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.20')
+  assert.equal(manifest.version, '1.0.21')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -3573,6 +3573,11 @@ test('extension chat-tweaks: VOD source switcher displays saved live history via
   })
   for (let i = 0; i < 10; i++) await flushMicrotasks()
 
+  const styleText = head.children.find((el) => el.id === 'twt-chat-tweaks-style')?.textContent || ''
+  assert.match(styleText, /\.ttc-panel\s+\.ttc-vod-source-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*border-bottom-color:\s*#9147ff/)
+  assert.equal(/\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*#9147ff/.test(styleText), false)
+  assert.match(styleText, /\.ttc-panel\s+\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*box-shadow:/)
+
   doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
   const vodSourceBtn = doc.querySelector('.ttc-vod-source-vod')
   const liveSourceBtn = doc.querySelector('.ttc-vod-source-live')
@@ -3602,4 +3607,30 @@ test('extension chat-tweaks: VOD source switcher displays saved live history via
   assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'true')
   assert.equal(timeModes.hidden, false)
   assert.equal(doc.querySelector('.ttc-list').textContent.includes('vod clip message'), true)
+
+  // Scroll position is preserved independently across VOD 重播 <-> 直播紀錄 and 篩選訊息 <-> 目標設定
+  const listEl = doc.querySelector('.ttc-list')
+  const viewTargetsBtn = doc.querySelector('.ttc-target-summary')
+  const viewMsgsBtn = doc.querySelector('.ttc-view-messages')
+  listEl.clientHeight = 120
+  Object.defineProperty(listEl, 'scrollHeight', { get() { return 600 }, configurable: true })
+  listEl.dispatchEvent({ type: 'wheel', deltaY: -120 })
+  listEl.scrollTop = 90
+  listEl.dispatchEvent({ type: 'scroll' })
+
+  liveSourceBtn.dispatchEvent({ type: 'click', currentTarget: liveSourceBtn })
+  listEl.dispatchEvent({ type: 'wheel', deltaY: -120 })
+  listEl.scrollTop = 180
+  listEl.dispatchEvent({ type: 'scroll' })
+
+  vodSourceBtn.dispatchEvent({ type: 'click', currentTarget: vodSourceBtn })
+  assert.equal(listEl.scrollTop, 90, 'switching back to VOD 重播 must restore its paused scrollTop')
+
+  liveSourceBtn.dispatchEvent({ type: 'click', currentTarget: liveSourceBtn })
+  assert.equal(listEl.scrollTop, 180, 'switching back to 直播紀錄 must restore its paused scrollTop')
+
+  viewTargetsBtn.dispatchEvent({ type: 'click' })
+  listEl.scrollTop = 0 // simulate browser resetting scrollTop when list is hidden
+  viewMsgsBtn.dispatchEvent({ type: 'click' })
+  assert.equal(listEl.scrollTop, 180, 'returning from 目標設定 must restore paused scrollTop')
 })

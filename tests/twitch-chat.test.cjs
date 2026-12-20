@@ -6423,6 +6423,10 @@ test('Twitch VOD: source switcher lets users view & search saved 7-day live chat
   const timeModes = vodState.panel.querySelector('.ttc-vod-time-modes')
   assert.equal(vodBar.hidden, false)
   assert.equal(timeModes.hidden, false)
+  const vodStyleText = vodEnv.document.head.querySelector('style')?.textContent || ''
+  assert.match(vodStyleText, /\.ttc-panel\s+\.ttc-vod-source-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*border-bottom-color:\s*#9147ff/)
+  assert.equal(/\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*#9147ff/.test(vodStyleText), false)
+  assert.match(vodStyleText, /\.ttc-panel\s+\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*box-shadow:/)
   assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'true')
   assert.equal(liveSourceBtn.getAttribute('aria-pressed'), 'false')
   assert.equal(liveSourceBtn.getAttribute('aria-disabled'), 'false')
@@ -6468,6 +6472,66 @@ test('Twitch VOD: source switcher lets users view & search saved 7-day live chat
   assert.equal(vodState.count.textContent, '2 則')
   assert.equal(vodState.list.textContent.includes('vod replay line'), true)
   assert.equal(vodState.list.textContent.includes('new vod message while viewing live'), true)
+
+  // Scroll positions & expanded windows are preserved independently when switching VOD 重播 <-> 直播紀錄 and 目標設定
+  const LIST_TOP = 100
+  vodState.list.clientHeight = 120
+  Object.defineProperty(vodState.list, 'scrollHeight', {
+    get() { return Math.max(600, vodState.list.children.length * 30) },
+    configurable: true,
+  })
+  vodState.list.getBoundingClientRect = () => ({ top: LIST_TOP, bottom: LIST_TOP + vodState.list.clientHeight, height: vodState.list.clientHeight })
+  const attachRowRect = (node) => {
+    node.getBoundingClientRect = () => {
+      const idx = vodState.list.children.indexOf(node)
+      const top = LIST_TOP + (idx === -1 ? 0 : idx * 30) - vodState.list.scrollTop
+      return { top, bottom: top + 30, height: 30 }
+    }
+  }
+  const origAppend = vodState.list.appendChild.bind(vodState.list)
+  vodState.list.appendChild = (node) => { attachRowRect(node); return origAppend(node) }
+  for (const child of vodState.list.children) attachRowRect(child)
+
+  // Pause VOD view at scrollTop = 60
+  vodState.list.listeners.get('wheel')({ deltaY: -120 })
+  vodState.list.scrollTop = 60
+  vodState.list.listeners.get('scroll')()
+  assert.equal(vodState.history.follow, false)
+
+  // Switch to live history (empty search), populate >200 messages, expand window, and pause at scrollTop = 90
+  liveSourceBtn.listeners.get('click')({ currentTarget: liveSourceBtn })
+  vodState.messageSearch.value = ''
+  vodState.messageSearch.listeners.get('input')()
+  for (let i = 0; i < 240; i++) {
+    liveEnv.api.captureLine(liveEnv.message('mod_a', `bulk-live-${i}`, 'Moderator', `bulk-l-${i}`).line, vodState.liveHistory)
+  }
+  vodState.renderLimit = 240
+  vodEnv.api.renderMessages(vodState, true)
+  vodState.list.listeners.get('wheel')({ deltaY: -120 })
+  vodState.list.scrollTop = 90
+  const liveAnchorNode = vodState.list.children[3]
+  const liveAnchorTop = liveAnchorNode.getBoundingClientRect().top
+  vodState.list.listeners.get('scroll')()
+  const expectedLiveScrollTop = vodState.list.scrollTop
+  assert.equal(vodState.liveHistory.follow, false)
+
+  // Switch back to VOD replay -> preserves VOD scrollTop = 60
+  vodSourceBtn.listeners.get('click')({ currentTarget: vodSourceBtn })
+  assert.equal(vodState.history.follow, false)
+  assert.equal(vodState.list.scrollTop, 60, 'switching back to VOD 重播 must preserve its scrollTop')
+
+  // Open 目標用戶, simulate hidden list scroll reset to 0, close -> restores VOD scrollTop = 60
+  vodState.setTargetsOpen(true)
+  vodState.list.scrollTop = 0
+  vodState.setTargetsOpen(false)
+  assert.equal(vodState.list.scrollTop, 60, 'returning from 目標用戶 must restore paused scrollTop')
+
+  // Switch back to live history -> preserves live renderLimit, scrollTop, and anchored row top
+  liveSourceBtn.listeners.get('click')({ currentTarget: liveSourceBtn })
+  assert.equal(vodState.liveHistory.follow, false)
+  assert.ok(vodState.renderLimit >= 240, 'live history expanded renderLimit must be preserved')
+  assert.equal(vodState.list.scrollTop, expectedLiveScrollTop, 'switching back to 直播紀錄 must preserve its scrollTop')
+  assert.equal(liveAnchorNode.getBoundingClientRect().top, liveAnchorTop)
   vodEnv.api.unmount()
 
   // 3. /videos/<id> without DOM owner link starts disabled and enables after GQL video.owner.login resolves
