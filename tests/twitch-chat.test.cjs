@@ -4934,24 +4934,24 @@ test('Twitch community watch: IRC JOIN/PART triggers online/offline, excludes ch
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
 
-  // Re-joining without PART chimes again and still expires after 5m bridge TTL when not in chatters
+  // Re-joining immediately after PART restores online status without re-chiming (5m cooldown); still expires after 5m bridge TTL when not in chatters
   const evRejoinBob = new env.MessageEvent('message', {
     data: ':bob!bob@bob.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
   })
   assert.equal(evRejoinBob.data, '')
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
-  assert.equal(chimeCount, 3, 're-entering after PART must chime again')
+  assert.equal(chimeCount, 2, 're-entering immediately after PART within 5m cooldown must not re-chime')
   nowTime += 6 * 60 * 1000
   await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), null)
   assert.equal(state.watchBar.hidden, true)
 
-  // Re-entering via GQL chatters (alice as MOD) chimes again; IRC PART suppresses stale GQL cache for 3m without false re-chime
+  // Re-entering via GQL chatters (alice as MOD) after >5m offline chimes again; IRC PART suppresses stale GQL cache for 3m without false re-chime
   gqlMods = [{ login: 'alice' }]
   await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
-  assert.equal(chimeCount, 4, 'MOD returning to chatters after being offline must chime again')
+  assert.equal(chimeCount, 3, 'MOD returning to chatters after >=5m offline must chime again')
 
   const evPartAlice = new env.MessageEvent('message', {
     data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
@@ -4963,16 +4963,16 @@ test('Twitch community watch: IRC JOIN/PART triggers online/offline, excludes ch
   nowTime += 30 * 1000
   await env.api.pollCommunityWatch(state)
   assert.equal(state.button.getAttribute('data-watch-online'), null, 'stale chatters cache within 3m after PART must not bounce alice back online')
-  assert.equal(chimeCount, 4)
+  assert.equal(chimeCount, 3)
 
-  // Explicit IRC JOIN while still in grace clears PART suppression and chimes again
+  // Explicit IRC JOIN while still in grace clears PART suppression without re-chiming (within 5m cooldown)
   const evRejoinAlice = new env.MessageEvent('message', {
     data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
     target: ircSocket,
   })
   assert.equal(evRejoinAlice.data, '')
   assert.equal(state.button.getAttribute('data-watch-online'), 'true')
-  assert.equal(chimeCount, 5, 'explicit JOIN after PART clears suppression and chimes again')
+  assert.equal(chimeCount, 3, 'explicit JOIN after PART within 5m cooldown clears suppression without re-chiming')
   env.api.unmount()
 })
 
@@ -6097,4 +6097,214 @@ test('Twitch pass-2 fixes: CLEARCHAT skips old archive, deleted-tag/existing mut
   env.api.syncPinnedStreamers()
   assert.equal(liveRow.style.order, '')
   assert.equal(offRow.style.order, '', 'unpinning all streamers clears inline order')
+})
+
+test('Twitch community watch: suppresses phantom re-chimes from flaps, partial GQL errors, tab return, line ID hydration, and overlapping suspended AudioContext resumes', async () => {
+  let nowTime = 1_700_000_000_000
+  let chimeCount = 0
+  let gqlResponse = { data: { channel: { chatters: { moderators: [{ login: 'alice' }], vips: [] } } } }
+
+  class CountAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { chimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+    suspend() { this.state = 'suspended'; return Promise.resolve() }
+  }
+
+  const env = boot({
+    now: () => nowTime,
+    AudioContext: CountAudioContext,
+    saved: JSON.stringify({ watchUsers: ['alice', 'bob'] }),
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return gqlResponse },
+    }),
+  })
+
+  const stream = env.document.body.appendChild(new env.Element('div'))
+  stream.className = 'stream-chat'
+  const header = stream.appendChild(new env.Element('div'))
+  header.className = 'stream-chat-header'
+  const host = stream.appendChild(new env.Element('div'))
+  const scroller = host.appendChild(new env.Element('div'))
+  scroller.setAttribute('data-a-target', 'chat-scroller')
+
+  // Pre-existing chat line for bob without message ID must not trigger chime when React hydrates message ID later
+  const preExistingBob = env.message('bob', 'old message', '', '')
+  scroller.appendChild(preExistingBob.line)
+
+  env.api.refresh()
+  const state = env.api.mounted
+  await env.api.getCommunityWatchState('sample_channel').inflight
+  assert.equal(chimeCount, 1, 'initial alice MOD arrival chimes once')
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+
+  // React hydrates message ID on the pre-existing bob line -> must NOT trigger speech chime
+  preExistingBob.line.__reactFiber$test = {
+    memoizedProps: { message: { id: 'bob-hydrated-id', user: { login: 'bob', displayName: 'bob' } } },
+  }
+  env.api.captureMutations([{ addedNodes: [], target: preExistingBob.line }], state.history)
+  assert.equal(chimeCount, 1, 'ID hydration on pre-existing line must not trigger watch speech chime')
+
+  const ircSocket = { url: 'wss://irc-ws.chat.twitch.tv/', readyState: 1, send() {}, addEventListener() {} }
+
+  // 1. Brief PART -> JOIN or chat speech within 5m cooldown does not re-chime
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  nowTime += 30 * 1000
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1, 'brief PART->JOIN within 5m cooldown must not re-chime')
+
+  // 2. Spurious PART while still in GQL chatters (3m grace expires on 4m poll) rebounds without re-chiming
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  nowTime += 4 * 60 * 1000
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1, 'rebound after 3m PART grace must not re-chime')
+
+  // 3. Non-integrity GQL error & partial null chatters preserve online state without re-chiming
+  gqlResponse = {
+    errors: [{ message: 'service unavailable' }],
+    data: { channel: { chatters: { moderators: [], vips: [] } } },
+  }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true', 'GQL errors must preserve online state')
+  assert.equal(env.api.getCommunityWatchState('sample_channel').lastError, 'error')
+
+  gqlResponse = { data: { channel: { chatters: { moderators: null, vips: null } } } }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true', 'partial null chatters must preserve online state')
+  assert.equal(env.api.getCommunityWatchState('sample_channel').lastError, 'error')
+
+  gqlResponse = { data: { channel: { chatters: { moderators: [{ login: 'alice' }], vips: [] } } } }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1, 'recovery after GQL error/partial response must not re-chime')
+
+  // 4. Single transient empty GQL poll followed by recovery within 5m does not re-chime
+  gqlResponse = { data: { channel: { chatters: { moderators: [], vips: [] } } } }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  nowTime += 60 * 1000
+  gqlResponse = { data: { channel: { chatters: { moderators: [{ login: 'alice' }], vips: [] } } } }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1, 'transient empty GQL poll recovering within 5m must not re-chime')
+
+  // 5. Chat speech within 5m of PART also does not re-chime
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  nowTime += 60 * 1000
+  const aliceSpeech = env.message('alice', 'still here', 'Moderator', 'alice-flap-1')
+  scroller.appendChild(aliceSpeech.line)
+  env.api.captureMutations([{ addedNodes: [aliceSpeech.line], target: scroller }], state.history)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 1, 'speech within 5m of PART must not re-chime')
+
+  // 6. Genuine >=5m continuous offline absence followed by return DOES chime again
+  gqlResponse = { data: { channel: { chatters: { moderators: [], vips: [] } } } }
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv PART #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  nowTime += 5 * 60 * 1000
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), null)
+  gqlResponse = { data: { channel: { chatters: { moderators: [{ login: 'alice' }], vips: [] } } } }
+  await env.api.pollCommunityWatch(state)
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 2, 'returning after >=5m continuous offline absence must chime again')
+
+  // 7. Tab return (visibilitychange) after >5m while user had ircOnline entry does not falsely re-chime
+  void new env.MessageEvent('message', {
+    data: ':alice!alice@alice.tmi.twitch.tv JOIN #sample_channel\r\n',
+    target: ircSocket,
+  }).data
+  env.document.hidden = true
+  env.document.listeners.get('visibilitychange')()
+  nowTime += 6 * 60 * 1000
+  env.document.hidden = false
+  env.document.listeners.get('visibilitychange')()
+  await env.api.getCommunityWatchState('sample_channel').inflight
+  assert.equal(state.button.getAttribute('data-watch-online'), 'true')
+  assert.equal(chimeCount, 2, 'visibilitychange after >5m must not falsely re-chime when GQL confirms alice is still online')
+  env.api.unmount()
+
+  // 8. Suspended AudioContext deduplicates concurrent resumes and unmount cancels in-flight resume chime
+  let suspendedChimeCount = 0
+  const resumeResolvers = []
+  let activeSuspendedCtx = null
+  class SuspendedAudioContext {
+    constructor() { this.state = 'suspended'; this.currentTime = 0; this.destination = {}; activeSuspendedCtx = this }
+    resume() {
+      return new Promise(resolve => {
+        resumeResolvers.push(() => { this.state = 'running'; resolve() })
+      })
+    }
+    createOscillator() {
+      let recorded = false
+      return {
+        type: '',
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start(t) { if (!recorded && t === 0) { suspendedChimeCount++; recorded = true } },
+        stop() {},
+      }
+    }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+    suspend() { this.state = 'suspended'; return Promise.resolve() }
+  }
+  const suspendEnv = boot({
+    now: () => nowTime,
+    AudioContext: SuspendedAudioContext,
+    saved: JSON.stringify({ watchUsers: ['alice'] }),
+  })
+  const sStream = suspendEnv.document.body.appendChild(new suspendEnv.Element('div'))
+  sStream.className = 'stream-chat'
+  const sHeader = sStream.appendChild(new suspendEnv.Element('div'))
+  sHeader.className = 'stream-chat-header'
+  const sHost = sStream.appendChild(new suspendEnv.Element('div'))
+  const sScroller = sHost.appendChild(new suspendEnv.Element('div'))
+  sScroller.setAttribute('data-a-target', 'chat-scroller')
+  suspendEnv.api.refresh()
+
+  assert.equal(suspendEnv.api.playCommunityWatchSound(), true)
+  assert.equal(suspendEnv.api.playCommunityWatchSound(), true)
+  assert.equal(resumeResolvers.length, 1, 'concurrent non-force calls deduplicate while resume is pending')
+  resumeResolvers.shift()()
+  for (let i = 0; i < 6; i++) await Promise.resolve()
+  assert.equal(suspendedChimeCount, 1, 'deduplicated resume plays exactly one chime')
+
+  // Suspend again, trigger a resume, unmount before it resolves -> must NOT chime post-unmount
+  activeSuspendedCtx.state = 'suspended'
+  assert.equal(suspendEnv.api.playCommunityWatchSound(), true)
+  assert.equal(resumeResolvers.length, 1)
+  suspendEnv.api.unmount()
+  resumeResolvers.shift()()
+  for (let i = 0; i < 6; i++) await Promise.resolve()
+  assert.equal(suspendedChimeCount, 1, 'unmount must cancel pending suspended AudioContext chime')
 })

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.4
+// @version     0.17.5
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -39,6 +39,7 @@
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
+  const COMMUNITY_RENOTIFY_COOLDOWN_MS = 5 * 60 * 1000
   const WATCH_PULSE_DURATION_MS = 3200
   const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
@@ -2062,13 +2063,19 @@
 
   const noteWatchSpeechOnce = (line, message, history, isLiveMutation, deletedInfo = null) => {
     if (!line || !message?.user) return false
-    const noteKey = message.id
-      ? `id:${message.id}`
-      : `${message.user}\0${String(message.body?.textContent || '')}`
+    const prevNote = watchSpeechNotedLines.get(line)
+    const sameLineMessage = Boolean(
+      prevNote &&
+      prevNote.user === message.user &&
+      (!prevNote.id || !message.id || prevNote.id === message.id)
+    )
     const alreadyNoted =
-      watchSpeechNotedLines.get(line) === noteKey ||
+      sameLineMessage ||
       Boolean(message.id && watchSpeechNotedIds.has(message.id))
-    watchSpeechNotedLines.set(line, noteKey)
+    watchSpeechNotedLines.set(line, {
+      user: message.user,
+      id: message.id || prevNote?.id || '',
+    })
     if (message.id) {
       watchSpeechNotedIds.delete(message.id)
       if (watchSpeechNotedIds.size >= MAX_DELETED_CACHE) {
@@ -3056,6 +3063,7 @@
   let tooltipDismissBound = false
   let watchAudioContext = null
   let watchAudioSuspendTimer = 0
+  let watchAudioResumePending = null
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -3115,9 +3123,18 @@
       const ctx = watchAudioContext
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
         const triggeredAt = Date.now()
+        if (!force && watchAudioResumePending?.ctx === ctx && triggeredAt - watchAudioResumePending.at < 1500) {
+          return true
+        }
+        const pending = { ctx, at: triggeredAt }
+        watchAudioResumePending = pending
         Promise.resolve(ctx.resume()).then(() => {
+          if (watchAudioResumePending !== pending) return
+          watchAudioResumePending = null
           if (ctx.state === 'running' && Date.now() - triggeredAt < 1500) scheduleWatchChime(ctx)
-        }).catch(() => {})
+        }).catch(() => {
+          if (watchAudioResumePending === pending) watchAudioResumePending = null
+        })
         return true
       }
       if (!ctx.state || ctx.state === 'running') {
@@ -3143,6 +3160,7 @@
         partedAt: new Map(),
         online: [],
         notifiedOnline: new Set(),
+        offlineSince: new Map(),
         lastCheckedAt: 0,
         lastError: '',
         needsIntegrity: false,
@@ -3191,6 +3209,7 @@
     if (!watchSet.size) {
       watchState.online = []
       watchState.notifiedOnline.clear()
+      watchState.offlineSince.clear()
       watchState.partedAt.clear()
       return watchState.online
     }
@@ -3213,7 +3232,25 @@
     matches.sort((a, b) => a.login.localeCompare(b.login))
     const onlineLogins = new Set(matches.map(item => item.login))
     for (const login of [...watchState.notifiedOnline]) {
-      if (!onlineLogins.has(login)) watchState.notifiedOnline.delete(login)
+      if (!watchSet.has(login) || login === channelOwner) {
+        watchState.notifiedOnline.delete(login)
+        watchState.offlineSince.delete(login)
+        continue
+      }
+      const since = watchState.offlineSince.get(login)
+      if (Number.isFinite(since) && now - since >= COMMUNITY_RENOTIFY_COOLDOWN_MS) {
+        watchState.notifiedOnline.delete(login)
+        watchState.offlineSince.delete(login)
+        continue
+      }
+      if (onlineLogins.has(login)) {
+        watchState.offlineSince.delete(login)
+      } else if (!Number.isFinite(since)) {
+        watchState.offlineSince.set(login, now)
+      }
+    }
+    for (const login of [...watchState.offlineSince.keys()]) {
+      if (!watchState.notifiedOnline.has(login)) watchState.offlineSince.delete(login)
     }
     watchState.online = matches
     return matches
@@ -3226,7 +3263,10 @@
     if (!watchState?.online?.length) return false
     const newlyOnline = watchState.online.filter(item => !watchState.notifiedOnline.has(item.login))
     if (!newlyOnline.length) return false
-    for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
+    for (const item of newlyOnline) {
+      watchState.notifiedOnline.add(item.login)
+      watchState.offlineSince.delete(item.login)
+    }
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
     if (activeState) triggerWatchButtonPulse(activeState)
@@ -3277,8 +3317,13 @@
           }
           return null
         }
+        if (errors.length > 0) {
+          watchState.lastError = 'error'
+          return null
+        }
         const chatters = payload?.data?.channel?.chatters
-        if (!chatters || typeof chatters !== 'object') {
+        if (!chatters || typeof chatters !== 'object' ||
+          !Array.isArray(chatters.moderators) || !Array.isArray(chatters.vips)) {
           watchState.lastError = 'error'
           return null
         }
@@ -5212,6 +5257,7 @@
     stopCommunityWatchTimer(mounted)
     clearWatchPulseTimer(mounted)
     clearWatchAudioSuspendTimer()
+    watchAudioResumePending = null
     if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
       Promise.resolve(watchAudioContext.suspend()).catch(() => {})
     }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Tweaks",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "整合 Twitch 播放器與聊天室強化功能。",
   "permissions": [
     "storage",

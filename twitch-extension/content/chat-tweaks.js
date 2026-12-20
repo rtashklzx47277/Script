@@ -34,6 +34,7 @@
   const COMMUNITY_RETRY_COOLDOWN_MS = 5000
   const COMMUNITY_CHAT_SEEN_TTL_MS = 5 * 60 * 1000
   const COMMUNITY_PART_GRACE_MS = 3 * 60 * 1000
+  const COMMUNITY_RENOTIFY_COOLDOWN_MS = 5 * 60 * 1000
   const WATCH_TITLE_PREFIX_RE = /^🟢(?:\(\d+\))?\s+/
   const COMMUNITY_WATCH_QUERY = 'query($login: String!) { channel(name: $login) { chatters { moderators { login } vips { login } } } }'
   const IRC_WS_URL = 'wss://irc-ws.chat.twitch.tv'
@@ -2363,13 +2364,19 @@
 
   const noteWatchSpeechOnce = (line, message, history, isLiveMutation, deletedInfo = null) => {
     if (!line || !message?.user) return false
-    const noteKey = message.id
-      ? `id:${message.id}`
-      : `${message.user}\0${String(message.body?.textContent || '')}`
+    const prevNote = watchSpeechNotedLines.get(line)
+    const sameLineMessage = Boolean(
+      prevNote &&
+      prevNote.user === message.user &&
+      (!prevNote.id || !message.id || prevNote.id === message.id)
+    )
     const alreadyNoted =
-      watchSpeechNotedLines.get(line) === noteKey ||
+      sameLineMessage ||
       Boolean(message.id && watchSpeechNotedIds.has(message.id))
-    watchSpeechNotedLines.set(line, noteKey)
+    watchSpeechNotedLines.set(line, {
+      user: message.user,
+      id: message.id || prevNote?.id || '',
+    })
     if (message.id) {
       watchSpeechNotedIds.delete(message.id)
       if (watchSpeechNotedIds.size >= MAX_DELETED_CACHE) {
@@ -3388,6 +3395,7 @@
   let tooltipDismissBound = false
   let watchAudioContext = null
   let watchAudioSuspendTimer = 0
+  let watchAudioResumePending = null
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -3447,9 +3455,18 @@
       const ctx = watchAudioContext
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
         const triggeredAt = Date.now()
+        if (!force && watchAudioResumePending?.ctx === ctx && triggeredAt - watchAudioResumePending.at < 1500) {
+          return true
+        }
+        const pending = { ctx, at: triggeredAt }
+        watchAudioResumePending = pending
         Promise.resolve(ctx.resume()).then(() => {
+          if (watchAudioResumePending !== pending) return
+          watchAudioResumePending = null
           if (ctx.state === 'running' && Date.now() - triggeredAt < 1500) scheduleWatchChime(ctx)
-        }).catch(() => {})
+        }).catch(() => {
+          if (watchAudioResumePending === pending) watchAudioResumePending = null
+        })
         return true
       }
       if (!ctx.state || ctx.state === 'running') {
@@ -3475,6 +3492,7 @@
         partedAt: new Map(),
         online: [],
         notifiedOnline: new Set(),
+        offlineSince: new Map(),
         lastCheckedAt: 0,
         lastError: '',
         needsIntegrity: false,
@@ -3523,6 +3541,7 @@
     if (!watchSet.size) {
       watchState.online = []
       watchState.notifiedOnline.clear()
+      watchState.offlineSince.clear()
       watchState.partedAt.clear()
       return watchState.online
     }
@@ -3545,7 +3564,25 @@
     matches.sort((a, b) => a.login.localeCompare(b.login))
     const onlineLogins = new Set(matches.map(item => item.login))
     for (const login of [...watchState.notifiedOnline]) {
-      if (!onlineLogins.has(login)) watchState.notifiedOnline.delete(login)
+      if (!watchSet.has(login) || login === channelOwner) {
+        watchState.notifiedOnline.delete(login)
+        watchState.offlineSince.delete(login)
+        continue
+      }
+      const since = watchState.offlineSince.get(login)
+      if (Number.isFinite(since) && now - since >= COMMUNITY_RENOTIFY_COOLDOWN_MS) {
+        watchState.notifiedOnline.delete(login)
+        watchState.offlineSince.delete(login)
+        continue
+      }
+      if (onlineLogins.has(login)) {
+        watchState.offlineSince.delete(login)
+      } else if (!Number.isFinite(since)) {
+        watchState.offlineSince.set(login, now)
+      }
+    }
+    for (const login of [...watchState.offlineSince.keys()]) {
+      if (!watchState.notifiedOnline.has(login)) watchState.offlineSince.delete(login)
     }
     watchState.online = matches
     return matches
@@ -3555,7 +3592,10 @@
     if (!watchState?.online?.length) return false
     const newlyOnline = watchState.online.filter(item => !watchState.notifiedOnline.has(item.login))
     if (!newlyOnline.length) return false
-    for (const item of newlyOnline) watchState.notifiedOnline.add(item.login)
+    for (const item of newlyOnline) {
+      watchState.notifiedOnline.add(item.login)
+      watchState.offlineSince.delete(item.login)
+    }
     const activeState = state?.history?.channel === watchState.channel ? state : null
     const activeSettings = activeState?.history?.settings || globalSettings
     if (activeSettings?.watchSound !== false) playCommunityWatchSound()
@@ -3602,8 +3642,13 @@
           }
           return null
         }
+        if (errors.length > 0) {
+          watchState.lastError = 'error'
+          return null
+        }
         const chatters = payload?.data?.channel?.chatters
-        if (!chatters || typeof chatters !== 'object') {
+        if (!chatters || typeof chatters !== 'object' ||
+          !Array.isArray(chatters.moderators) || !Array.isArray(chatters.vips)) {
           watchState.lastError = 'error'
           return null
         }
@@ -5712,6 +5757,7 @@
     pendingDeletedMarks.clear()
     stopCommunityWatchTimer(mounted)
     clearWatchAudioSuspendTimer()
+    watchAudioResumePending = null
     if (watchAudioContext?.state === 'running' && typeof watchAudioContext.suspend === 'function') {
       Promise.resolve(watchAudioContext.suspend()).catch(() => {})
     }
