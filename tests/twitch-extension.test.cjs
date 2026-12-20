@@ -237,7 +237,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.19')
+  assert.equal(manifest.version, '1.0.20')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -3174,6 +3174,18 @@ test('extension chat-tweaks: watch chime suppresses brief flaps, 3m PART grace r
       return out
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null }
+    cloneNode(deep = false) {
+      const copy = new El(this.tagName)
+      for (const a of this.attributes) copy.setAttribute(a.name, a.value)
+      copy._textContent = this._textContent
+      copy.value = this.value
+      copy.checked = this.checked
+      Object.assign(copy.style, this.style)
+      if (deep) {
+        for (const c of this.children) copy.appendChild(c.nodeType === 3 ? new TextNode(c.textContent) : c.cloneNode(true))
+      }
+      return copy
+    }
     getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 } }
   }
 
@@ -3321,4 +3333,273 @@ test('extension chat-tweaks: watch chime suppresses brief flaps, 3m PART grace r
   gqlResponse = { data: { channel: { chatters: { moderators: [{ login: 'alice' }], vips: [] } } } }
   await runRefreshPoll()
   assert.equal(chimeCount, 2, 'returning after >=5m continuous offline absence must chime again')
+})
+
+test('extension chat-tweaks: VOD source switcher displays saved live history via GQL owner and keeps VOD capture isolated', async () => {
+  class El {
+    constructor(tag) {
+      this.tagName = String(tag).toLowerCase()
+      this.localName = this.tagName
+      this.nodeType = 1
+      this.children = []
+      this.childNodes = this.children
+      this.attributes = []
+      this.attrs = new Map()
+      this.parentElement = null
+      this.style = {}
+      this.listeners = new Map()
+      this._textContent = ''
+      this.value = ''
+      this.checked = false
+      this.hidden = false
+      this.isConnected = true
+      const self = this
+      this.classList = {
+        add(...names) { const s = new Set((self.className || '').split(/\s+/).filter(Boolean)); names.forEach((n) => s.add(n)); self.className = [...s].join(' ') },
+        remove(...names) { const s = new Set((self.className || '').split(/\s+/).filter(Boolean)); names.forEach((n) => s.delete(n)); self.className = [...s].join(' ') },
+        toggle(n, f) { const h = this.contains(n); const next = f === undefined ? !h : Boolean(f); next ? this.add(n) : this.remove(n); return next },
+        contains(n) { return (self.className || '').split(/\s+/).filter(Boolean).includes(n) },
+      }
+    }
+    set className(v) { this.setAttribute('class', v) }
+    get className() { return this.attrs.get('class') || '' }
+    get innerHTML() { return this._textContent || this.children.map((c) => c.nodeType === 3 ? c.textContent : `<${c.tagName}>${c.innerHTML}</${c.tagName}>`).join('') }
+    get textContent() { return this._textContent + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this._textContent = String(v); this.children.length = 0 }
+    get firstChild() { return this.children[0] || null }
+    get lastElementChild() { return this.children.at(-1) || null }
+    get previousElementSibling() { const idx = this.parentElement?.children.indexOf(this) ?? -1; return idx > 0 ? this.parentElement.children[idx - 1] : null }
+    get nextElementSibling() { const idx = this.parentElement?.children.indexOf(this) ?? -1; return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null }
+    appendChild(child) {
+      if (child.parentElement) child.parentElement.removeChild(child)
+      child.parentElement = this
+      this.children.push(child)
+      return child
+    }
+    insertBefore(child, ref) {
+      if (child.parentElement) child.parentElement.removeChild(child)
+      child.parentElement = this
+      const idx = ref ? this.children.indexOf(ref) : -1
+      if (idx === -1) this.children.push(child)
+      else this.children.splice(idx, 0, child)
+      return child
+    }
+    removeChild(child) { const i = this.children.indexOf(child); if (i !== -1) this.children.splice(i, 1); child.parentElement = null; return child }
+    replaceWith(node) { if (!this.parentElement) return; const idx = this.parentElement.children.indexOf(this); if (idx !== -1) { this.parentElement.children[idx] = node; node.parentElement = this.parentElement; this.parentElement = null } }
+    remove() { this.parentElement?.removeChild(this) }
+    replaceChildren(...nodes) { this.children.length = 0; this._textContent = ''; for (const n of nodes) this.appendChild(n) }
+    setAttribute(name, value) {
+      const s = String(value)
+      this.attrs.set(name, s)
+      if (name === 'hidden') this.hidden = s === 'until-found' ? 'until-found' : true
+      const existing = this.attributes.find((a) => a.name === name)
+      if (existing) existing.value = s
+      else this.attributes.push({ name, value: s })
+    }
+    getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null }
+    removeAttribute(name) { this.attrs.delete(name); if (name === 'hidden') this.hidden = false; const i = this.attributes.findIndex((a) => a.name === name); if (i !== -1) this.attributes.splice(i, 1) }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn) }
+    removeEventListener(type, fn) { const list = this.listeners.get(type); if (list) this.listeners.set(type, list.filter((f) => f !== fn)) }
+    dispatchEvent(evt) { for (const fn of this.listeners.get(evt.type) || []) fn.call(this, evt) }
+    contains(node) { let cur = node; while (cur) { if (cur === this) return true; cur = cur.parentElement } return false }
+    matches(selector) {
+      return selector.split(',').some((raw) => {
+        const part = raw.trim()
+        if (!part) return false
+        if (part.startsWith('.')) return this.classList.contains(part.slice(1))
+        const attr = part.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (attr) return attr[2] === undefined ? this.attrs.has(attr[1]) : this.getAttribute(attr[1]) === attr[2]
+        const tagClass = part.match(/^([a-z0-9-]+)\.([a-z0-9_-]+)$/i)
+        if (tagClass) return this.tagName === tagClass[1].toLowerCase() && this.classList.contains(tagClass[2])
+        return part.toLowerCase() === this.tagName
+      })
+    }
+    closest(selector) { let cur = this; while (cur) { if (cur.matches(selector)) return cur; cur = cur.parentElement } return null }
+    querySelectorAll(selector) {
+      const out = []
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (c.nodeType === 1 && c.matches(selector)) out.push(c)
+          walk(c)
+        }
+      }
+      walk(this)
+      return out
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null }
+    cloneNode(deep = false) {
+      const copy = new El(this.tagName)
+      for (const a of this.attributes) copy.setAttribute(a.name, a.value)
+      copy._textContent = this._textContent
+      copy.value = this.value
+      copy.checked = this.checked
+      Object.assign(copy.style, this.style)
+      if (deep) {
+        for (const c of this.children) copy.appendChild(c.nodeType === 3 ? new TextNode(c.textContent) : c.cloneNode(true))
+      }
+      return copy
+    }
+    getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 } }
+  }
+  class TextNode { constructor(t) { this.nodeType = 3; this.textContent = String(t) } }
+
+  const nowTime = new Date(2026, 11, 20, 12, 0, 0).getTime()
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [nowTime])) }
+    static now() { return nowTime }
+  }
+
+  const database = fakeIndexedDB()
+  database.records.set('shroud\0saved-live-1', {
+    scope: 'shroud',
+    storageId: 'saved-live-1',
+    id: 'saved-live-1',
+    user: 'mod_alpha',
+    createdAt: nowTime - 60_000,
+    order: 1,
+    expiresAt: nowTime + 6 * 24 * 60 * 60 * 1000,
+    vodOffset: null,
+    broadcastAt: null,
+    moderator: true,
+    broadcaster: false,
+    vip: false,
+    verified: false,
+    reply: null,
+    deletedReason: '',
+    deletedDuration: null,
+    fingerprint: 'fp-live-1',
+    tree: {
+      tag: 'div',
+      attributes: [['class', 'ttc-message']],
+      children: [
+        { tag: 'time', attributes: [['class', 'ttc-time']], children: [{ text: '11:59:00' }] },
+        { tag: 'strong', children: [{ text: 'mod_alpha' }] },
+        { tag: 'span', children: [{ text: ': saved live hello' }] },
+      ],
+    },
+  })
+
+  const htmlEl = new El('html')
+  const head = htmlEl.appendChild(new El('head'))
+  const body = htmlEl.appendChild(new El('body'))
+  const vodWrap = body.appendChild(new El('div'))
+  vodWrap.className = 'video-chat'
+  const vodHeader = vodWrap.appendChild(new El('div'))
+  vodHeader.className = 'video-chat__header'
+  const vodListWrap = vodWrap.appendChild(new El('div'))
+  vodListWrap.className = 'video-chat__message-list-wrapper'
+  const vodScroller = vodListWrap.appendChild(new El('div'))
+  vodScroller.className = 'scrollable-area'
+
+  const vodMsg = vodScroller.appendChild(new El('div'))
+  vodMsg.className = 'vod-message'
+  vodMsg.setAttribute('data-a-target', 'chat-line-message')
+  const vodAuthor = vodMsg.appendChild(new El('a'))
+  vodAuthor.className = 'video-chat__message-author'
+  vodAuthor.setAttribute('href', '/mod_vod')
+  const vodName = vodAuthor.appendChild(new El('span'))
+  vodName.setAttribute('data-a-target', 'chat-message-username')
+  vodName.setAttribute('data-a-user', 'mod_vod')
+  vodName.textContent = 'mod_vod'
+  const vodBadge = vodAuthor.appendChild(new El('img'))
+  vodBadge.className = 'chat-badge'
+  vodBadge.setAttribute('alt', 'Moderator')
+  vodBadge.setAttribute('src', 'https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/1')
+  const vodBody = vodMsg.appendChild(new El('span'))
+  vodBody.setAttribute('data-a-target', 'chat-line-message-body')
+  vodBody.textContent = 'vod clip message'
+  vodMsg.__reactFiber$test = {
+    memoizedProps: { timeStampOffset: 45, message: { id: 'vod-1', contentOffsetSeconds: 45, user: { login: 'mod_vod', displayName: 'mod_vod' } } },
+  }
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    title: 'VOD - Twitch',
+    head,
+    body,
+    documentElement: htmlEl,
+    createElement: (t) => new El(t),
+    createElementNS: (_ns, t) => new El(t),
+    createTextNode: (t) => new TextNode(t),
+    querySelectorAll: (sel) => htmlEl.querySelectorAll(sel),
+    querySelector: (sel) => htmlEl.querySelector(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+
+  let resolveGql = null
+  const fakeTimers = createFakeTimers()
+  const localMap = new Map()
+  const win = {
+    document: doc,
+    indexedDB: database,
+    location: { href: 'https://www.twitch.tv/videos/555666', pathname: '/videos/555666' },
+    history: { pushState: () => {}, replaceState: () => {} },
+    localStorage: { getItem: (k) => (localMap.has(k) ? localMap.get(k) : null), setItem: (k, v) => localMap.set(k, String(v)) },
+    MutationObserver: class { observe() {} disconnect() {} },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ fontFamily: 'Inter', fontSize: '14px', fontWeight: '400', lineHeight: '19.6px', color: 'rgb(239,239,241)' }),
+    fetch: () => new Promise((resolve) => { resolveGql = resolve }),
+    __twitchTweaksExt: {
+      getConfig: () => ({ ...configApi.DEFAULT_CONFIG }),
+      getSyncedData: () => ({
+        chatSettings: { ...configApi.DEFAULT_CHAT_SETTINGS, moderators: true },
+        pinnedStreamers: [],
+        favoriteEmotes: [],
+        hydrated: true,
+      }),
+      onConfigChange: () => () => {},
+      onStorageSync: () => () => {},
+      saveChatSettings: () => {},
+      saveFavoriteEmotes: () => {},
+      savePinnedStreamers: () => {},
+      updateWatchStatus: () => {},
+    },
+  }
+  win.window = win
+  win.globalThis = win
+
+  runScript('content/chat-tweaks.js', {
+    ...win,
+    performance: { now: () => nowTime },
+    setTimeout: fakeTimers.setTimeout,
+    clearTimeout: fakeTimers.clearTimeout,
+    setInterval: fakeTimers.setInterval,
+    clearInterval: fakeTimers.clearInterval,
+    console,
+    Date: FakeDate,
+    URL,
+  })
+  for (let i = 0; i < 10; i++) await flushMicrotasks()
+
+  doc.querySelector('.ttc-toggle').dispatchEvent({ type: 'click' })
+  const vodSourceBtn = doc.querySelector('.ttc-vod-source-vod')
+  const liveSourceBtn = doc.querySelector('.ttc-vod-source-live')
+  const timeModes = doc.querySelector('.ttc-vod-time-modes')
+  assert.equal(liveSourceBtn.getAttribute('aria-disabled'), 'true')
+  assert.equal(timeModes.hidden, false)
+  assert.equal(doc.querySelector('.ttc-list').textContent.includes('vod clip message'), true)
+
+  resolveGql({
+    ok: true,
+    async json() {
+      return { data: { video: { id: '555666', createdAt: new Date(nowTime - 3600_000).toISOString(), broadcastType: 'ARCHIVE', owner: { login: 'shroud' } } } }
+    },
+  })
+  for (let i = 0; i < 10; i++) await flushMicrotasks()
+  assert.equal(liveSourceBtn.getAttribute('aria-disabled'), 'false')
+
+  liveSourceBtn.dispatchEvent({ type: 'click', currentTarget: liveSourceBtn })
+  for (let i = 0; i < 15; i++) await flushMicrotasks()
+  assert.equal(liveSourceBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(timeModes.hidden, true)
+  assert.equal(doc.querySelector('.ttc-list').textContent.includes('saved live hello'), true)
+  assert.equal(doc.querySelector('.ttc-list').textContent.includes('vod clip message'), false)
+
+  vodSourceBtn.dispatchEvent({ type: 'click', currentTarget: vodSourceBtn })
+  assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(timeModes.hidden, false)
+  assert.equal(doc.querySelector('.ttc-list').textContent.includes('vod clip message'), true)
 })

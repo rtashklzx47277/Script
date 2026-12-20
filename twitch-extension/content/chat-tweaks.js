@@ -65,6 +65,7 @@
   const RESERVED_PATHS = new Set(['directory', 'downloads', 'settings', 'subscriptions', 'wallet', 'inventory', 'videos', 'popout', 'moderator', 'search', 'p', 'jobs', 'turbo', 'prime'])
   const histories = new Map()
   const vodStartCache = new Map()
+  const vodOwnerCache = new Map()
   const vodStartRequests = new Map()
   const communityWatchStates = new Map()
   const deletedMessages = new Map()
@@ -548,17 +549,37 @@
     } catch (_) { return '' }
   }
 
-  const getVodOwner = () => {
+  const setVodOwnerCache = (vodId, login) => {
+    const normalized = normalizeLogin(login)
+    if (!vodId || !normalized) return ''
+    vodOwnerCache.delete(vodId)
+    vodOwnerCache.set(vodId, normalized)
+    if (vodOwnerCache.size > MAX_VOD_START_CACHE) vodOwnerCache.delete(vodOwnerCache.keys().next().value)
+    return normalized
+  }
+
+  const getVodOwner = (history = null) => {
+    const activeChannel = history?.channel || getChannel()
+    const vodId = activeChannel?.startsWith('vod:') ? activeChannel.slice(4) : ''
+    let found = ''
     for (const container of $$('.channel-info-content, [data-a-target="user-channel-header-item"], [data-a-target="watch-mode-to-channel-link"]')) {
       for (const link of container.tagName?.toLowerCase() === 'a' ? [container] : $$('a', container)) {
         const login = loginFromHref(link.getAttribute('href'))
-        if (login) return login
+        if (login) { found = login; break }
       }
+      if (found) break
     }
-    const parts = location.pathname.toLowerCase().split('/').filter(Boolean)
-    if (parts.length >= 3 && parts[1] === 'video' && /^\d+$/.test(parts[2]) &&
-      /^[a-z0-9_]{1,25}$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) return parts[0]
-    return ''
+    if (!found) {
+      const parts = location.pathname.toLowerCase().split('/').filter(Boolean)
+      if (parts.length >= 3 && parts[1] === 'video' && /^\d+$/.test(parts[2]) &&
+        /^[a-z0-9_]{1,25}$/.test(parts[0]) && !RESERVED_PATHS.has(parts[0])) found = parts[0]
+    }
+    if (!found) found = normalizeLogin(history?.vodOwner) || (vodId ? (vodOwnerCache.get(vodId) || '') : '')
+    if (found && vodId) {
+      setVodOwnerCache(vodId, found)
+      if (history?.channel?.startsWith('vod:')) history.vodOwner = found
+    }
+    return found
   }
 
   const getChannel = () => {
@@ -671,6 +692,7 @@
     }
     globalSettings = cloneSettings(next)
     for (const item of histories.values()) item.settings = cloneSettings(next)
+    if (mounted?.liveHistory) mounted.liveHistory.settings = cloneSettings(next)
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
       ext?.saveChatSettings?.(next)
@@ -1061,7 +1083,7 @@
           method: 'POST',
           headers: { 'Client-ID': GQL_CLIENT_ID, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            query: 'query($id: ID!) { video(id: $id) { id createdAt publishedAt broadcastType } }',
+            query: 'query($id: ID!) { video(id: $id) { id createdAt publishedAt broadcastType owner { login } } }',
             variables: { id: vodId },
           }),
           ...(signal ? { signal } : {}),
@@ -1073,6 +1095,8 @@
           setVodStartCache(vodId, { value: null, retryAfter: Date.now() + GQL_RETRY_COOLDOWN_MS })
           return null
         }
+        const ownerLogin = normalizeLogin(video.owner?.login)
+        if (ownerLogin) setVodOwnerCache(vodId, ownerLogin)
         const broadcastType = String(video.broadcastType || '').toUpperCase()
         if (broadcastType && broadcastType !== 'ARCHIVE') {
           setVodStartCache(vodId, { value: null, retryAfter: Infinity })
@@ -1321,8 +1345,20 @@
       _authorName: authorMeta.name, _authorColor: authorMeta.color, _history: history,
     })
   }
+  const getViewHistory = state => {
+    if (!state?.history) return null
+    if (state.history.channel.startsWith('vod:') && state.vodSource === 'live') {
+      const owner = getVodOwner(state.history)
+      if (owner) {
+        if (state.liveHistory?.channel !== owner) state.liveHistory = getHistory(owner)
+        return state.liveHistory
+      }
+    }
+    return state.history
+  }
+
   const updateArchiveStatus = history => {
-    if (mounted?.history !== history || !mounted.panel) return
+    if (!mounted || getViewHistory(mounted) !== history || !mounted.panel) return
     const status = $('.ttc-history-status', mounted.panel)
     if (!status) return
     if (history.archiveError) status.setAttribute('role', 'status')
@@ -1621,7 +1657,7 @@
       if (mounted?.history === history && mounted.scroller) captureTree(mounted.scroller, history)
       history.archiveReady = true
       await flushHistory(history)
-      if (mounted?.history === history && history.enabled) renderMessages(mounted, true)
+      if (mounted && getViewHistory(mounted) === history && mounted.history.enabled) renderMessages(mounted, true)
     } catch (_) { history.archiveReady = true; history.archiveError = true }
     updateArchiveStatus(history)
   }
@@ -1649,11 +1685,14 @@
     if (!history?.channel?.startsWith('vod:')) return null
     const vodId = history.channel.slice(4)
     const startMs = await fetchVodStartTime(vodId)
+    const cachedOwner = vodOwnerCache.get(vodId) || ''
+    if (cachedOwner) history.vodOwner = cachedOwner
     if (Number.isFinite(startMs)) {
       history.vodStartTime = startMs
       syncHistoryTimes(history)
-      if (mounted?.history === history && history.enabled) renderMessages(mounted, true)
+      if (mounted && getViewHistory(mounted) === history && mounted.history.enabled) renderMessages(mounted, true)
     }
+    if (mounted?.history === history) renderVodHistoryControls(mounted)
     return startMs
   }
 
@@ -1661,7 +1700,7 @@
     let history = histories.get(channel)
     if (!history) {
       history = {
-        channel, settings: loadSettings(channel), vodStartTime: null, messages: [], nodes: new WeakMap(),
+        channel, settings: loadSettings(channel), vodStartTime: null, vodOwner: '', messages: [], nodes: new WeakMap(),
         scope: channel, ids: new Map(), byStorageId: new Map(), nonces: new Map(), knownRoles: new Map(), displayNames: new Map(),
         saveQueue: new Map(), deleteQueue: new Set(), saveTimer: 0,
         archiveReady: false, archiveError: false,
@@ -2601,10 +2640,11 @@
   }
 
   const scheduleListFollow = state => {
-    if (mounted !== state || !state.history.enabled || !state.history.follow || document.hidden || state.followFrame || state.renderFrame) return
+    const viewHistory = getViewHistory(state)
+    if (mounted !== state || !state.history.enabled || !viewHistory?.follow || document.hidden || state.followFrame || state.renderFrame) return
     state.followFrame = requestAnimationFrame(() => {
       state.followFrame = 0
-      if (mounted !== state || !state.history.enabled || !state.history.follow || document.hidden) return
+      if (mounted !== state || !state.history.enabled || !getViewHistory(state)?.follow || document.hidden) return
       state.list.scrollTop = state.list.scrollHeight
       state.followScrollTop = state.list.scrollTop
       state.latest.hidden = true
@@ -2680,7 +2720,8 @@
     record.visible = false
   }
   const renderMessageSearch = (state, query, preservedAnchor = null) => {
-    const { history, list, empty, latest } = state
+    const { list, empty, latest } = state
+    const history = getViewHistory(state)
     const resetLimit = state.searchQuery !== query
     state.searchQuery = query
     if (resetLimit || !Number.isFinite(state.searchRenderLimit)) state.searchRenderLimit = RENDER_BATCH_SIZE
@@ -2828,12 +2869,13 @@
       head.insertBefore(parentRecord.renderedView, toggle)
       parentRecord.renderedView.classList.add('ttc-has-replies')
       parentRecord.renderedView.removeAttribute('data-date')
-      const parentDateKey = getRecordDateKey(parentRecord, state.history)
+      const viewHistory = getViewHistory(state)
+      const parentDateKey = getRecordDateKey(parentRecord, viewHistory)
       if (parentDateKey) viewDates.set(wrapper, parentDateKey)
       else viewDates.delete(wrapper)
       syncDateMarker(wrapper, adjacentDatedRow(wrapper, -1))
     } else {
-      orphanRow = makeOrphanParentView(sampleReply, state.history)
+      orphanRow = makeOrphanParentView(sampleReply, getViewHistory(state))
       head = element('div', { class: 'ttc-thread-head ttc-orphan-head' }, [orphanRow, toggle])
       wrapper = element('div', { class: 'ttc-reply-group' }, [head, panel])
       if (dateKey) viewDates.set(wrapper, dateKey)
@@ -2861,12 +2903,13 @@
         if (Math.abs(delta) > 0.5) list.scrollTop += delta
       }
       if (mounted === state && Number.isFinite(list.scrollHeight) && Number.isFinite(list.clientHeight) && list.clientHeight > 0) {
+        const viewHistory = getViewHistory(state)
         const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40
         if (next && !nearBottom) {
           cancelListFollow(state)
-          state.history.follow = false
+          viewHistory.follow = false
           state.latest.hidden = false
-        } else if (!next && nearBottom && state.history.follow) {
+        } else if (!next && nearBottom && viewHistory.follow) {
           state.followScrollTop = list.scrollTop
         }
       }
@@ -2876,7 +2919,7 @@
       setDrawerOpen(drawer, true)
       if (mounted === state) {
         cancelListFollow(state)
-        state.history.follow = false
+        getViewHistory(state).follow = false
         state.latest.hidden = false
       }
     })
@@ -2894,7 +2937,7 @@
       drawer.parentRecord?.view?.classList.remove('ttc-has-replies')
       if (unwrapParent && parentView && parentView.parentElement === drawer.head && drawer.wrapper.parentElement === state.list) {
         drawer.wrapper.replaceWith(parentView)
-        const parentDateKey = getRecordDateKey(drawer.parentRecord, state.history)
+        const parentDateKey = getRecordDateKey(drawer.parentRecord, state.renderedHistory || getViewHistory(state))
         if (parentDateKey) viewDates.set(parentView, parentDateKey)
         else viewDates.delete(parentView)
         syncDateMarker(parentView, adjacentDatedRow(parentView, -1))
@@ -2979,7 +3022,7 @@
   const resolveAnchorNode = (state, key) => {
     if (!key || !state?.list) return null
     if (key.startsWith('msg:')) {
-      const record = state.history?.byStorageId?.get(key.slice(4))
+      const record = getViewHistory(state)?.byStorageId?.get(key.slice(4))
       if (!record?.retained || !record.visible || !record.renderedView) return null
       if (record.renderedView.parentElement === state.list) return record.renderedView
       const thread = record.renderedView.closest?.('.ttc-thread')
@@ -3061,11 +3104,15 @@
   const renderMessages = (state, rebuild = false, preservedAnchor = null) => {
     cancelMessageRender(state)
     cancelListFollow(state)
-    const { history, list, empty, latest } = state
+    const { list, empty, latest } = state
+    const history = getViewHistory(state)
     const query = normalizeSearch(history.search)
     if (query) { renderMessageSearch(state, query, preservedAnchor); return }
     if (state.inSearchMode) releaseMessageViews(state)
-    empty.textContent = '尚無符合條件的發言。新增目標帳號後開始收集。'
+    const viewingLiveFromVod = state.history.channel.startsWith('vod:') && state.vodSource === 'live'
+    empty.textContent = viewingLiveFromVod
+      ? `此瀏覽器尚未保存 ${history.channel} 頻道 7 天內的直播篩選紀錄。`
+      : '尚無符合條件的發言。新增目標帳號後開始收集。'
     state.replyDrawers ||= new Map()
     state.openReplyThreads ||= new Set()
     state.targetReplyRefs ||= new Map()
@@ -3314,11 +3361,12 @@
   }
 
   const loadOlderMessages = state => {
-    if (!state?.hasOlderMessages || !state.history?.enabled || state.panel?.hidden || state.loadingOlder) return false
+    const viewHistory = getViewHistory(state)
+    if (!state?.hasOlderMessages || !state.history?.enabled || !viewHistory || state.panel?.hidden || state.loadingOlder) return false
     state.loadingOlder = true
     try {
       const anchor = captureViewportAnchor(state)
-      state.history.follow = false
+      viewHistory.follow = false
       state.latest.hidden = false
       if (state.inSearchMode) {
         state.searchRenderLimit = Math.min(
@@ -3352,7 +3400,8 @@
     cancelListFollow(state)
     cancelMessageRender(state)
     clearReplyDrawers(state)
-    for (const record of new Set([...state.history.messages, ...state.history.removed, ...(state.searchShown || [])])) {
+    const activeHistory = state.renderedHistory || getViewHistory(state) || state.history
+    for (const record of new Set([...(activeHistory?.messages || []), ...(activeHistory?.removed || []), ...(state.searchShown || [])])) {
       record.renderedView?.remove()
       record.renderedView = null
       record.visible = false
@@ -3360,7 +3409,7 @@
       record.orphanParentKey = ''
       record.targetReplyRefId = ''
       if (record._hasView !== false) record.view?.classList?.remove('ttc-has-replies')
-      if (!state.history.enabled) dehydrateRecord(record, state.history)
+      if (!state.history.enabled) dehydrateRecord(record, record._history || activeHistory)
     }
     state.targetReplyRefs?.clear()
     state.inSearchMode = false
@@ -3374,14 +3423,15 @@
     state.renderedHistory = null
     state.mountedTailOrder = 0
     state.mountedTailOffset = null
-    state.history.removed.clear()
+    activeHistory?.removed?.clear()
   }
 
   const handleMessageVisibility = () => {
     if (!mounted) return
     if (document.hidden) { cancelMessageRender(mounted); cancelListFollow(mounted) }
     else {
-      if (mounted.history.dirty.size || mounted.history.removed.size || mounted.history.search) scheduleMessageRender(mounted)
+      const viewHistory = getViewHistory(mounted)
+      if (viewHistory?.dirty.size || viewHistory?.removed.size || viewHistory?.search) scheduleMessageRender(mounted)
       scheduleListFollow(mounted)
     }
   }
@@ -5328,7 +5378,8 @@
     state.readerScrollIntent = false
     cancelMessageRender(state)
     if (!enabled && !state.panel.hidden) {
-      state.savedReaderAnchor = !state.history.follow ? captureViewportAnchor(state) : null
+      const prevViewHistory = getViewHistory(state)
+      state.savedReaderAnchor = !prevViewHistory?.follow ? captureViewportAnchor(state) : null
     }
     state.history.enabled = enabled
     state.host.classList.toggle('ttc-active', enabled)
@@ -5345,14 +5396,17 @@
       collapseReplyDrawers(state)
     }
     if (enabled) {
-      if (state.messageSearch) state.messageSearch.value = state.history.search || ''
+      const viewHistory = getViewHistory(state)
+      if (state.messageSearch) state.messageSearch.value = viewHistory.search || ''
       syncMessageSearchClear(state)
-      const savedAnchor = !state.history.follow ? state.savedReaderAnchor : null
+      const savedAnchor = !viewHistory.follow ? state.savedReaderAnchor : null
       state.savedReaderAnchor = null
-      if (state.history.follow) {
+      if (viewHistory.follow) {
         state.renderLimit = RENDER_BATCH_SIZE
         state.searchRenderLimit = RENDER_BATCH_SIZE
       }
+      renderVodHistoryControls(state)
+      updateArchiveStatus(viewHistory)
       renderMessages(state, true, savedAnchor)
     }
     renderWatchBanner(state)
@@ -5426,15 +5480,61 @@
     }, 3000) : 0
   }
 
-  const renderVodTimeMode = (state) => {
+  const renderVodHistoryControls = (state) => {
     const { panel, history } = state
     if (!panel || !history) return
+    const isVod = history.channel.startsWith('vod:')
+    const vodBar = $('.ttc-vod-bar', panel)
+    if (vodBar) vodBar.hidden = !isVod
+    const sourceGroup = $('.ttc-vod-source-modes', panel)
+    if (sourceGroup) sourceGroup.hidden = !isVod
+    const owner = isVod ? getVodOwner(history) : ''
+    const viewingLive = isVod && state.vodSource === 'live' && Boolean(owner)
+    if (isVod && state.vodSource === 'live' && !owner) state.vodSource = 'vod'
+    $('.ttc-vod-source-vod', panel)?.setAttribute('aria-pressed', String(!viewingLive))
+    const liveBtn = $('.ttc-vod-source-live', panel)
+    if (liveBtn) {
+      liveBtn.setAttribute('aria-pressed', String(viewingLive))
+      liveBtn.setAttribute('aria-disabled', String(!owner))
+      liveBtn.setAttribute('title', owner
+        ? `查看 ${owner} 頻道的 7 天直播篩選紀錄`
+        : '無法辨識此 VOD 所屬頻道')
+    }
     const group = $('.ttc-vod-time-modes', panel)
-    if (!group) return
-    group.hidden = !history.channel.startsWith('vod:')
+    if (group) group.hidden = !isVod || viewingLive
     const broadcast = normalizeVodTimeMode(history.settings?.vodTimeMode) === 'broadcast'
     $('.ttc-vod-time-offset', panel)?.setAttribute('aria-pressed', String(!broadcast))
     $('.ttc-vod-time-broadcast', panel)?.setAttribute('aria-pressed', String(broadcast))
+  }
+  const renderVodTimeMode = renderVodHistoryControls
+
+  const setVodSource = (state, mode) => {
+    if (!state?.history?.channel?.startsWith('vod:')) return
+    const nextMode = mode === 'live' ? 'live' : 'vod'
+    if (nextMode === 'live') {
+      const owner = getVodOwner(state.history)
+      if (!owner) {
+        renderVodHistoryControls(state)
+        return
+      }
+      if (state.liveHistory?.channel !== owner) state.liveHistory = getHistory(owner)
+      state.liveHistory.settings = cloneSettings(state.history.settings)
+    }
+    if ((state.vodSource === 'live' ? 'live' : 'vod') === nextMode) return
+    clearTimeout(state.searchTimer)
+    state.searchTimer = 0
+    releaseMessageViews(state)
+    state.openReplyThreads?.clear()
+    state.savedReaderAnchor = null
+    state.readerScrollIntent = false
+    state.locationPinned = false
+    state.vodSource = nextMode
+    const viewHistory = getViewHistory(state)
+    if (state.messageSearch) state.messageSearch.value = viewHistory.search || ''
+    syncMessageSearchClear(state)
+    renderVodHistoryControls(state)
+    updateArchiveStatus(viewHistory)
+    if (state.history.enabled) renderMessages(state, true)
   }
 
   const createPanel = (state) => {
@@ -5451,6 +5551,18 @@
               'aria-pressed': 'false',
             }, ['目標設定']),
           ]),
+          element('span', { class: 'ttc-count' }),
+        ]),
+        element('div', { class: 'ttc-vod-bar', hidden: !state.history.channel.startsWith('vod:') }, [
+          element('div', {
+            class: 'ttc-vod-source-modes',
+            role: 'group',
+            'aria-label': '聊天紀錄來源',
+            hidden: !state.history.channel.startsWith('vod:'),
+          }, [
+            element('button', { type: 'button', class: 'ttc-vod-source-vod', 'aria-pressed': 'true' }, ['VOD 重播']),
+            element('button', { type: 'button', class: 'ttc-vod-source-live', 'aria-pressed': 'false', 'aria-disabled': 'true' }, ['直播紀錄']),
+          ]),
           element('div', {
             class: 'ttc-vod-time-modes',
             role: 'group',
@@ -5460,7 +5572,6 @@
             element('button', { type: 'button', class: 'ttc-vod-time-offset' }, ['影片時間']),
             element('button', { type: 'button', class: 'ttc-vod-time-broadcast' }, ['直播時刻']),
           ]),
-          element('span', { class: 'ttc-count' }),
         ]),
         element('div', { class: 'ttc-watch-bar', 'aria-label': '社群監控在線名單', hidden: '' }),
         element('search', { class: 'ttc-message-search' }, [
@@ -5578,26 +5689,28 @@
     state.latest = $('.ttc-latest', panel)
     state.messageSearch = $('[name="search-messages"]', panel)
     state.messageSearchClear = $('.ttc-search-clear', panel)
-    state.messageSearch.value = state.history.search || ''
+    state.messageSearch.value = getViewHistory(state).search || ''
     syncMessageSearchClear(state)
     state.messageSearch.addEventListener('input', () => {
-      state.history.search = state.messageSearch.value
+      const viewHistory = getViewHistory(state)
+      viewHistory.search = state.messageSearch.value
       state.readerScrollIntent = false
-      state.history.follow = true
+      viewHistory.follow = true
       syncWatchBarActive(state)
       syncMessageSearchClear(state)
       clearTimeout(state.searchTimer)
       state.searchTimer = 0
       if (!state.history.enabled) return
       const run = () => renderMessages(state, true)
-      if (!state.history.search.trim() || state.history.messages.length <= 1000) run()
+      if (!viewHistory.search.trim() || viewHistory.messages.length <= 1000) run()
       else state.searchTimer = setTimeout(() => { state.searchTimer = 0; if (mounted === state && state.history.enabled) run() }, 120)
     })
     state.messageSearchClear?.addEventListener('click', () => {
+      const viewHistory = getViewHistory(state)
       state.messageSearch.value = ''
-      state.history.search = ''
+      viewHistory.search = ''
       state.readerScrollIntent = false
-      state.history.follow = true
+      viewHistory.follow = true
       clearTimeout(state.searchTimer)
       state.searchTimer = 0
       syncWatchBarActive(state)
@@ -5649,6 +5762,12 @@
       if (normalizeVodTimeMode(state.history.settings.vodTimeMode) === nextMode) return
       state.updateSettings({ ...state.history.settings, vodTimeMode: nextMode })
     }
+    $('.ttc-vod-source-vod', panel)?.addEventListener('click', () => setVodSource(state, 'vod'))
+    $('.ttc-vod-source-live', panel)?.addEventListener('click', event => {
+      const btn = event?.currentTarget || $('.ttc-vod-source-live', panel)
+      if (btn?.getAttribute?.('aria-disabled') === 'true') return
+      setVodSource(state, 'live')
+    })
     $('.ttc-vod-time-offset', panel).addEventListener('click', () => setVodTimeMode('offset'))
     $('.ttc-vod-time-broadcast', panel).addEventListener('click', () => setVodTimeMode('broadcast'))
     const applyRoles = () => state.updateSettings({ ...state.history.settings,
@@ -5703,22 +5822,23 @@
     renderVodTimeMode(state)
     state.list.addEventListener('scroll', () => {
       if (!state.history.enabled || state.panel.hidden || state.restoringScroll) return
-      if (!state.history.follow && state.locationPinned && !state.readerScrollIntent) return
+      const viewHistory = getViewHistory(state)
+      if (!viewHistory.follow && state.locationPinned && !state.readerScrollIntent) return
       const nearBottom = state.list.scrollHeight - state.list.scrollTop - state.list.clientHeight < 40
       const movedUp = Number.isFinite(state.followScrollTop) && state.list.scrollTop < state.followScrollTop - 1
       // A delayed image can invalidate a pending programmatic scroll event.
       // Preserve following unless the reader actually moves up or scrolls.
-      if (state.history.follow && !state.readerScrollIntent && !movedUp && !nearBottom) {
+      if (viewHistory.follow && !state.readerScrollIntent && !movedUp && !nearBottom) {
         scheduleListFollow(state)
         return
       }
-      state.history.follow = nearBottom
+      viewHistory.follow = nearBottom
       if (nearBottom) {
         state.readerScrollIntent = false
         state.followScrollTop = state.list.scrollTop
       }
-      state.latest.hidden = state.history.follow
-      if (!state.history.follow && state.hasOlderMessages && state.list.scrollTop <= LOAD_MORE_THRESHOLD) {
+      state.latest.hidden = viewHistory.follow
+      if (!viewHistory.follow && state.hasOlderMessages && state.list.scrollTop <= LOAD_MORE_THRESHOLD) {
         loadOlderMessages(state)
       }
     }, { passive: true })
@@ -5737,7 +5857,7 @@
       state.readerScrollIntent = false
       state.locationPinned = false
       state.savedReaderAnchor = null
-      state.history.follow = true
+      getViewHistory(state).follow = true
       const activeLimit = state.inSearchMode ? state.searchRenderLimit : state.renderLimit
       const shouldTrim = activeLimit > RENDER_BATCH_SIZE
       state.renderLimit = RENDER_BATCH_SIZE
@@ -5798,7 +5918,7 @@
     if (mounted && (mounted.history.channel !== channel || mounted.header !== header ||
       mounted.scroller !== scroller || !mounted.button.isConnected || !mounted.panel.isConnected)) unmount()
     if (mounted || !channel || !header || !host) return
-    const state = { history: getHistory(channel), stream, header, scroller, host }
+    const state = { history: getHistory(channel), stream, header, scroller, host, vodSource: 'vod', liveHistory: null }
     state.host.classList.add('ttc-host')
     scroller.classList.add('ttc-source')
     const button = element('button', {
@@ -5828,13 +5948,13 @@
     captureTree(scroller, state.history)
     state.observer = new MutationObserver(mutations => {
       if (getChannel() !== state.history.channel) { scheduleRefresh(); return }
-      if (captureMutations(mutations, state.history)) scheduleMessageRender(state)
+      if (captureMutations(mutations, state.history) && getViewHistory(state) === state.history) scheduleMessageRender(state)
     })
     state.observer.observe(scroller, { childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['data-a-user', 'alt', 'src', 'srcset'] })
     mounted = state
     setEnabled(state, state.history.enabled)
-    updateArchiveStatus(state.history)
+    updateArchiveStatus(getViewHistory(state))
     syncCommunityWatch(state, { immediate: true })
   }
 
@@ -5855,13 +5975,17 @@
       }
     }
     if (!mounted) return
+    if (mounted.liveHistory) {
+      mounted.liveHistory.settings = loadSettings(mounted.liveHistory.channel)
+      syncHistoryTimes(mounted.liveHistory)
+    }
     const { panel, history } = mounted
     $('[name="moderators"]', panel).checked = history.settings.moderators
     $('[name="broadcaster"]', panel).checked = history.settings.broadcaster
     $('[name="vip"]', panel).checked = history.settings.vip
     $('[name="verified"]', panel).checked = history.settings.verified
     renderTargets(mounted)
-    renderVodTimeMode(mounted)
+    renderVodHistoryControls(mounted)
     syncCommunityWatch(mounted)
     if (normalizeVodTimeMode(history.settings.vodTimeMode) === 'broadcast' &&
       history.channel.startsWith('vod:') && !Number.isFinite(history.vodStartTime)) {
@@ -5950,7 +6074,23 @@
       .ttc-panel .ttc-view-switch button { display: inline-flex; align-items: center; justify-content: center; padding: 3px 8px; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
       .ttc-panel .ttc-view-switch button:hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
       .ttc-panel .ttc-view-switch button[aria-pressed="true"] { color: #fff; background: #9147ff; }
-      .ttc-managing .ttc-vod-time-modes { display: none !important; }
+      .ttc-managing .ttc-vod-bar, .ttc-managing .ttc-vod-time-modes { display: none !important; }
+      .ttc-vod-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+      .ttc-vod-source-modes { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 6px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.06)); }
+      .ttc-panel .ttc-vod-source-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 24px; padding: 2px 8px; border: 0; border-radius: 4px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
+      .ttc-panel .ttc-vod-source-modes button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+      @media (hover: hover) {
+        .ttc-panel .ttc-vod-source-modes button:not([aria-pressed="true"]):not([aria-disabled="true"]):hover { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.08)); }
+      }
+      @media (prefers-contrast: more) {
+        .ttc-vod-source-modes { border-color: currentColor; }
+        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
+      }
+      @media (forced-colors: active) {
+        .ttc-vod-source-modes { border-color: ButtonText; }
+        .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: HighlightText; background: Highlight; forced-color-adjust: none; }
+      }
       .ttc-message-search { position: relative; display: flex; align-items: center; margin-top: 8px; }
       .ttc-search-icon { position: absolute; inset-inline-start: 8px; width: 14px; height: 14px; color: var(--color-text-alt-2, #adadb8); pointer-events: none; }
       .ttc-message-search input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; height: 28px; padding: 4px 26px 4px 28px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 6px; color: inherit; background: transparent; font: inherit; font-size: 12px; }
@@ -6095,8 +6235,8 @@
         .ttc-panel .ttc-watch-chip[aria-pressed="true"] { outline: 2px solid Highlight; }
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
-      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-      .ttc-vod-time-modes button { padding: 2px 6px; border: 0; border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
+      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto; }
+      .ttc-vod-time-modes button { min-block-size: 24px; padding: 2px 6px; border: 0; border-radius: 4px; color: inherit; background: var(--color-background-button-text-hover, #ffffff22); font-size: 11px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
       .ttc-vod-time-modes button[aria-pressed="true"] { color: #fff; background: #9147ff; }
       .ttc-target-search { display: flex; align-items: center; gap: 6px; margin-top: 6px; white-space: nowrap; }
       .ttc-target-search input { display: block; box-sizing: border-box; flex: 1; min-width: 0; width: 100%; height: 28px; padding: 4px 8px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.16)); border-radius: 4px; color: inherit; background: transparent; font-size: 12px; }

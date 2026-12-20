@@ -6308,3 +6308,206 @@ test('Twitch community watch: suppresses phantom re-chimes from flaps, partial G
   for (let i = 0; i < 6; i++) await Promise.resolve()
   assert.equal(suspendedChimeCount, 1, 'unmount must cancel pending suspended AudioContext chime')
 })
+
+test('Twitch VOD: source switcher lets users view & search saved 7-day live chat history while keeping VOD capture isolated', async () => {
+  const database = fakeIndexedDB()
+  const todayMs = new Date(2026, 11, 20, 12, 0, 0).getTime()
+  const yesterdayMs = todayMs - 24 * 60 * 60 * 1000
+  let nowTime = yesterdayMs
+  const savedDayKey = (ts) => {
+    const d = new Date(ts)
+    return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  }
+
+  // 1. Live channel hides .ttc-vod-bar, .ttc-vod-source-modes, and .ttc-vod-time-modes
+  const liveEnv = boot({ database, now: () => nowTime })
+  const liveStream = liveEnv.document.body.appendChild(new liveEnv.Element('div'))
+  liveStream.className = 'stream-chat'
+  const liveHeader = liveStream.appendChild(new liveEnv.Element('div'))
+  liveHeader.className = 'stream-chat-header'
+  const liveScroller = liveStream.appendChild(new liveEnv.Element('div'))
+  liveScroller.setAttribute('data-a-target', 'chat-scroller')
+  liveEnv.api.refresh()
+  const liveState = liveEnv.api.mounted
+  await liveState.history.restorePromise
+  assert.equal(liveState.panel.querySelector('.ttc-vod-bar').hidden, true)
+  assert.equal(liveState.panel.querySelector('.ttc-vod-source-modes').hidden, true)
+  assert.equal(liveState.panel.querySelector('.ttc-vod-time-modes').hidden, true)
+
+  // Save 2 live target messages (across 2 days) + 1 viewer reply to target into IndexedDB under "sample_channel"
+  liveEnv.api.captureLine(liveEnv.message('mod_a', 'yesterday live note', 'Moderator', 'live-y1').line, liveState.history)
+  nowTime = todayMs
+  const targetLive = liveEnv.message('mod_a', 'today live note', 'Moderator', 'live-t1')
+  liveEnv.api.captureLine(targetLive.line, liveState.history)
+  const replyLive = liveEnv.message('viewer_x', 'reply to mod', '', 'live-r1')
+  replyLive.line.__reactFiber$test = {
+    memoizedProps: {
+      message: {
+        id: 'live-r1',
+        user: { login: 'viewer_x', displayName: 'viewer_x' },
+        reply: {
+          parentMsgId: 'live-t1',
+          parentUserLogin: 'mod_a',
+          parentDisplayName: 'mod_a',
+          parentMsgBody: 'today live note',
+        },
+      },
+    },
+  }
+  liveEnv.api.captureLine(replyLive.line, liveState.history)
+  const saveTimer = [...liveEnv.timers.values()].find(t => t.delay === 500)
+  if (saveTimer) saveTimer.fn()
+  await liveState.history.writePromise
+  await liveEnv.api.flushHistory(liveState.history)
+  liveEnv.api.unmount()
+
+  // 2. VOD page via /sample_channel/video/424242 defaults to VOD replay and switches cleanly to saved live history
+  const vodEnv = boot({
+    database,
+    now: () => nowTime,
+    fetch: async () => ({
+      ok: true,
+      async json() {
+        return { data: { video: { id: '424242', createdAt: new Date(yesterdayMs).toISOString(), broadcastType: 'ARCHIVE', owner: { login: 'sample_channel' } } } }
+      },
+    }),
+  })
+  vodEnv.location.pathname = '/sample_channel/video/424242'
+  vodEnv.location.href = 'https://www.twitch.tv/sample_channel/video/424242'
+  const vodWrap = vodEnv.document.body.appendChild(new vodEnv.Element('div'))
+  vodWrap.className = 'video-chat'
+  const vodHeader = vodWrap.appendChild(new vodEnv.Element('div'))
+  vodHeader.className = 'video-chat__header'
+  const vodListWrap = vodWrap.appendChild(new vodEnv.Element('div'))
+  vodListWrap.className = 'video-chat__message-list-wrapper'
+  const vodScroller = vodListWrap.appendChild(new vodEnv.Element('div'))
+  vodScroller.className = 'scrollable-area'
+
+  const makeVodLine = (user, id, offsetSec, text) => {
+    const line = new vodEnv.Element('div')
+    line.className = 'vod-message'
+    line.setAttribute('data-a-target', 'chat-line-message')
+    const author = line.appendChild(new vodEnv.Element('a'))
+    author.className = 'video-chat__message-author'
+    author.setAttribute('href', `/${user}`)
+    const name = author.appendChild(new vodEnv.Element('span'))
+    name.setAttribute('data-a-target', 'chat-message-username')
+    name.setAttribute('data-a-user', user)
+    name.textContent = user
+    const badge = author.appendChild(new vodEnv.Element('img'))
+    badge.className = 'chat-badge'
+    badge.setAttribute('alt', 'Moderator')
+    badge.setAttribute('src', 'https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/1')
+    const body = line.appendChild(new vodEnv.Element('span'))
+    body.setAttribute('data-a-target', 'chat-line-message-body')
+    body.textContent = text
+    line.__reactFiber$test = {
+      memoizedProps: {
+        timeStampOffset: offsetSec,
+        message: { id, contentOffsetSeconds: offsetSec, user: { login: user, displayName: user } },
+      },
+    }
+    return line
+  }
+
+  vodScroller.appendChild(makeVodLine('mod_vod', 'vod-m1', 12, 'vod replay line'))
+  vodEnv.api.refresh()
+  const vodState = vodEnv.api.mounted
+  assert.equal(vodState.history.channel, 'vod:424242')
+  await Promise.all([vodState.history.restorePromise, vodState.history.vodStartPromise])
+  vodEnv.api.setEnabled(vodState, true)
+
+  const vodBar = vodState.panel.querySelector('.ttc-vod-bar')
+  const vodSourceBtn = vodState.panel.querySelector('.ttc-vod-source-vod')
+  const liveSourceBtn = vodState.panel.querySelector('.ttc-vod-source-live')
+  const timeModes = vodState.panel.querySelector('.ttc-vod-time-modes')
+  assert.equal(vodBar.hidden, false)
+  assert.equal(timeModes.hidden, false)
+  assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(liveSourceBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(liveSourceBtn.getAttribute('aria-disabled'), 'false')
+  assert.equal(vodState.list.textContent.includes('vod replay line'), true)
+  assert.equal(vodState.count.textContent, '1 則')
+
+  // Switch to saved live history -> loads sample_channel records, date dividers, collapsed reply thread, hides timeModes
+  liveSourceBtn.listeners.get('click')({ currentTarget: liveSourceBtn })
+  await vodState.liveHistory.restorePromise
+  assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(liveSourceBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(timeModes.hidden, true)
+  assert.equal(vodState.count.textContent, '3 則')
+  assert.equal(vodState.list.textContent.includes('yesterday live note'), true)
+  assert.equal(vodState.list.textContent.includes('today live note'), true)
+  assert.equal(vodState.list.textContent.includes('vod replay line'), false)
+  assert.equal(vodState.list.querySelector('.ttc-replies-toggle')?.textContent, '1 則回覆')
+  assert.equal(vodState.list.children[0].getAttribute('data-date'), savedDayKey(yesterdayMs))
+  assert.equal(vodState.list.children[1].getAttribute('data-date'), savedDayKey(nowTime))
+
+  // Search works inside live history view without altering VOD search
+  vodState.messageSearch.value = 'yesterday'
+  vodState.messageSearch.listeners.get('input')()
+  assert.equal(vodState.count.textContent, '1 則符合')
+  assert.equal(vodState.list.textContent.includes('yesterday live note'), true)
+  assert.equal(vodState.list.textContent.includes('today live note'), false)
+  assert.equal(vodState.history.search, '')
+
+  // Incoming VOD mutation while viewing live history captures into vod:424242 only
+  const vodLine2 = makeVodLine('mod_vod', 'vod-m2', 30, 'new vod message while viewing live')
+  vodScroller.appendChild(vodLine2)
+  vodEnv.api.captureMutations([{ addedNodes: [vodLine2], target: vodScroller }], vodState.history)
+  assert.equal(vodState.history.ids.has('vod-m2'), true)
+  assert.equal(vodState.liveHistory.ids.has('vod-m2'), false)
+  assert.equal(vodState.list.textContent.includes('new vod message while viewing live'), false)
+
+  // Switch back to VOD replay -> displays both VOD messages, restores timeModes and clears search input
+  vodSourceBtn.listeners.get('click')({ currentTarget: vodSourceBtn })
+  assert.equal(vodSourceBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(liveSourceBtn.getAttribute('aria-pressed'), 'false')
+  assert.equal(timeModes.hidden, false)
+  assert.equal(vodState.messageSearch.value, '')
+  assert.equal(vodState.count.textContent, '2 則')
+  assert.equal(vodState.list.textContent.includes('vod replay line'), true)
+  assert.equal(vodState.list.textContent.includes('new vod message while viewing live'), true)
+  vodEnv.api.unmount()
+
+  // 3. /videos/<id> without DOM owner link starts disabled and enables after GQL video.owner.login resolves
+  let resolveGql = null
+  const noLinkEnv = boot({
+    database,
+    now: () => nowTime,
+    fetch: () => new Promise(resolve => { resolveGql = resolve }),
+  })
+  noLinkEnv.location.pathname = '/videos/987654'
+  noLinkEnv.location.href = 'https://www.twitch.tv/videos/987654'
+  const nlWrap = noLinkEnv.document.body.appendChild(new noLinkEnv.Element('div'))
+  nlWrap.className = 'video-chat'
+  const nlHeader = nlWrap.appendChild(new noLinkEnv.Element('div'))
+  nlHeader.className = 'video-chat__header'
+  const nlListWrap = nlWrap.appendChild(new noLinkEnv.Element('div'))
+  nlListWrap.className = 'video-chat__message-list-wrapper'
+  const nlScroller = nlListWrap.appendChild(new noLinkEnv.Element('div'))
+  nlScroller.className = 'scrollable-area'
+
+  noLinkEnv.api.refresh()
+  const nlState = noLinkEnv.api.mounted
+  noLinkEnv.api.setEnabled(nlState, true)
+  const nlLiveBtn = nlState.panel.querySelector('.ttc-vod-source-live')
+  assert.equal(nlLiveBtn.getAttribute('aria-disabled'), 'true')
+  nlLiveBtn.listeners.get('click')({ currentTarget: nlLiveBtn })
+  assert.equal(nlState.vodSource, 'vod')
+
+  resolveGql({
+    ok: true,
+    async json() {
+      return { data: { video: { id: '987654', createdAt: new Date(yesterdayMs).toISOString(), broadcastType: 'HIGHLIGHT', owner: { login: 'empty_owner' } } } }
+    },
+  })
+  await nlState.history.vodStartPromise
+  assert.equal(nlLiveBtn.getAttribute('aria-disabled'), 'false')
+  nlLiveBtn.listeners.get('click')({ currentTarget: nlLiveBtn })
+  await nlState.liveHistory.restorePromise
+  assert.equal(nlState.vodSource, 'live')
+  assert.equal(nlState.empty.hidden, false)
+  assert.match(nlState.empty.textContent, /empty_owner/)
+  noLinkEnv.api.unmount()
+})
