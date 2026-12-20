@@ -237,7 +237,7 @@ test('extension manifest, icons, and popup HTML satisfy MV3 and CSP rules', () =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
 
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '1.0.21')
+  assert.equal(manifest.version, '1.0.22')
   assert.deepEqual(manifest.permissions, ['storage', 'downloads'])
   assert.equal(manifest.host_permissions, undefined)
 
@@ -3574,6 +3574,7 @@ test('extension chat-tweaks: VOD source switcher displays saved live history via
   for (let i = 0; i < 10; i++) await flushMicrotasks()
 
   const styleText = head.children.find((el) => el.id === 'twt-chat-tweaks-style')?.textContent || ''
+  assert.match(styleText, /\.ttc-vod-bar\s*\{[^}]*block-size:\s*34px/)
   assert.match(styleText, /\.ttc-panel\s+\.ttc-vod-source-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*border-bottom-color:\s*#9147ff/)
   assert.equal(/\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*#9147ff/.test(styleText), false)
   assert.match(styleText, /\.ttc-panel\s+\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*box-shadow:/)

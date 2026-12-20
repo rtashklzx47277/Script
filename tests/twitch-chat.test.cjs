@@ -6424,6 +6424,7 @@ test('Twitch VOD: source switcher lets users view & search saved 7-day live chat
   assert.equal(vodBar.hidden, false)
   assert.equal(timeModes.hidden, false)
   const vodStyleText = vodEnv.document.head.querySelector('style')?.textContent || ''
+  assert.match(vodStyleText, /\.ttc-vod-bar\s*\{[^}]*block-size:\s*34px/)
   assert.match(vodStyleText, /\.ttc-panel\s+\.ttc-vod-source-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*border-bottom-color:\s*#9147ff/)
   assert.equal(/\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*#9147ff/.test(vodStyleText), false)
   assert.match(vodStyleText, /\.ttc-panel\s+\.ttc-vod-time-modes\s+button\[aria-pressed="true"\]\s*\{[^}]*box-shadow:/)

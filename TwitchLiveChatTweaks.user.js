@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitch Live Chat Tweaks
 // @namespace   https://tampermonkey.net/
-// @version     0.17.7
+// @version     0.17.8
 // @updateURL   https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @downloadURL https://raw.githubusercontent.com/rtashklzx47277/Script/main/TwitchLiveChatTweaks.user.js
 // @description 依頻道主、管理員、VIP、回覆篩選目標與全域帳號包含／排除名單篩選 Twitch 直播與 VOD 聊天，保留回覆目標引言與 7 天紀錄（不設則數上限），支援跨日分隔、搜尋、自動跟隨與 VOD 時間切換（影片秒數／直播時刻），提供社群名單 MOD／VIP 輪詢、即時發言偵測與 Twitch IRC 進出在線監控（聊天室標題列下方在線列、漏斗變綠脈動、分頁標題提示、三音階提示音與靜音／試聽及桌面通知），攔截 IRC 刪訊與禁言並於原生聊天室與篩選紀錄保留已刪除訊息原文，於 Twitch 內建貼圖選單最上方提供 Alt+左鍵收藏與拖曳／鍵盤排序的「我的最愛」貼圖區與左側追蹤清單「★」釘選實況主置頂，修正 VOD 聊天室多位元組字元後的貼圖位移問題，並在原生直播與 VOD 聊天室以不同色高亮篩選目標發言與 @提及／回覆篩選目標的留言；分割螢幕時隱藏聊天室上方橫幅與輸入區底部列。
@@ -5707,14 +5707,14 @@
         .ttc-watch-dot, .ttc-watch-role-dot { border-color: ButtonText; background: Highlight; forced-color-adjust: none; }
       }
       .ttc-managing .ttc-vod-bar, .ttc-managing .ttc-vod-time-modes { display: none !important; }
-      .ttc-vod-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; min-block-size: 32px; margin-top: 8px; padding-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); }
+      .ttc-vod-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; box-sizing: border-box; block-size: 34px; margin-top: 8px; padding-bottom: 0; border-bottom: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); }
       .ttc-vod-source-modes { display: inline-flex; align-items: stretch; gap: 12px; flex-shrink: 0; align-self: stretch; }
       .ttc-panel .ttc-vod-source-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 28px; padding: 3px 2px 6px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.3; white-space: nowrap; cursor: pointer; }
       .ttc-panel .ttc-vod-source-modes button:focus-visible { outline-offset: 1px; border-radius: 3px; }
       .ttc-panel .ttc-vod-source-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); border-bottom-color: #9147ff; }
       .ttc-panel .ttc-vod-source-modes button[aria-disabled="true"] { opacity: 0.42; cursor: not-allowed; }
-      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; margin-left: auto; margin-bottom: 4px; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 5px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.05)); }
-      .ttc-panel .ttc-vod-time-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 24px; padding: 1px 7px; border: 0; border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 10.5px; font-weight: 500; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+      .ttc-vod-time-modes { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; margin-left: auto; margin-bottom: 2px; padding: 2px; border: 1px solid var(--color-border-base, rgba(255, 255, 255, 0.12)); border-radius: 5px; background: var(--color-background-button-text-hover, rgba(255, 255, 255, 0.05)); }
+      .ttc-panel .ttc-vod-time-modes button { display: inline-flex; align-items: center; justify-content: center; min-inline-size: 0; min-block-size: 24px; padding: 0 7px; border: 0; border-radius: 3px; color: var(--color-text-alt-2, #adadb8); background: transparent; font: inherit; font-size: 10.5px; font-weight: 500; line-height: 1.3; white-space: nowrap; cursor: pointer; }
       .ttc-panel .ttc-vod-time-modes button[aria-pressed="true"] { color: var(--color-text-base, #efeff1); background: var(--color-background-button-text-active, rgba(255, 255, 255, 0.16)); box-shadow: inset 0 0 0 1px var(--color-border-base, rgba(255, 255, 255, 0.14)); font-weight: 600; }
       @media (hover: hover) {
         .ttc-panel .ttc-vod-source-modes button:not([aria-pressed="true"]):not([aria-disabled="true"]):hover { color: var(--color-text-base, #efeff1); }
