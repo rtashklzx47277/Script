@@ -5,10 +5,11 @@
 These rules apply to this public `Script` repository (`origin/main`).
 - Do **not** include, modify, commit, or push anything inside `Script-Private/` (managed by a separate private repository).
 - Do **not** stage or commit unrelated pre-existing untracked files in the working tree (for example, temporary `.png` screenshots).
+- Legacy YouTube and Twitch userscripts (`YouTube*.user.js` and `Twitch*.user.js`) are **frozen and no longer maintained**. Do **not** modify or port changes to them unless explicitly requested by the user; implement all YouTube and Twitch changes exclusively in `youtube-extension/` and `twitch-extension/` (and their corresponding extension tests `tests/youtube-extension.test.cjs` and `tests/twitch-extension.test.cjs`).
 
 ## Verification & Versioning
 
-- When modifying any `.user.js` behavior, increment its `@version` metadata header and update `README.md` when user-facing behavior or documentation changes.
+- When modifying `youtube-extension/` or `twitch-extension/` behavior, increment `"version"` in its `manifest.json`; when modifying any remaining active `.user.js` script (e.g., `BahamutForumDarkTextFix.user.js`, `pixiv.user.js`), increment its `@version` metadata header. Update `README.md` when user-facing behavior or documentation changes.
 - Before committing, run the full test suite and verify all tests pass:
   ```sh
   node --test tests/*.test.cjs
